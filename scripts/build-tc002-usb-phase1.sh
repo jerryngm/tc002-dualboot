@@ -96,7 +96,7 @@ docker run --rm -i -v "${REPO_ROOT}:/work" alpine:latest sh -eu <<'DOCKER_EOF'
   unsquashfs -d /tmp/rootfs-work /work/backups/tc002-mtd-2026-12-02/mtd2-rootfs.bin
 
   # 1. /etc/usb-booted and /etc/usb-data-premount
-  printf "tc002-usb-rootfs phase4-dualboot\n" > /tmp/rootfs-work/etc/usb-booted
+  printf "tc002-usb-rootfs phase5-selfcontained\n" > /tmp/rootfs-work/etc/usb-booted
   chown 0:0 /tmp/rootfs-work/etc/usb-booted
   chmod 0644 /tmp/rootfs-work/etc/usb-booted
 
@@ -104,17 +104,26 @@ docker run --rm -i -v "${REPO_ROOT}:/work" alpine:latest sh -eu <<'DOCKER_EOF'
   chown 0:0 /tmp/rootfs-work/etc/usb-data-premount
   chmod 0644 /tmp/rootfs-work/etc/usb-data-premount
 
-  # 1b. Patch /etc/init.rc so Android init does not mount mtd:data over pre-mounted /data
+  # 1b. Patch /etc/init.rc so Android init skips NOR mtd:data and launches USB-resident AWTRIX NG
   awk '
     /^[[:space:]]*mount[[:space:]]+jffs2[[:space:]]+mtd:data[[:space:]]+\/data([[:space:]]|$)/ {
       print "    # /data pre-mounted by tc002-usb-init"
-      replaced = 1
+      replaced_data = 1
+      next
+    }
+    /^service zkswe \/bin\/zkgui([[:space:]]|$)/ {
+      print "service zkswe /usr/local/bin/tc002-usb-awtrix.sh"
+      replaced_zkswe = 1
       next
     }
     { print }
     END {
-      if (!replaced) {
+      if (!replaced_data) {
         print "ERROR: did not find mtd:data mount line in init.rc" > "/dev/stderr"
+        exit 1
+      }
+      if (!replaced_zkswe) {
+        print "ERROR: did not find service zkswe line in init.rc" > "/dev/stderr"
         exit 1
       }
     }
@@ -228,6 +237,25 @@ EOF
   chown 0:0 /tmp/rootfs-work/usr/local/bin/tc002-softboot-confirm.sh
   chmod 0755 /tmp/rootfs-work/usr/local/bin/tc002-softboot-confirm.sh
 
+  # 4c. Install self-contained USB AWTRIX NG launcher (zero dependency on NOR mtd3)
+  cat <<'EOF' > /tmp/rootfs-work/usr/local/bin/tc002-usb-awtrix.sh
+#!/bin/sh
+REL_SRC="/data/awtrix-ng/release"
+REL_MNT="/tmp/awtrix-release"
+if [ -x "${REL_SRC}/bin/awtrix-tc002d" ]; then
+  /bin/mkdir -p "${REL_MNT}" 2>/dev/null || true
+  if ! /usr/local/bin/busybox grep -q " ${REL_MNT} " /proc/mounts 2>/dev/null; then
+    /usr/local/bin/busybox mount --bind "${REL_SRC}" "${REL_MNT}" && \
+    /usr/local/bin/busybox mount -o remount,ro,bind "${REL_MNT}" 2>/dev/null || true
+  fi
+  /bin/setprop sys.zkapp.state running || true
+  exec "${REL_MNT}/bin/awtrix-tc002d" --root "${REL_MNT}" --data /data/awtrix-ng --boot
+fi
+exec /bin/zkgui
+EOF
+  chown 0:0 /tmp/rootfs-work/usr/local/bin/tc002-usb-awtrix.sh
+  chmod 0755 /tmp/rootfs-work/usr/local/bin/tc002-usb-awtrix.sh
+
   # 5. Patch /bin/ssd_init.sh preserving 0775, 0:0, and all stock lines
   awk '
     NR == 1 {
@@ -281,15 +309,18 @@ EOF
   unsquashfs -s /work/build/tc002-usb/rootfs-usb.sqsh
 
   echo "--- unsquashfs -ll targeted check ---"
-  unsquashfs -ll /work/build/tc002-usb/rootfs-usb.sqsh | grep -E "dev/console|etc/usb-booted|etc/usb-data-premount|etc/init.rc|etc/otg_role_usb_device|bin/ssd_init.sh|usr/local/bin/tc002-softboot-confirm.sh|usr/local/bin/busybox|usr/local/bin/dmesg|usr/local/bin/modinfo|lib/modules/4.9.84/(aic8800|modules\.dep|kernel/drivers/usb/serial/usbserial\.ko)"
+  unsquashfs -ll /work/build/tc002-usb/rootfs-usb.sqsh | grep -E "dev/console|etc/usb-booted|etc/usb-data-premount|etc/init.rc|etc/otg_role_usb_device|bin/ssd_init.sh|usr/local/bin/tc002-softboot-confirm.sh|usr/local/bin/tc002-usb-awtrix.sh|usr/local/bin/busybox|usr/local/bin/dmesg|usr/local/bin/modinfo|lib/modules/4.9.84/(aic8800|modules\.dep|kernel/drivers/usb/serial/usbserial\.ko)"
 
   echo "--- extract & inspect patched files ---"
   unsquashfs -d /tmp/verify-extract /work/build/tc002-usb/rootfs-usb.sqsh \
-    etc/usb-booted etc/usb-data-premount etc/init.rc etc/otg_role_usb_device bin/ssd_init.sh usr/local/bin/tc002-softboot-confirm.sh
+    etc/usb-booted etc/usb-data-premount etc/init.rc etc/otg_role_usb_device bin/ssd_init.sh usr/local/bin/tc002-softboot-confirm.sh usr/local/bin/tc002-usb-awtrix.sh
   echo "etc/usb-booted: $(cat /tmp/verify-extract/etc/usb-booted)"
   echo "etc/usb-data-premount: $(cat /tmp/verify-extract/etc/usb-data-premount)"
-  echo "etc/init.rc on fs block:"
+  echo "etc/init.rc on fs + zkswe:"
   awk "/^on fs/,/^on post-fs-data/" /tmp/verify-extract/etc/init.rc
+  grep -n "service zkswe" /tmp/verify-extract/etc/init.rc
+  echo "usr/local/bin/tc002-usb-awtrix.sh:"
+  cat /tmp/verify-extract/usr/local/bin/tc002-usb-awtrix.sh
   echo "bin/ssd_init.sh:"
   cat /tmp/verify-extract/bin/ssd_init.sh
 DOCKER_EOF
