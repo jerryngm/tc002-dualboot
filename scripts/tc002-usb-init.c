@@ -31,6 +31,83 @@ static void logf_line(const char *fmt, ...) {
     }
 }
 
+static void flush_log_to(const char *dst_path) {
+    if (g_log_fd >= 0) {
+        fsync(g_log_fd);
+    }
+    int src_fd = open("/tmp/usb-init.log", O_RDONLY);
+    if (src_fd < 0) {
+        return;
+    }
+    int dst_fd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (dst_fd < 0) {
+        close(src_fd);
+        return;
+    }
+    uint8_t buf[1024];
+    for (;;) {
+        ssize_t n = read(src_fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        size_t off = 0;
+        while (off < (size_t)n) {
+            ssize_t w = write(dst_fd, buf + off, (size_t)n - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                off = (size_t)n;
+                n = -1;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (n < 0) {
+            break;
+        }
+    }
+    fsync(dst_fd);
+    close(dst_fd);
+    close(src_fd);
+}
+
+static int proc_filesystems_has(const char *fsname) {
+    int fd = open("/proc/filesystems", O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    size_t flen = strlen(fsname);
+    char *p = buf;
+    while (*p) {
+        char *eol = strchr(p, '\n');
+        if (eol) {
+            *eol = '\0';
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "nodev", 5) == 0 && (p[5] == ' ' || p[5] == '\t')) {
+            p += 5;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        if (strncmp(p, fsname, flen) == 0 &&
+            (p[flen] == '\0' || p[flen] == ' ' || p[flen] == '\t')) {
+            return 1;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return 0;
+}
+
 /* ---- Embedded SHA-256 ---- */
 typedef struct {
     uint32_t state[8];
@@ -400,6 +477,242 @@ out_umount:
     unlink(sda1_node);
 }
 
+static int cmdline_has_token(const char *token) {
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    return strstr(buf, token) != NULL;
+}
+
+static uint8_t *read_whole_file(const char *path, size_t max_bytes, size_t *len_out) {
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return NULL;
+    }
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > max_bytes) {
+        close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = malloc(sz);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    size_t got = 0;
+    while (got < sz) {
+        ssize_t n = read(fd, buf + got, sz - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (n == 0) {
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    *len_out = sz;
+    return buf;
+}
+
+static void maybe_softboot(void) {
+    if (cmdline_has_token("softboot=1")) {
+        logf_line("softboot skipped: already running softboot=1\n");
+        return;
+    }
+
+    unsigned maj1 = 0, min1 = 0;
+    if (parse_sys_dev("/sys/block/sda/sda1/dev", &maj1, &min1) != 0) {
+        return;
+    }
+
+    const char *sda1_node = "/tmp/sda1";
+    const char *p1_mnt = "/tmp/p1";
+    unlink(sda1_node);
+    if (mknod(sda1_node, S_IFBLK | 0600, makedev(maj1, min1)) != 0) {
+        logf_line("softboot skipped: mknod %s failed: %s\n", sda1_node, strerror(errno));
+        return;
+    }
+    rmdir(p1_mnt);
+    if (mkdir(p1_mnt, 0755) != 0 && errno != EEXIST) {
+        logf_line("softboot skipped: mkdir %s failed: %s\n", p1_mnt, strerror(errno));
+        unlink(sda1_node);
+        return;
+    }
+    if (mount(sda1_node, p1_mnt, "vfat", 0, NULL) != 0) {
+        logf_line("softboot skipped: mount %s failed: %s\n", sda1_node, strerror(errno));
+        rmdir(p1_mnt);
+        unlink(sda1_node);
+        return;
+    }
+
+    const char *once_flag = "/tmp/p1/softboot.once";
+    const char *auto_flag = "/tmp/p1/softboot.auto";
+    const char *fail_flag = "/tmp/p1/softboot.fail";
+    const char *wdt_flag = "/tmp/p1/softboot.wdt";
+    const char *ko_path = "/tmp/p1/tc002-softboot.ko";
+    const char *img_path = "/tmp/p1/Image.next";
+    const char *cmd_path = "/tmp/p1/softboot.cmdline";
+
+    int is_once = (access(once_flag, F_OK) == 0);
+    int is_auto = (!is_once && access(auto_flag, F_OK) == 0);
+    if (!is_once && !is_auto) {
+        goto out_umount;
+    }
+    if (is_auto && access(fail_flag, F_OK) == 0) {
+        logf_line("softboot.auto skipped: softboot.fail guard present\n");
+        goto out_umount;
+    }
+
+    struct stat img_st;
+    if (stat(img_path, &img_st) != 0 ||
+        img_st.st_size < (off_t)(512 * 1024) ||
+        img_st.st_size > (off_t)(7680 * 1024)) {
+        logf_line("softboot skipped: invalid %s size\n", img_path);
+        goto out_umount;
+    }
+    int img_fd = open(img_path, O_RDONLY);
+    if (img_fd < 0) {
+        logf_line("softboot skipped: open %s failed: %s\n", img_path, strerror(errno));
+        goto out_umount;
+    }
+    uint8_t img_hdr[8];
+    ssize_t hn = read(img_fd, img_hdr, sizeof(img_hdr));
+    close(img_fd);
+    static const uint8_t arm_thumb_head[8] = {0x01, 0x90, 0x8f, 0xe2, 0x19, 0xff, 0x2f, 0xe1};
+    if (hn != 8 || memcmp(img_hdr, arm_thumb_head, 8) != 0) {
+        logf_line("softboot skipped: invalid ARM Image header in %s\n", img_path);
+        goto out_umount;
+    }
+
+    size_t cmd_len = 0;
+    uint8_t *cmd_buf = read_whole_file(cmd_path, 1023, &cmd_len);
+    if (!cmd_buf) {
+        logf_line("softboot skipped: missing/invalid %s\n", cmd_path);
+        goto out_umount;
+    }
+    char *cmd_str = malloc(cmd_len + 1);
+    if (!cmd_str) {
+        free(cmd_buf);
+        goto out_umount;
+    }
+    memcpy(cmd_str, cmd_buf, cmd_len);
+    cmd_str[cmd_len] = '\0';
+    free(cmd_buf);
+    int has_marker = (strstr(cmd_str, "softboot=1") != NULL);
+    free(cmd_str);
+    if (!has_marker) {
+        logf_line("softboot skipped: %s lacks softboot=1\n", cmd_path);
+        goto out_umount;
+    }
+
+    size_t ko_len = 0;
+    uint8_t *ko_buf = read_whole_file(ko_path, 1024 * 1024, &ko_len);
+    if (!ko_buf) {
+        logf_line("softboot skipped: missing/invalid %s\n", ko_path);
+        goto out_umount;
+    }
+
+    int wdt_sec = 0;
+    size_t wdt_len = 0;
+    uint8_t *wdt_buf = read_whole_file(wdt_flag, 64, &wdt_len);
+    if (wdt_buf) {
+        char wtmp[65];
+        memcpy(wtmp, wdt_buf, wdt_len);
+        wtmp[wdt_len] = '\0';
+        free(wdt_buf);
+        long v = strtol(wtmp, NULL, 10);
+        if (v >= 10 && v <= 120) {
+            wdt_sec = (int)v;
+        } else {
+            logf_line("softboot.wdt invalid value=%ld (expected 10..120), ignoring\n", v);
+        }
+        unlink(wdt_flag);
+    }
+    if (is_auto && wdt_sec == 0) {
+        wdt_sec = 45;
+    }
+
+    /* Commit guard update before loading tc002-softboot.ko */
+    if (is_once) {
+        if (unlink(once_flag) != 0) {
+            logf_line("softboot aborted: unlink %s failed: %s\n", once_flag, strerror(errno));
+            free(ko_buf);
+            goto out_umount;
+        }
+    } else {
+        int ffd = open(fail_flag, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (ffd < 0) {
+            logf_line("softboot aborted: create %s failed: %s\n", fail_flag, strerror(errno));
+            free(ko_buf);
+            goto out_umount;
+        }
+        const char msg[] = "in-progress\n";
+        ssize_t wn = write(ffd, msg, sizeof(msg) - 1);
+        (void)wn;
+        fsync(ffd);
+        close(ffd);
+    }
+
+    logf_line("SOFTBOOT_PREP mode=%s wdt_sec=%d img_sz=%lld ko_sz=%zu\n",
+              is_once ? "once" : "auto", wdt_sec, (long long)img_st.st_size, ko_len);
+    flush_log_to("/tmp/p1/softboot-init.log");
+
+    if (umount(p1_mnt) != 0) {
+        logf_line("softboot aborted: umount %s failed: %s\n", p1_mnt, strerror(errno));
+        free(ko_buf);
+        goto out_cleanup;
+    }
+    sync();
+
+    if (mount(sda1_node, p1_mnt, "vfat", MS_RDONLY, NULL) != 0) {
+        logf_line("softboot aborted: ro-remount %s failed: %s\n", p1_mnt, strerror(errno));
+        free(ko_buf);
+        goto out_cleanup;
+    }
+
+    char mod_args[192];
+    if (wdt_sec > 0) {
+        snprintf(mod_args, sizeof(mod_args),
+                 "image_path=/tmp/p1/Image.next cmdline_path=/tmp/p1/softboot.cmdline wdt_sec=%d",
+                 wdt_sec);
+    } else {
+        snprintf(mod_args, sizeof(mod_args),
+                 "image_path=/tmp/p1/Image.next cmdline_path=/tmp/p1/softboot.cmdline");
+    }
+
+    logf_line("SOFTBOOT_EXEC mode=%s wdt_sec=%d img_sz=%lld ko_sz=%zu\n",
+              is_once ? "once" : "auto", wdt_sec, (long long)img_st.st_size, ko_len);
+    if (g_log_fd >= 0) {
+        fsync(g_log_fd);
+    }
+
+    long rc = syscall(SYS_init_module, ko_buf, (unsigned long)ko_len, mod_args);
+    logf_line("SOFTBOOT_FAIL rc=%ld errno=%d (%s)\n", rc, errno, strerror(errno));
+    flush_log_to("/data/usb-init.log");
+    free(ko_buf);
+
+out_umount:
+    umount(p1_mnt);
+out_cleanup:
+    rmdir(p1_mnt);
+    unlink(sda1_node);
+}
+
 static int verify_rootfs_tree(const char *root, const char **failed_path) {
     static const struct {
         const char *rel;
@@ -483,6 +796,7 @@ static void mount_or_ignore_busy(const char *src, const char *target, const char
 
 static void fallback_nor(void) __attribute__((noreturn));
 static void fallback_nor(void) {
+    flush_log_to("/data/usb-init.log");
     if (g_log_fd >= 0) {
         fsync(g_log_fd);
         close(g_log_fd);
@@ -523,31 +837,36 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    g_log_fd = open("/data/usb-init.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    logf_line("tc002-usb-init start (pid=%d)\n", (int)getpid());
-
     mount_or_ignore_busy("proc", "/proc", "proc");
     mount_or_ignore_busy("sysfs", "/sys", "sysfs");
     mount_or_ignore_busy("tmpfs", "/tmp", "tmpfs");
 
+    g_log_fd = open("/tmp/usb-init.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    logf_line("tc002-usb-init start (pid=%d)\n", (int)getpid());
+
     int hfd = open("/sys/bus/platform/devices/soc:usbotg/usb_host", O_RDONLY);
     if (hfd < 0) {
-        logf_line("open usb_host failed: %s; fallback NOR\n", strerror(errno));
-        fallback_nor();
-    }
-    char hbuf[65];
-    ssize_t hn = read(hfd, hbuf, sizeof(hbuf) - 1);
-    close(hfd);
-    if (hn > 0) {
-        hbuf[hn] = '\0';
-        for (ssize_t i = 0; i < hn; i++) {
-            if (hbuf[i] == '\n' || hbuf[i] == '\r') {
-                hbuf[i] = ' ';
-            }
+        if (errno == ENOENT) {
+            logf_line("soc:usbotg not present (native EHCI host mode)\n");
+        } else {
+            logf_line("open usb_host failed: %s; fallback NOR\n", strerror(errno));
+            fallback_nor();
         }
-        logf_line("usb_host reply: %s\n", hbuf);
     } else {
-        logf_line("usb_host read len=%zd errno=%s\n", hn, strerror(errno));
+        char hbuf[65];
+        ssize_t hn = read(hfd, hbuf, sizeof(hbuf) - 1);
+        close(hfd);
+        if (hn > 0) {
+            hbuf[hn] = '\0';
+            for (ssize_t i = 0; i < hn; i++) {
+                if (hbuf[i] == '\n' || hbuf[i] == '\r') {
+                    hbuf[i] = ' ';
+                }
+            }
+            logf_line("usb_host reply: %s\n", hbuf);
+        } else {
+            logf_line("usb_host read len=%zd errno=%s\n", hn, strerror(errno));
+        }
     }
 
     /* Phase A: wait up to 2.5s for USB device 1-1 or sda2 */
@@ -589,6 +908,7 @@ int main(int argc, char **argv) {
         fallback_nor();
     }
 
+    maybe_softboot();
     maybe_apply_pending_rootfs("/tmp/sda2");
 
     if (mount("/tmp/sda2", "/mnt/usb1", "squashfs", MS_RDONLY, NULL) != 0) {
@@ -604,7 +924,57 @@ int main(int argc, char **argv) {
         fallback_nor();
     }
 
-    logf_line("PIVOT_START dev=%u:%u\n", maj, min);
+    int want_premount = (access("/mnt/usb1/etc/usb-data-premount", F_OK) == 0);
+    int data_mounted = 0;
+    int data_on_sda3 = 0;
+
+    if (want_premount) {
+        unsigned maj3 = 0, min3 = 0;
+        if (proc_filesystems_has("ext4") &&
+            parse_sys_dev("/sys/block/sda/sda3/dev", &maj3, &min3) == 0) {
+            unlink("/tmp/sda3");
+            if (mknod("/tmp/sda3", S_IFBLK | 0600, makedev(maj3, min3)) != 0) {
+                logf_line("sda3 mknod failed: %s\n", strerror(errno));
+            } else if (mount("/tmp/sda3", "/mnt/usb1/data", "ext4",
+                             MS_NOATIME | MS_NODIRATIME, NULL) != 0) {
+                logf_line("sda3 ext4 mount failed: %s\n", strerror(errno));
+            } else if (access("/mnt/usb1/data/awtrix-ng", F_OK) == 0 &&
+                       access("/mnt/usb1/data/bin/sshd.sh", X_OK) == 0) {
+                data_mounted = 1;
+                data_on_sda3 = 1;
+                logf_line("DATA_MOUNTED src=sda3 fstype=ext4 dev=%u:%u\n", maj3, min3);
+            } else {
+                logf_line("sda3 missing cloned /data payload; unmounting\n");
+                umount("/mnt/usb1/data");
+            }
+            unlink("/tmp/sda3");
+        }
+
+        if (!data_on_sda3) {
+            logf_line("DATA_FALLBACK src=mtd:data fstype=jffs2\n");
+            flush_log_to("/data/usb-init.log");
+            sync();
+            if (mount("/data", "/mnt/usb1/data", NULL, MS_MOVE, NULL) == 0) {
+                data_mounted = 1;
+            } else {
+                logf_line("MS_MOVE /data -> /mnt/usb1/data failed: %s; trying mtd:data\n",
+                          strerror(errno));
+                if (mount("mtd:data", "/mnt/usb1/data", "jffs2",
+                          MS_NOATIME | MS_NODIRATIME, NULL) == 0) {
+                    data_mounted = 1;
+                }
+                umount2("/data", MNT_DETACH);
+            }
+        }
+    }
+
+    logf_line("PIVOT_START dev=%u:%u premount=%d sda3=%d\n",
+              maj, min, want_premount, data_on_sda3);
+    if (want_premount && data_on_sda3) {
+        flush_log_to("/mnt/usb1/data/usb-init.log");
+    } else if (!want_premount) {
+        flush_log_to("/data/usb-init.log");
+    }
     if (g_log_fd >= 0) {
         fsync(g_log_fd);
         close(g_log_fd);
@@ -615,9 +985,16 @@ int main(int argc, char **argv) {
     umount("/sys");
     umount("/proc");
     sync();
-    umount("/data");
+    if (!want_premount) {
+        umount("/data");
+    } else if (data_on_sda3) {
+        umount2("/data", MNT_DETACH);
+    }
 
     if (chdir("/mnt/usb1") != 0) {
+        if (data_mounted) {
+            umount2("/mnt/usb1/data", MNT_DETACH);
+        }
         umount("/mnt/usb1");
         fallback_nor();
     }
@@ -625,6 +1002,9 @@ int main(int argc, char **argv) {
     if (syscall(SYS_pivot_root, ".", "mnt/usbotg") != 0) {
         if (chdir("/") != 0) {
             /* ignore */
+        }
+        if (data_mounted) {
+            umount2("/mnt/usb1/data", MNT_DETACH);
         }
         umount("/mnt/usb1");
         char *const init_argv[] = {"/sbin/init", NULL};

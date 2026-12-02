@@ -8,3 +8,10 @@ service-rs/target/
 .env
 *.key
 *.pem
+scripts/tc002-softboot/*.ko
+scripts/tc002-softboot/*.o
+scripts/tc002-softboot/*.mod.c
+scripts/tc002-softboot/.*.cmd
+scripts/tc002-softboot/.tmp_versions/
+scripts/tc002-softboot/Module.symvers
+scripts/tc002-softboot/modules.order
