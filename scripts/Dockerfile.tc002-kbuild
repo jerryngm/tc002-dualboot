@@ -1,0 +1,21 @@
+FROM debian:bookworm-slim
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential \
+    gcc-arm-linux-gnueabihf \
+    binutils-arm-linux-gnueabihf \
+    bc \
+    bison \
+    flex \
+    libssl-dev \
+    libelf-dev \
+    u-boot-tools \
+    xz-utils \
+    lzop \
+    device-tree-compiler \
+    git \
+    kmod \
+    cpio \
+    python3 \
+    python-is-python3 \
+    ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
