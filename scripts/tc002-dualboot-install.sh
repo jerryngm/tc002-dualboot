@@ -9,7 +9,8 @@ Provision a pure-factory Ulanzi TC002 over Wi-Fi ADB (port 5555) for Method 1
 USB dual-boot (U-Boot ENV-only block 4 update + /data/bin/tc002-usb-init).
 
 Safety guarantees:
-  - Requires stock kernel (#1624 SMP PREEMPT) before touching SPI NOR.
+  - Refuses to run from a USB/softbooted custom kernel (checks cmdline lacks
+    softboot=1 and /etc/usb-booted is absent) so NOR writes only run on stock.
   - Backs up mtd0..mtd5 with SHA256SUMS.txt before any write.
   - Never writes to mtd1..mtd5 or mtd7; only updates mtd0 block 4 after
     passing --verify-only and confirms full 320 KiB readback SHA-256.
@@ -107,11 +108,13 @@ adb_connect_checked || { echo "ERROR: cannot reach ${TARGET} via ADB" >&2; exit 
 
 echo "==> 2. Checking kernel & factory state"
 PROC_VERSION="$(adb_sh "cat /proc/version")"
+PROC_CMDLINE="$(adb_sh "cat /proc/cmdline")"
+USB_BOOTED_PRESENT="$(adb_sh "[ -f /etc/usb-booted ] && echo YES || echo NO")"
 echo "    version: ${PROC_VERSION}"
-printf '%s\n' "${PROC_VERSION}" | grep -q "#1624 SMP PREEMPT" || {
-  echo "ERROR: target is not running stock #1624 kernel; refusing to write NOR mtd0" >&2
+if printf '%s\n' "${PROC_CMDLINE}" | grep -q "softboot=1" || [ "${USB_BOOTED_PRESENT}" = "YES" ]; then
+  echo "ERROR: target is running a softboot/USB-pivoted environment; unplug USB and reboot to stock NOR before writing mtd0" >&2
   exit 1
-}
+fi
 
 EASYUI_CFG="$(adb_sh "cat /res/etc/EasyUI.cfg 2>/dev/null || true")"
 if ! printf '%s\n' "${EASYUI_CFG}" | grep -q '/res/lib/libzkgui.so'; then

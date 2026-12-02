@@ -40,7 +40,7 @@ With **no USB drive plugged in**, run:
 ```
 
 What [tc002-dualboot-install.sh](../scripts/tc002-dualboot-install.sh) does automatically and safely:
-1. Confirms the clock is running the stock `#1624` kernel.
+1. Confirms the clock is booted from stock internal NOR (refuses if `softboot=1` or `/etc/usb-booted` is present, regardless of stock kernel build number).
 2. Backs up your clock's exact factory `mtd0`..`mtd5` + `/proc/cmdline`, `/proc/mtd`, `/etc/init.rc` to a timestamped `backups/tc002-factory-<timestamp>/` directory with `SHA256SUMS.txt`.
 3. Builds a unit-specific U-Boot ENV block (`mtd0` block 4, preserving your device's exact `BOOT0` + `U-Boot` binary `[0x00000..0x4DFFF]`) via [build-tc002-env.py](../scripts/build-tc002-env.py) (`--profile linux-usb-pivot`).
 4. Runs `tc002-mtd-write-block --verify-only`, writes **only** `mtd0` block 4 (`--write`), and re-verifies full 320 KiB `mtd0` SHA-256 over `adb pull`.
@@ -93,7 +93,7 @@ Partition the USB flash drive with MBR (`fdisk` / `parted` on Linux):
 
 ## Step 5 — Full Revert to 100% Out-of-Box Factory
 
-1. Ensure you are booted on stock `#1624` (unplug USB, or set `softboot.fail`).
+1. Ensure you are booted from internal NOR on the stock kernel (unplug USB, or set `softboot.fail`).
 2. Extract block 4 (`0x40000..0x4FFFF`) from your backup `mtd0-BOOT0.bin` and flash it back with `tc002-mtd-write-block --verify-only` followed by `--write` (confirming full `mtd0` SHA-256 matches your original `SHA256SUMS.txt`).
 3. Remove `/data/bin/tc002-usb-init` and `/data/usb-init.log` (or hold the physical reset button for 5 s to wipe `/data/*`), then reboot.
 
