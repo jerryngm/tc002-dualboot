@@ -263,7 +263,7 @@ func (c *Client) readStreamToLocked(localID, remoteID uint32, dst io.Writer) err
 }
 
 // Shell executes cmd over the ADB shell: service and extracts its exit code
-// reliably using `; echo; echo RC=$?`.
+// reliably using `; __rc=$?; echo; echo RC=$__rc` (preserving $? before echo).
 func (c *Client) Shell(ctx context.Context, cmd string) (string, int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -273,7 +273,7 @@ func (c *Client) Shell(ctx context.Context, cmd string) (string, int, error) {
 	}
 	defer c.clearDeadline()
 
-	wrapped := fmt.Sprintf("shell:%s; echo; echo RC=$?", strings.TrimRight(cmd, " \t\r\n;"))
+	wrapped := fmt.Sprintf("shell:%s; __rc=$?; echo; echo RC=$__rc", strings.TrimRight(cmd, " \t\r\n;"))
 	localID, remoteID, err := c.openStreamLocked(wrapped)
 	if err != nil {
 		return "", -1, err

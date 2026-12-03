@@ -37,6 +37,7 @@ var (
 type Transport interface {
 	Shell(ctx context.Context, cmd string) (stdout string, exitCode int, err error)
 	Push(ctx context.Context, src io.Reader, remotePath string, mode os.FileMode) (int64, error)
+	Pull(ctx context.Context, remotePath string, dst io.Writer) (int64, error)
 	ExecOrChunkedPull(ctx context.Context, devicePath string, totalSize int64, dst io.Writer, progress func(done, total int64)) (usedFallback bool, err error)
 	Close() error
 }
@@ -159,15 +160,29 @@ func (in *Installer) stageAndVerify(ctx context.Context, tr Transport, data []by
 	}
 
 	out, rc, err := tr.Shell(ctx, fmt.Sprintf("sha256sum %s", remotePath))
-	if err != nil || rc != 0 {
-		return fmt.Errorf("verify sha256 on device for %s failed (rc=%d, err=%v): %s", remotePath, rc, err, out)
+	if err == nil && rc == 0 {
+		if gotSHA := parseFirstHexToken(out); gotSHA != "" {
+			if gotSHA != wantSHA {
+				return fmt.Errorf("on-device sha256 mismatch for %s: got %s, want %s", remotePath, gotSHA, wantSHA)
+			}
+			return nil
+		}
 	}
-	gotSHA := parseFirstHexToken(out)
-	if gotSHA == "" {
-		return fmt.Errorf("verify sha256 on device for %s: unparseable output %q", remotePath, out)
+
+	// Stock TC002 busybox lacks sha256sum (or prints not found); verify via sync:RECV readback.
+	in.emit("stage", LevelInfo, fmt.Sprintf("sha256sum unavailable on device for %s; verifying via sync:RECV readback", remotePath))
+	var readback bytes.Buffer
+	pulled, pullErr := tr.Pull(ctx, remotePath, &readback)
+	if pullErr != nil {
+		return fmt.Errorf("verify readback for %s failed (sha256sum rc=%d err=%v out=%q): %w", remotePath, rc, err, out, pullErr)
 	}
+	if pulled != int64(len(data)) {
+		return fmt.Errorf("readback size mismatch for %s: got %d bytes, expected %d", remotePath, pulled, len(data))
+	}
+	gotSum := sha256.Sum256(readback.Bytes())
+	gotSHA := hex.EncodeToString(gotSum[:])
 	if gotSHA != wantSHA {
-		return fmt.Errorf("on-device sha256 mismatch for %s: got %s, want %s", remotePath, gotSHA, wantSHA)
+		return fmt.Errorf("readback sha256 mismatch for %s: got %s, want %s", remotePath, gotSHA, wantSHA)
 	}
 	return nil
 }

@@ -149,10 +149,14 @@ func (s *fakeADBServer) runExec(cmd string) []byte {
 }
 
 func (s *fakeADBServer) runShell(cmd string) string {
-	// Strip the `; echo; echo RC=$?` wrapper to dispatch the inner command.
+	// Strip the `; __rc=$?; echo; echo RC=$__rc` wrapper to dispatch the inner command.
+	// Fail explicitly if the buggy `; echo; echo RC=$?` form is ever sent.
+	if strings.Contains(cmd, "; echo; echo RC=$?") {
+		return "clobbered RC by intermediate echo\nRC=0\n"
+	}
 	inner := cmd
 	hasRC := false
-	if idx := strings.Index(cmd, "; echo; echo RC=$?"); idx >= 0 {
+	if idx := strings.Index(cmd, "; __rc=$?; echo; echo RC=$__rc"); idx >= 0 {
 		inner = strings.TrimSpace(cmd[:idx])
 		hasRC = true
 	}

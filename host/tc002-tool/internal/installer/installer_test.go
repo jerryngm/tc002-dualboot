@@ -30,6 +30,8 @@ type mockTransport struct {
 	planRes          PlanResult
 	rebooted         bool
 	corruptRemoteSHA string // if non-empty, return wrong sha256sum for this path
+	missingSha256sum bool   // simulate stock busybox without sha256sum
+	corruptPullData  bool   // corrupt bytes returned by Pull()
 	installExitCode  int
 	restoreCalled    bool
 	restoreCmd       string
@@ -102,6 +104,19 @@ func (m *mockTransport) Push(_ context.Context, src io.Reader, remotePath string
 	return int64(len(b)), nil
 }
 
+func (m *mockTransport) Pull(_ context.Context, remotePath string, dst io.Writer) (int64, error) {
+	b, ok := m.pushed[remotePath]
+	if !ok {
+		return 0, fmt.Errorf("missing mock pushed file %s", remotePath)
+	}
+	out := append([]byte(nil), b...)
+	if m.corruptPullData && len(out) > 0 {
+		out[0] ^= 0xFF
+	}
+	n, err := dst.Write(out)
+	return int64(n), err
+}
+
 func (m *mockTransport) ExecOrChunkedPull(_ context.Context, devicePath string, _ int64, dst io.Writer, _ func(done, total int64)) (bool, error) {
 	data, ok := m.mtdData[devicePath]
 	if !ok {
@@ -118,6 +133,9 @@ func (m *mockTransport) Shell(_ context.Context, cmd string) (string, int, error
 		return "", 0, nil
 
 	case strings.HasPrefix(cmd, "sha256sum "):
+		if m.missingSha256sum {
+			return "/bin/sh: sha256sum: not found", 127, nil
+		}
 		path := strings.TrimSpace(strings.TrimPrefix(cmd, "sha256sum "))
 		if m.corruptRemoteSHA == path {
 			return "0000000000000000000000000000000000000000000000000000000000000000  " + path, 0, nil
@@ -383,5 +401,35 @@ func TestOtherOperationsFollowFrozenContractFlags(t *testing.T) {
 		if !found {
 			t.Fatalf("missing contract command %q in %v", want, mock.commands)
 		}
+	}
+}
+
+func TestStagingFallsBackToSyncRecvWhenSha256sumMissing(t *testing.T) {
+	mock := newMockTransport()
+	mock.missingSha256sum = true
+
+	inst := New(Config{
+		Addr:       "192.0.2.10:5555",
+		Dial:       func(context.Context, string) (Transport, error) { return mock, nil },
+		LoadAssets: fakeAssetLoader,
+	})
+	st, err := inst.Status(context.Background())
+	if err != nil {
+		t.Fatalf("expected Status to succeed via sync:RECV readback fallback, got: %v", err)
+	}
+	if st.State != "factory" {
+		t.Fatalf("unexpected state %q", st.State)
+	}
+
+	mockBad := newMockTransport()
+	mockBad.missingSha256sum = true
+	mockBad.corruptPullData = true
+	instBad := New(Config{
+		Addr:       "192.0.2.10:5555",
+		Dial:       func(context.Context, string) (Transport, error) { return mockBad, nil },
+		LoadAssets: fakeAssetLoader,
+	})
+	if _, err := instBad.Status(context.Background()); err == nil || !strings.Contains(err.Error(), "readback sha256 mismatch") {
+		t.Fatalf("expected readback sha256 mismatch error, got: %v", err)
 	}
 }
