@@ -1,0 +1,16 @@
+format=1
+payload=custom-4.9.84-r17
+kernel=payload/custom-4.9.84-r17/zImage
+kernel_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+dtb=
+dtb_sha256=
+initrd=payload/custom-4.9.84-r17/initrd.cpio.gz
+initrd_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+loader=loader/tc002-softboot-1624.ko
+loader_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+kernel_addr=0x20008000
+dtb_addr=0x21f00000
+initrd_addr=0x22000000
+cmdline=console=ttyS0,115200 LX_MEM=0x3FE0000 mma_heap=mma_heap_name0,miu=0,sz=0x800000 cma=2M highres=on mmap_reserved=fb,miu=0,sz=0x300000,max_start_off=0x3300000,max_end_off=0x3600000 loglevel=0
+wdt=45
+max_attempts=2
