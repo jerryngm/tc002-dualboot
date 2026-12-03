@@ -49,15 +49,17 @@ tc002_cpu0_tramp_start:
 
 	mov	r0, #0
 	mvn	r1, #0				@ r1 = 0xffffffff (DT/ATAG machine nr)
-	ldr	r2, .Latag_dst_pa		@ 0x20000100
-	ldr	r3, .Lkernel_ep_pa		@ 0x20008000 (ARM entry point)
+	ldr	r4, .Lr2_slot_pa		@ 0x23FE1F0C (DTB or ATAG PA slot)
+	ldr	r2, [r4]
+	ldr	r4, .Lr3_slot_pa		@ 0x23FE1F10 (kernel entry PA slot)
+	ldr	r3, [r4]
 	bx	r3
 
 	.align 2
 .Lstage_pa:		.word 0x23FE1F04
 .Ldesc_base_pa:		.word 0x23FE2000
-.Latag_dst_pa:		.word 0x20000100
-.Lkernel_ep_pa:		.word 0x20008000
+.Lr2_slot_pa:		.word 0x23FE1F0C
+.Lr3_slot_pa:		.word 0x23FE1F10
 tc002_cpu0_tramp_end:
 
 	.arm
