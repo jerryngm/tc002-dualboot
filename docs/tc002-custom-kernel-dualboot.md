@@ -1,83 +1,80 @@
-# Ulanzi TC002 Custom Linux 4.9.84 Kernel & Fail-Safe USB Dual-Boot
+# Ulanzi TC002 Custom Linux 4.9.84 Kernel & Fail-Safe 2-Mode USB Dual-Boot
 
-This document captures the completed Path B architecture, live verification results, and engineering lessons learned for running a custom-built `4.9.84` kernel and isolated USB rootfs/`/data` stack on the Ulanzi TC002 (SigmaStar `pioneer3` / SSD210, dual Cortex-A7, 64 MB DDR, 32 MB SPI NOR) **without modifying U-Boot (`mtd0`) or the stock NOR `KERNEL` (`mtd1`)**.
+This document describes the finalized **4-layer (`L0`–`L3`) dual-boot platform**, custom `pioneer3` Linux `4.9.84` payload, and engineering lessons learned for the Ulanzi TC002 (SigmaStar `pioneer3` / SSD210, dual Cortex-A7, 64 MB DDR, 32 MB SPI NOR) **without replacing U-Boot (`mtd0[0x00000..0x4DFFF]`) or touching NOR `KERNEL`/`rootfs`/`res` (`mtd1`–`mtd5`)**.
 
----
-
-## 1. What Was Achieved
-
-### 1.1 Zero-MTD-Write Path B Softboot (`tc002-softboot.ko`)
-- U-Boot executes unmodified from SPI NOR `mtd0` and boots the stock LZMA `KERNEL` (`mtd1`, `#1624`) into the stock NOR `/data` entry hook `/data/bin/tc002-usb-init`.
-- [scripts/tc002-usb-init.c](../scripts/tc002-usb-init.c) checks `/mnt/usb1` (`sda1` FAT32) for `softboot.once` or `softboot.auto` (guarded by `softboot.fail`) and loads [scripts/tc002-softboot/tc002_softboot.c](../scripts/tc002-softboot/tc002_softboot.c) + [softboot_tramp.S](../scripts/tc002-softboot/softboot_tramp.S).
-- `tc002-softboot.ko` reads `Image.next` (custom uncompressed `Image` with appended DTB) and `softboot.cmdline`, parks CPU1 cleanly via hotplug, copies the payload into SDRAM via the ID-mapped trampoline in SRAM/DDR, and boots straight into the custom kernel with `softboot=1`.
-- Neither `mtd0` (`BOOT0`/`ENV`) nor `mtd1` (`KERNEL`) is ever written (`mtd0` SHA-256 unchanged at `f70fd9a85eb943ca8f38e0f3e7558c597f031a71a817106ff42ab6dd4d530b8f`).
-
-### 1.2 Custom `pioneer3` Linux `4.9.84` Kernel + Cleanroom Drivers
-Built inside Docker (`tc002-kbuild:bookworm`, GCC 12.2 ARMv7 hard-float) on an `ext4` volume (`tc002-kernel-src`) using [scripts/tc002-kernel/apply-patches.sh](../scripts/tc002-kernel/apply-patches.sh):
-- **Enabled features:** `ext4` (with `ext3`/`ext2`), `overlayfs`, `zram` + LZ4 + swap, `IPv6`, `CONFIG_SS_MSPI` + `CONFIG_SPI_SPIDEV` (`/dev/spidev0.0`), and stripped loadable modules (`/lib/modules/4.9.84/`, including `usbserial.ko`, USB network, HID, and audio modules).
-- **Cleanroom drivers written from behavioral specs:**
-  - [zkswe_net_pm.c](../scripts/tc002-kernel/zkswe_net_pm.c): `zkswe,net-pm` Wi-Fi/BT power sequencing & `sigmastar_mmc_rescan_card()` SDIO rescan.
-  - [zkswe_oflash.c](../scripts/tc002-kernel/zkswe_oflash.c): `/dev/oflash` SPI NOR OTP/UniqueID/MD5/sbox ioctl parity (`DRV_SPINOR_ReadOTP`/`DRV_SPINOR_ReadUniqueID`, byte-for-byte identical output vs stock `probe-oflash`).
-  - [zkswe_ssd_knob.c](../scripts/tc002-kernel/zkswe_ssd_knob.c): `zkswe,ssd-knob` rotary encoder registering `knob_key` (`EV_ABS`/`ABS_X`, `0xdead:0xbeef`) with IRQ + 1 ms hrtimer polling fallback.
-  - [zkswe_otg_stub.c](../scripts/tc002-kernel/zkswe_otg_stub.c): `zkswe,sstar-otg` `otg_role` sysfs stub (`usb_host`) + interruptibly-blocking `/dev/android_adb` miscdevice so stock `adbd` sleeps idle at 0% CPU instead of binding TCP `0.0.0.0:5555`.
-- **Full stock module & userland compatibility:** All 13 stock runtime `.ko` modules (`mhal`, `mi_common`, `mi_sys`, `mi_gfx`, `mi_rgn`, `mi_ao`, `mi_panel`, `mi_disp`, `fbdev`, `loop`, `awtrix_pcm`, `aic8800_bsp`, `aic8800_fdrv`), AWTRIX NG 1.3.0 LED matrix display + Wi-Fi (`502wifi`), `weather` service (`:8081/health`), and Dropbear SSH (`:22`/`:::22`) run cleanly.
-
-### 1.3 Zero-UART Persistent `ramlog` + Fail-Safe `softboot.auto`
-- Kernel `printk` mirrors into U-Boot-untouched SDRAM at PA `0x23FE2000` (VA `0xF9802000`, mapped in `arch/arm/mach-sstar/pioneer3/soc.c`), inspected after watchdog resets via [tc002_ramlog_tool.c](../scripts/tc002-kernel/tc002_ramlog_tool.c) (`/data/bin/tc002-ramlog-tool --dump`).
-- Every `softboot.auto` boot creates `/mnt/usb1/softboot.fail` before `init_module` and arms the SoC 12 MHz hardware watchdog for **45 s** (`wdt_sec=45`).
-- `/usr/local/bin/tc002-softboot-confirm.sh` (baked into `rootfs-usb.sqsh` via [scripts/build-tc002-usb-phase1.sh](../scripts/build-tc002-usb-phase1.sh)):
-  1. Waits up to 30 s for Dropbear (`kill -0` on `/tmp/dropbear.pid`) and immediately disarms the WDT via `/data/bin/tc002-ramlog-tool --disarm-wdt`.
-  2. Waits up to 30 s for `http://127.0.0.1/api/v1/device` (AWTRIX NG live) and `/mnt/usb1` mounted.
-  3. Only then deletes `/mnt/usb1/softboot.fail` + `sync`. If anything stalls or fails, either the 45 s WDT resets the board or `softboot.fail` keeps the next reboot on stock `#1624`.
-
-### 1.4 Complete NOR vs USB `/data` Isolation (`sda3` `ext4`) & Auto-Zram
-- **USB `/dev/block/sda3` (13.7 GB):** Formatted as Linux 4.9-compatible `ext4` (`-L tc002-data -O ^huge_file,^orphan_file,^metadata_csum,^metadata_csum_seed,^64bit`) and populated from NOR `/data`.
-- **`/etc/usb-data-premount` pre-mount in `tc002-usb-init`:** Before `pivot_root`, `tc002-usb-init` checks `/proc/filesystems` for `ext4`:
-  - **Custom kernel (`softboot=1`):** Mounts `sda3` (`ext4`) directly onto the new rootfs `/data`, verifies `awtrix-ng` + `bin/sshd.sh`, writes `/tmp/usb-init.log` to `/mnt/usb1/data/usb-init.log`, and `umount2("/data", MNT_DETACH)` detaches NOR `mtd:data` with **zero NOR writes**.
-  - **Stock kernel fallback (`#1624`, no `ext4`):** Falls back cleanly via `MS_MOVE` (`mtd:data`) to `/mnt/usb1/data` so recovery SSH & AWTRIX keep working.
-- **Read-only NOR inspection:** `ssd_init.sh` mounts `mtd:data` read-only at `/mnt/nor-data` (`jffs2, ro`) when `/data` is `ext4`. Writing to `/mnt/nor-data` fails with `Read-only file system`, and `/mnt/nor-data/usb-init.log` SHA-256 stayed identical (`47ba250e96dc158fd06dc3561fab1dcf0e3fc46edc3656bf283d8a12a904b41b`) across two consecutive reboots.
-- **Auto-zram:** `ssd_init.sh` initializes `/dev/block/zram0` with **16 MiB LZ4** compressed swap (`cat /proc/swaps`) on every USB boot.
+*(Historical prototype scripts such as `tc002-usb-init.c`, `build-tc002-env-dev.py`, `tc002-mtd-write-block.c`, and `build-tc002-usb-phase1.sh` are archived for reference only under [scripts/dev/](../scripts/dev/README.md).)*
 
 ---
 
-## 2. Verification Summary (Two Consecutive Unattended Reboots)
+## 1. Finalized Four-Layer Architecture (`L0`–`L3`)
 
-Verified end-to-end across **Reboot #1** (OTA `rootfs-usb.sqsh.pending` apply + `softboot.auto` + `sda3` switch) and **Reboot #2** (unattended `softboot.auto` steady-state), captured in `build/tc002-kernel/priority3-verify.txt`:
-- **Kernel & CPUs:** `Linux awtrixng 4.9.84 #17 SMP PREEMPT Wed Dec 2 12:10:14 UTC 2026 armv7l`, `softboot=1`, `cpus_online: 0-1`, `/etc/usb-booted = tc002-usb-rootfs phase4-dualboot`.
-- **Fail-safe confirmation:** `WDT_DISARMED` + `SOFTBOOT_CONFIRMED`, `/mnt/usb1/softboot.fail` removed automatically, uptime exceeded 55 s without WDT reset.
-- **`/data` isolation:** `/data` mounted `ext4 rw` (13.7 GB); `/mnt/nor-data` mounted `mtd:data jffs2 ro` (`Read-only file system`); `/data/.usb-data-sentinel` persisted from Reboot #1 -> Reboot #2 without appearing in `/mnt/nor-data/`; NOR `usb-init.log` SHA-256 remained `47ba250e...` (0 NOR writes).
-- **Memory & modules:** `/dev/block/zram0` `16380 kB` `[lz4]` swap active; `/usr/local/bin/busybox modprobe usbserial && modprobe -r usbserial` succeeded; all 13 stock runtime modules + IPv6 (`lo`, `wlan0`) loaded; `:80/api/v1/device` and `:8081/health` returned OK; `netstat -lnt` had no TCP `:5555`; `mtd0` SHA-256 unchanged.
+The platform implements a strict **2-mode dual-boot** model (retiring the legacy hybrid "stock kernel + USB rootfs" fallback so NOR `/data` can never be polluted by USB workloads):
+
+- **Mode A — USB OS:** `TC002BOOT` USB stick inserted + valid `tc002boot/manifest.txt` (`format=1`) + verbatim `loader.compat` match -> `stage1` soft-boots the payload kernel (`zImage` + appended DTB + `initrd.cpio.gz`) with `softboot=1 mtdparts=…ro panic=5` and unlocked RAM (`mma_heap=mma_heap_name0,miu=0,sz=0x800000`).
+- **Mode B — Pure Factory:** USB stick unplugged, OR validation/`loader.compat` fails, OR the payload fails health confirmation across `max_attempts` (`last=giveup`) -> stock kernel boots untouched NOR `/sbin/init` with untouched factory NOR `/data` (factory RAM unlock **OFF by default**; optional via `--unlock-ram` / `ram-unlock`).
+
+### 1.1 Host CLI (`tc002-tool`), Device Flasher (`L0`), and `stage1` Selector (`L1`)
+- **Go Host CLI ([host/tc002-tool](../host/tc002-tool/README.md)):** Single static cross-platform binary (`status`, `plan`, `backup`, `install`, `upgrade-stage1`, `ram-unlock --enable|--disable`, `uninstall`, `restore-block4`, `ramlog-dump`) with pure-Go ADB-over-TCP (`:5555`), `exec:` streaming + bounded 512 KiB `dd` + `sync:RECV` fallback, `/tmp/` staging with on-device SHA-256 verification, and `--i-accept-uboot-erase-window` safety gating.
+  - **AWTRIX NG `:5555` note:** Stock factory firmware exposes Wi-Fi ADB on `:5555`, whereas AWTRIX NG disables `:5555` at boot — connect via USB if starting from an AWTRIX NG clock, or use the bundled Dropbear SSH (`-D /data/etc/dropbear` on `:22`) for Wi-Fi updates in Mode A.
+  - **Planned roadmap feature:** Interactive USB payload selector/downloader in `tc002-tool` (and future `cmd/tc002-gui`) during USB setup to optionally download & install the latest AWTRIX NG or future OS payloads onto the USB drive.
+- **Structural `L0` ENV Engine ([platform/tc002-dualboot](../platform/tc002-dualboot/main.c)):** Validates U-Boot redundant ENV copies (`0x4E000`/`0x4F000`, rolling `0..255` serial counter), replaces `init=/sbin/init` -> `init=/bin/sh` in-place, appends the frozen `-- -c` hook strictly at the end of `bootargs` (preserving `mtdparts=` before `--` and `mtd0[0x00000..0x4DFFF]` byte-for-byte), and protects block-4 writes with in-process `mlock()` rollback + `restore-block4` recovery.
+- **Minimal `L1` Boot Selector ([platform/tc002-stage1](../platform/tc002-stage1/main.c), `/data/tc002/stage1`):**
+  1. Fails closed immediately if `/proc/cmdline` is unreadable or contains space-tokenized `softboot=1` (1 s WDT reboot; zero NOR writes).
+  2. Scans `/sys/block/sd*` for FAT32 label `TC002BOOT` (never hardcodes `sda`).
+  3. Parses `tc002boot/manifest.txt` (`format=1`, strict `[A-Za-z0-9._/-]` relative paths), checks `uname -v` verbatim against `tc002boot/loader/loader.compat` (preserving leading `#`), and verifies SHA-256 of `loader`, `kernel`, optional `dtb`, and optional `initrd`.
+  4. Updates `tc002boot/state.txt` (`attempts=N+1`, `last=booting`; or consumes single-shot `boot.once`), `fsync`s, unmounts, and **immediately remounts `TC002BOOT` `MS_RDONLY`** before `SYS_init_module`.
+  5. Dynamically converts stock `mtdparts=` so every NOR partition has `ro`, writes `softboot=1 <mtdparts…ro> panic=5 tc002.attempt=N <manifest cmdline>` to `/tmp/stage1.cmdline`, clamps `wdt_sec` to `10..45` (default `45`), and invokes `SYS_init_module`.
+
+### 1.2 Softboot Loader v2 (`L2`: `tc002-softboot-<build>.ko`)
+Implemented in [tc002_softboot.c](../scripts/tc002-softboot/tc002_softboot.c), [tc002_libfdt.c](../scripts/tc002-softboot/tc002_libfdt.c), and [softboot_tramp.S](../scripts/tc002-softboot/softboot_tramp.S), paired with [loader.compat](../scripts/tc002-softboot/loader.compat):
+- **Boot formats:** Supports compressed ARM **`zImage`** (`0x016F2818` at `+0x24`; reference `4.9.84` payload ships `zImage` + appended DTB + `initrd.cpio.gz` via `ATAG_INITRD2`, halving staging RAM so softboot succeeds cleanly even when factory U-Boot keeps `mma_heap=0x1800000`) as well as uncompressed `Image` and external `board.dtb` patched via `libfdt`.
+- **Non-overlapping staging & TOCTOU closure:** Rejects any `alloc_page()` physical page overlapping `[kernel_addr, kernel_end)`, `[dtb_addr, dtb_end)`, `[initrd_addr, initrd_end)`, or `[ATAG_LOAD_PA, ATAG_END)`; coalesces contiguous physical runs (`ATAG_OFF=0xE000`, up to 4,096 descriptors guarded by `BUILD_BUG_ON`); and re-verifies SHA-256 over the staged RAM pages before shutting down.
+- **Hardened reset path:** Refuses `init_module` with `-EPERM` under `softboot=1`, arms the 12 MHz SoC WDT (`10..45` s) **before** `kernel_restart_prepare()`, parks CPU1 cleanly (spinning into a 1 s WDT reset on timeout rather than jumping into unparked memory), and jumps through the identity-mapped trampoline into the payload kernel.
+
+### 1.3 Custom `pioneer3` Linux `4.9.84` Kernel + Cleanroom Drivers (`L3`)
+Built in Docker ([Dockerfile.tc002-kbuild](../scripts/Dockerfile.tc002-kbuild)) using [apply-patches.sh](../scripts/tc002-kernel/apply-patches.sh) and [pioneer3-tc002-custom.config](../scripts/tc002-kernel/pioneer3-tc002-custom.config):
+- **Enabled features:** `CONFIG_BLK_DEV_INITRD=y`, `CONFIG_RD_GZIP=y`, `ext4` (`ext3`/`ext2`), `overlayfs`, `zram` + LZ4 + swap, `IPv6`, `CONFIG_SS_MSPI` + `CONFIG_SPI_SPIDEV` (`/dev/spidev0.0`), and stripped loadable modules (`/lib/modules/4.9.84/`). `CONFIG_BLK_DEV_LOOP` stays unset to preserve stock `loop.ko` compatibility.
+- **Cleanroom drivers & Review 1 hardening:**
+  - [zkswe_net_pm.c](../scripts/tc002-kernel/zkswe_net_pm.c): Wi-Fi/BT power sequencing & SDIO rescan with mutex-synchronized `wifi_state`.
+  - [zkswe_oflash.c](../scripts/tc002-kernel/zkswe_oflash.c): `/dev/oflash` OTP/UniqueID/MD5/sbox parity with `ctx->lock` across `read`/`write`/`llseek`, `-EINVAL` oversize guard, `-ENODEV` `mmap`, and QSPI bus synchronization with `mtd_serflash`.
+  - [zkswe_ssd_knob.c](../scripts/tc002-kernel/zkswe_ssd_knob.c): Rotary encoder (`0xdead:0xbeef`) preserving repeated same-direction detents across IRQ/polling modes.
+  - [zkswe_otg_stub.c](../scripts/tc002-kernel/zkswe_otg_stub.c): `otg_role` sysfs stub + interruptibly-blocking `/dev/android_adb` miscdevice so stock `adbd` sleeps at 0% CPU without binding TCP `0.0.0.0:5555`.
+- **Compile-time ABI guards (`BUILD_BUG_ON`):** Enforces exact struct layout compatibility (`sizeof(struct sk_buff) == 168`, `struct net_device` offsets, `offsetof(struct request_queue, queuedata) == 0x2e8`, `sizeof(sector_t) == 4`) for all 13 stock proprietary `.ko` modules (`mhal`, `mi_*`, `fbdev`, `loop`, `awtrix_pcm`, `aic8800_*`).
+
+### 1.4 Flashable `tc002-usb-boot.img.xz`, Auto-`p2` `initramfs`, RO Overlay & WDT Confirm
+Built by [build-usb-image.sh](../platform/usb-image/build-usb-image.sh):
+- **Compact 1-partition image:** `tc002-usb-boot.img.xz` ships a single **512 MiB FAT32 partition (`TC002BOOT`, `p1`)** with `p2`–`p4` empty.
+- **Boot #1 `initramfs` auto-`p2` ([init](../platform/usb-image/initramfs/init), [mbr-add-p2.c](../platform/usb-image/initramfs/mbr-add-p2.c)):**
+  1. Scans `/sys/block/sd*` for `TC002BOOT`, mounts `p1` read-only, unpacks project-only `overlay.tar.gz` into `tmpfs` (`/mnt/ovl`), and **unmounts `p1`** before touching MBR (`BLKRRPART` never hits `-EBUSY`).
+  2. Verifies MBR safety (`0x55AA`, FAT32 `p1`, refuses GPT `0xEE` with `GPT_DETECTED` and foreign `p2` with `FOREIGN_P2_PRESENT`; full-disk manual FAT32 sticks with `< 256 MiB` free tail fail cleanly with `NO_DATA_PARTITION`).
+  3. Stages `p2` across remaining sectors (1 MiB aligned, capped at `end_lba <= 0xFFFFFFFE`) with type **`0xDA`** (safe retry across power cuts), formats `TC002DATA` `ext4` (`-O ^huge_file,^orphan_file,^metadata_csum,^metadata_csum_seed,^64bit -E nodiscard,lazy_itable_init=1,lazy_journal_init=1`) while petting WDT, seeds initial Wi-Fi/config (`wpa_supplicant.conf`, `property/`, `setting.ini`, `authorized_keys`) from strictly read-only NOR `mtd:data` (`MS_RDONLY`), writes `/data/.tc002data-ready`, and flips `p2` type **`0xDA` -> `0x83`**.
+- **Zero-proprietary overlay rootfs ([rc.patch.awk](../platform/usb-image/overlay/usr/local/share/tc002/rc.patch.awk)):** Mounts NOR `/dev/mtdblock2` read-only, patches `init.rc` and `ssd_init.sh` in `tmpfs` (enforcing read-only `/config`, `/res`, and `/mnt/nor-data`, activating 16 MiB LZ4 `zram0` swap, starting bundled Dropbear SSH `-D /data/etc/dropbear` on `:22`, and wiring `service zkswe` to [tc002-usb-awtrix.sh](../platform/usb-image/overlay/usr/local/bin/tc002-usb-awtrix.sh)), and switches root into `overlayfs` (`lowerdir=/mnt/ovl:/mnt/mtd2,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work`, no `nandwrite` applet included).
+- **Verified WDT disarm & `vold`-safe state update ([tc002-softboot-confirm.sh](../platform/usb-image/overlay/usr/local/bin/tc002-softboot-confirm.sh), [tc002_ramlog_tool.c](../scripts/tc002-kernel/tc002_ramlog_tool.c)):** Confirms `/data` (`ext4` + `.tc002data-ready`), Dropbear SSH, and `awtrix-tc002d` `:80/api/v1/device` (if installed on `/data/awtrix-ng/release`), disarms WDT in strict glitch-free order (`WDT_CLR=1` -> `L=0` -> `H=0` -> readback `L==0 && H==0`), and **only then** resets `tc002boot/state.txt` (`attempts=0`, `last=ok`), reusing `vold`'s `/proc/mounts` mountpoint when present.
 
 ---
 
-## 3. What We Learned (Engineering Notes & Pitfalls)
+## 2. Engineering Notes & Pitfalls
 
-1. **Struct ABI layout is fragile with proprietary binary `.ko` blobs:**
-   Even on the exact same `4.9.84` source tree, stock prebuilt modules (`mhal.ko`, `mi_*.ko`, `loop.ko`, `aic8800_fdrv.ko`) dereference hardcoded kernel struct offsets:
-   - `CONFIG_XFRM=y` grew `struct sk_buff` from `168` to `176` B and crashed `skb_release_head_state`.
-   - `CONFIG_IPV6=y` inserted `ndisc_ops` mid-`struct net_device` -> fixed cleanly by moving `#if IS_ENABLED(CONFIG_IPV6) const struct ndisc_ops *ndisc_ops; #endif` to the end of `struct net_device` in `include/linux/netdevice.h`.
-   - `CONFIG_CFG80211_WEXT=y` shifted `struct wiphy` (`vendor_commands`) and bloated `struct wireless_dev`, causing a NULL deref inside `nl80211_send_wiphy` under `hostapd`. Keeping only `CONFIG_WIRELESS_EXT=y` matches stock.
-   - `CONFIG_DEBUG_FS=y` (plus `ZSMALLOC_STAT` / `CMA_DEBUGFS`) added 8 B to `struct backing_dev_info`, shifting `request_queue->queuedata` (`0x2e8` -> `0x2f0`) and breaking stock `loop.ko` (`I/O error, dev loop0, sector 0`).
-   - `CONFIG_LBDAF` widens `sector_t` from 32-bit to 64-bit; keep it off and instead format `<2 TB` partitions with `mke2fs -O ^huge_file`.
-2. **Legacy SigmaStar SoC config traps:** Enabling unused stock platform drivers (`CONFIG_MS_RTC`, `MS_EMAC`, `MS_SW_I2C`, `MS_I2C`, `MS_WATCHDOG`) hung early probe during boot. Only enable peripherals wired on the TC002 board.
-3. **GCC 12 + Linux 4.9 kbuild quirks:** Build with `HOSTCFLAGS="-fcommon" KCFLAGS="-Wno-error"`, fix `-march=armv5t` fallback in `arch/arm/Makefile`, and run `make Image` and `make modules` sequentially (combining both targets in one parallel `make` races `zImage`/symbol steps). Always `INSTALL_MOD_STRIP=1` to fit all modules in ~870 KB.
-4. **AWTRIX loader & `adbd` behavioral contracts:**
-   - `libawtrix-loader.so` expects `erasesize = 64 KiB` (`u32_BlkBytesCnt`) in `/proc/mtd`, matching stock flash layout (mainline `mtd_serflash.c` defaulted to 4 KiB `u16_SectorByteCnt`), plus active-low polarity from vendor DT `gpio-key,level` in `gpio_keys_polled.c`.
-   - When `/dev/android_adb` is absent, stock `adbd` falls back to `0.0.0.0:5555`, causing `awtrix-tc002d` to refuse Wi-Fi startup (`adb: tcp-listening tcp 5555`). An interruptibly blocking stub `/dev/android_adb` satisfies `adbd` cleanly.
-5. **External MCU ~60 s watchdog vs SoC WDT:** An external MCU on `ttyS1` cold-resets the board after ~60 s if a hung kernel doesn't pet it, wiping SDRAM (including `ramlog` at `0x23FE2000`). Keep `softboot.wdt <= 45 s` so the SoC's internal WDT resets cleanly while keeping `ramlog` intact.
-6. **Android `ueventd` paths & minimal SSH environment:**
-   - Block devices live at `/dev/block/zram0` and `/dev/block/sda3` (not `/dev/zram0`).
-   - Changing `zram0/comp_algorithm` requires `echo 1 > /sys/block/zram0/reset` first.
-   - Non-interactive Dropbear SSH sessions lack `/usr/local/bin` and `printf`; invoke `/usr/local/bin/busybox <applet>`.
-7. **Modern `e2fsprogs` vs Linux `4.9`:** `e2fsprogs` 1.47 defaults (`orphan_file`, `metadata_csum`, `metadata_csum_seed`, `64bit`, `huge_file`) prevent mounting on Linux `4.9` without `CONFIG_LBDAF`; explicitly disable all five flags in `mke2fs`.
-8. **Avoid live NOR JFFS2 writes from custom kernel:** Even with `erasesize = 65536`, `jffs2` logged `Erase at ... failed immediately: errno -22` (`serflash_erase()` alignment check against `mtd->erasesize`). Isolating `/data` on `sda3` (`ext4`) + RAM-buffering `usb-init.log` + mounting `/mnt/nor-data` read-only avoids all NOR flash wear and erase issues when USB-booted.
+1. **Struct ABI layout with proprietary binary `.ko` blobs:**
+   Stock prebuilt `4.9.84` modules dereference fixed struct offsets:
+   - `CONFIG_XFRM=y` grows `struct sk_buff` (`168` -> `176` B) -> keep off.
+   - `CONFIG_IPV6=y` inserts `ndisc_ops` mid-`struct net_device` -> move `ndisc_ops` to the tail of `struct net_device` in `include/linux/netdevice.h`.
+   - `CONFIG_CFG80211_WEXT=y` shifts `struct wiphy` -> keep only `CONFIG_WIRELESS_EXT=y`.
+   - `CONFIG_DEBUG_FS=y` shifts `request_queue->queuedata` (`0x2e8` -> `0x2f0`), breaking `loop.ko` -> keep off (and keep `CONFIG_BLK_DEV_LOOP` unset).
+   - `CONFIG_LBDAF` widens `sector_t` to 64-bit -> keep 32-bit `sector_t`, cap `p2` `end_lba <= 0xFFFFFFFE`, and format `ext4` with `-O ^huge_file,^orphan_file,^metadata_csum,^metadata_csum_seed,^64bit`.
+2. **Split-placement `bootargs` invariant in `L0`:** Stock `init=/sbin/init` sits mid-`bootargs` before `LX_MEM=` and `mtdparts=`. Because Linux stops parsing kernel parameters at `--`, `init=/bin/sh` must be substituted in-place while `-- -c "..."` is appended strictly at the very end of `bootargs`.
+3. **External MCU ~60 s watchdog vs SoC WDT:** An external MCU on `ttyS1` cold-resets the board after ~60 s on a hard hang, wiping SDRAM `ramlog` (`0x23FE2000`). Clamping `wdt <= 45` s ensures the internal SoC WDT resets cleanly while preserving `ramlog`.
+4. **AWTRIX `erasesize` & `:5555` checks:** `libawtrix-loader.so` expects `erasesize = 64 KiB` in `/proc/mtd` and never opens `/dev/mtd*` `O_RDWR` under `mtdparts=…ro`; blocking `/dev/android_adb` prevents stock `adbd` from opening TCP `:5555` (`awtrix-tc002d` refuses Wi-Fi startup if `:5555` is listening).
 
 ---
 
-## 4. Operations & Recovery Quick Reference
+## 3. Operations & Recovery Quick Reference
 
-- **Boot completely stock (zero USB rootfs/kernel):** Unplug the USB flash drive and power-cycle. Stock NOR `mtd0`..`mtd6` runs untouched with original `/data`.
-- **Inspect stock NOR `/data` from custom kernel:** Read-only at `/mnt/nor-data`.
-- **Force one-boot fallback to stock `#1624` (with USB plugged in):** `touch /mnt/usb1/softboot.fail && reboot`. Remove `/mnt/usb1/softboot.fail` to re-enable `softboot.auto`.
-- **Read crash/panic logs after a WDT reset:** `/data/bin/tc002-ramlog-tool --dump` (or inspect `/mnt/usb1/softboot-init.log` / `/data/usb-init.log`).
-- **Load extra kernel modules (custom kernel):** `/usr/local/bin/busybox modprobe <name>` (stripped modules installed at `/lib/modules/4.9.84/`).
+- **Mode B (Pure Factory):** Unplug the USB drive and power-cycle. Stock NOR `mtd0`–`mtd6` boots untouched.
+- **Inspect stock NOR `/data` from Mode A (USB OS):** Mounted strictly read-only at `/mnt/nor-data`.
+- **Single-shot trial boot without incrementing `attempts`:** Create an empty `tc002boot/boot.once` file on the `TC002BOOT` FAT32 partition (`stage1` unlinks it before softboot and still enforces the `<= 45` s WDT).
+- **Reset `last=giveup` after fixing a broken USB payload:** Edit `tc002boot/state.txt` on `TC002BOOT` back to `attempts=0` and `last=ok`.
+- **Dump crash/panic `ramlog`:**
+  - From Mode B (Pure Factory over Wi-Fi): `tc002-tool ramlog-dump --host <TC002_IP>`
+  - From Mode A (USB OS over Dropbear SSH): `/usr/local/bin/tc002-ramlog-tool --dump`
+- **Load extra kernel modules (Mode A):** `/usr/local/bin/busybox modprobe <name>` (`/lib/modules/4.9.84/`).
