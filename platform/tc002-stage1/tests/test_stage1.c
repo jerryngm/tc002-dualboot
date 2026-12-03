@@ -1,0 +1,864 @@
+#define _GNU_SOURCE
+#include "../cmdline.h"
+#include "../manifest.h"
+#include "../sha256.h"
+#include "../state.h"
+#include "../stick.h"
+#include "../wdt.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern int stage1_main(int argc, char **argv);
+
+#define STAGE1_RC_SOFTBOOT_OK      0
+#define STAGE1_RC_FALLBACK_FACTORY 10
+#define STAGE1_RC_FAIL_SAFE        42
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __func__, __LINE__, (msg)); \
+        g_fail++; \
+        return; \
+    } \
+} while (0)
+
+/* ---- Mock syscall state for full TC002_ROOT= integration scenarios ---- */
+
+#define MAX_EVENTS 64
+
+typedef struct {
+    char root[256];
+    char uname_version[256];
+    int is_pid1;
+    int early_mount_ebusy;
+    int init_module_rc;
+    int init_module_errno;
+    int mount_ro_active;
+    int usb_ever_unmounted_before_ro;
+    int sync_after_umount_before_ro;
+    int saw_ro_remount_before_init_module;
+    int fail_safe_called;
+    int execv_called;
+    char execv_path[256];
+    int init_module_called;
+    char init_module_args[1024];
+    size_t init_module_len;
+    char last_mounted_usb_src[256];
+
+    char events[MAX_EVENTS][128];
+    int event_count;
+
+    char umounts[16][256];
+    int umount_count;
+
+    char early_mounts[8][64];
+    int early_mount_count;
+} mock_env_t;
+
+static mock_env_t g_mock;
+
+static void mock_reset(const char *root) {
+    memset(&g_mock, 0, sizeof(g_mock));
+    snprintf(g_mock.root, sizeof(g_mock.root), "%s", root);
+    snprintf(g_mock.uname_version, sizeof(g_mock.uname_version),
+             "#1624 SMP PREEMPT Wed May 27 13:08:02 UTC 2026");
+    g_mock.is_pid1 = 1;
+    g_mock.init_module_rc = 0;
+    g_mock.init_module_errno = 0;
+    stage1_log_reset();
+}
+
+static void record_event(const char *ev) {
+    if (g_mock.event_count < MAX_EVENTS) {
+        snprintf(g_mock.events[g_mock.event_count++], 128, "%s", ev);
+    }
+}
+
+static const char *strip_root(const char *path) {
+    size_t rlen = strlen(g_mock.root);
+    if (rlen > 0 && strncmp(path, g_mock.root, rlen) == 0) {
+        return path + rlen;
+    }
+    return path;
+}
+
+static int mock_mount(const char *src, const char *target, const char *fstype,
+                      unsigned long flags, const void *data) {
+    (void)data;
+    const char *rel = strip_root(target);
+    char ev[128];
+    snprintf(ev, sizeof(ev), "mount:%s:%s:flags=%lu", fstype ? fstype : "", rel, flags);
+    record_event(ev);
+
+    if (strcmp(rel, "/proc") == 0 || strcmp(rel, "/sys") == 0 || strcmp(rel, "/tmp") == 0) {
+        if (g_mock.early_mount_count < 8) {
+            snprintf(g_mock.early_mounts[g_mock.early_mount_count++], 64, "%s:%s",
+                     fstype ? fstype : "", rel);
+        }
+        if (g_mock.early_mount_ebusy) {
+            errno = EBUSY;
+            return -1;
+        }
+        return 0;
+    }
+
+    if (strcmp(rel, "/mnt/usb1") == 0) {
+        snprintf(g_mock.last_mounted_usb_src, sizeof(g_mock.last_mounted_usb_src), "%s", src);
+        if ((flags & STAGE1_MS_RDONLY) != 0) {
+            g_mock.mount_ro_active = 1;
+            if (g_mock.usb_ever_unmounted_before_ro && g_mock.sync_after_umount_before_ro) {
+                g_mock.saw_ro_remount_before_init_module = 1;
+            }
+        } else {
+            g_mock.mount_ro_active = 0;
+        }
+        return 0;
+    }
+
+    return 0;
+}
+
+static int mock_umount(const char *target) {
+    const char *rel = strip_root(target);
+    char ev[128];
+    snprintf(ev, sizeof(ev), "umount:%s", rel);
+    record_event(ev);
+
+    if (g_mock.umount_count < 16) {
+        snprintf(g_mock.umounts[g_mock.umount_count++], 256, "%s", rel);
+    }
+    if (strcmp(rel, "/mnt/usb1") == 0) {
+        g_mock.usb_ever_unmounted_before_ro = 1;
+        g_mock.mount_ro_active = 0;
+    }
+    return 0;
+}
+
+static void mock_sync(void) {
+    record_event("sync");
+    if (g_mock.usb_ever_unmounted_before_ro && !g_mock.mount_ro_active) {
+        g_mock.sync_after_umount_before_ro = 1;
+    }
+}
+
+static int mock_mknod_blk(const char *path, unsigned int maj, unsigned int min) {
+    char ev[128];
+    snprintf(ev, sizeof(ev), "mknod:%s:%u:%u", strip_root(path), maj, min);
+    record_event(ev);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        close(fd);
+    }
+    return 0;
+}
+
+static int mock_uname_version(char *buf, size_t buf_sz) {
+    snprintf(buf, buf_sz, "%s", g_mock.uname_version);
+    return 0;
+}
+
+static long mock_init_module(const void *buf, unsigned long len, const char *args) {
+    (void)buf;
+    record_event("init_module");
+    g_mock.init_module_called++;
+    g_mock.init_module_len = (size_t)len;
+    snprintf(g_mock.init_module_args, sizeof(g_mock.init_module_args), "%s", args ? args : "");
+    errno = g_mock.init_module_errno;
+    return g_mock.init_module_rc;
+}
+
+static int mock_execv_init(const char *path, char *const argv[]) {
+    (void)argv;
+    record_event("execv");
+    g_mock.execv_called++;
+    snprintf(g_mock.execv_path, sizeof(g_mock.execv_path), "%s", strip_root(path));
+    return 0;
+}
+
+static void mock_wdt_reboot_1s(void) {
+    record_event("wdt_reboot_1s");
+    g_mock.fail_safe_called++;
+}
+
+static int mock_is_pid1(void) {
+    return g_mock.is_pid1;
+}
+
+static const stage1_sys_hooks_t g_hooks = {
+    .mount_fn         = mock_mount,
+    .umount_fn        = mock_umount,
+    .sync_fn          = mock_sync,
+    .mknod_blk_fn     = mock_mknod_blk,
+    .uname_version_fn = mock_uname_version,
+    .init_module_fn   = mock_init_module,
+    .execv_init_fn    = mock_execv_init,
+    .wdt_reboot_1s    = mock_wdt_reboot_1s,
+    .is_pid1_fn       = mock_is_pid1,
+};
+
+/* ---- Filesystem & FAT32 fixture helpers ---- */
+
+static void mkdir_p(const char *path) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+static int write_text(const char *path, const char *content) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    size_t len = strlen(content);
+    ssize_t w = write(fd, content, len);
+    close(fd);
+    return (w == (ssize_t)len) ? 0 : -1;
+}
+
+static int read_text(const char *path, char *buf, size_t buf_sz) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, buf_sz - 1);
+    close(fd);
+    if (n < 0) return -1;
+    buf[n] = '\0';
+    return 0;
+}
+
+/* Build a valid 512-byte FAT32 BPB sector, optionally with a root dir cluster */
+static int write_fat32_image(const char *path, const char *bpb_label,
+                             const char *root_dir_label) {
+    /*
+     * Layout:
+     *   rsvd_sec_cnt = 2, num_fats = 2, fat_sz_32 = 1, sec_per_clus = 1, root_clus = 2
+     *   data_start_sec = 2 + 2*1 = 4 -> offset 4*512 = 2048
+     * Total image size: 5 sectors (2560 bytes) if root_dir_label != NULL, else 512 bytes.
+     */
+    size_t img_sz = root_dir_label ? 2560U : 512U;
+    uint8_t img[2560];
+    memset(img, 0, sizeof(img));
+
+    img[0] = 0xEB; img[1] = 0x58; img[2] = 0x90;
+    memcpy(img + 3, "MSDOS5.0", 8);
+    /* bytes_per_sec = 512 */
+    img[11] = 0x00; img[12] = 0x02;
+    /* sec_per_clus = 1 */
+    img[13] = 1;
+    /* rsvd_sec_cnt = 2 */
+    img[14] = 2; img[15] = 0;
+    /* num_fats = 2 */
+    img[16] = 2;
+    /* root_ent_cnt = 0, fat_sz_16 = 0 */
+    /* fat_sz_32 = 1 */
+    img[36] = 1;
+    /* root_clus = 2 */
+    img[44] = 2;
+    /* extended boot signature */
+    img[66] = 0x29;
+    /* BPB volume label (11 bytes space-padded at offset 71 / 0x47) */
+    memset(img + 71, ' ', 11);
+    if (bpb_label) {
+        size_t l = strlen(bpb_label);
+        if (l > 11) l = 11;
+        memcpy(img + 71, bpb_label, l);
+    }
+    memcpy(img + 82, "FAT32   ", 8);
+    img[510] = 0x55; img[511] = 0xAA;
+
+    if (root_dir_label) {
+        uint8_t *root = img + 4 * 512;
+        memset(root, ' ', 11);
+        size_t l = strlen(root_dir_label);
+        if (l > 11) l = 11;
+        memcpy(root, root_dir_label, l);
+        root[11] = 0x08; /* ATTR_VOLUME_ID */
+    }
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    ssize_t w = write(fd, img, img_sz);
+    close(fd);
+    return (w == (ssize_t)img_sz) ? 0 : -1;
+}
+
+static void make_sandbox(char *root_out, size_t root_sz) {
+    snprintf(root_out, root_sz, "/tmp/tc002_s1_test_XXXXXX");
+    char *d = mkdtemp(root_out);
+    if (!d) {
+        perror("mkdtemp");
+        exit(1);
+    }
+    char p[512];
+    snprintf(p, sizeof(p), "%s/proc", root_out); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/sys/block", root_out); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/tmp", root_out); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/dev", root_out); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/loader", root_out); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/payload/testp", root_out); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/data", root_out); mkdir_p(p);
+
+    /* Create mock /dev/kmsg file so stage1_kmsg_only appends to it */
+    snprintf(p, sizeof(p), "%s/dev/kmsg", root_out);
+    write_text(p, "");
+
+    setenv("TC002_ROOT", root_out, 1);
+    mock_reset(root_out);
+}
+
+static void setup_stock_cmdline(const char *root, const char *cmdline) {
+    char p[512];
+    snprintf(p, sizeof(p), "%s/proc/cmdline", root);
+    write_text(p, cmdline);
+}
+
+static const char *STOCK_CMDLINE =
+    "console=ttyS0,115200 root=/dev/mtdblock2 ro init=/bin/sh LX_MEM=0x3FE0000 "
+    "mma_heap=mma_heap_name0,miu=0,sz=0x1800000 "
+    "mtdparts=nor0:0x50000(BOOT0),0x1f0000(KERNEL),0x450000(rootfs),"
+    "0x800000(res),0xB0000(config),0x40000(MISC),0x800000(data),0x880000(UDISK) "
+    "-- -c \"exec /data/tc002/stage1\"";
+
+/* Populate a complete valid TC002BOOT stick on sdb1 (with wrong-label sda1) */
+static void setup_valid_stick(const char *root, const char *wdt_str,
+                              int with_dtb, int with_initrd,
+                              const char *extra_cmdline) {
+    char p[512];
+
+    /* sda with wrong label OTHERDISK on sda1 */
+    snprintf(p, sizeof(p), "%s/sys/block/sda/sda1", root); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/sys/block/sda/dev", root); write_text(p, "8:0\n");
+    snprintf(p, sizeof(p), "%s/sys/block/sda/sda1/dev", root); write_text(p, "8:1\n");
+    snprintf(p, sizeof(p), "%s/dev/sda", root); write_text(p, "MBR-NOT-FAT");
+    snprintf(p, sizeof(p), "%s/dev/sda1", root); write_fat32_image(p, "OTHERDISK", NULL);
+
+    /* sdb with TC002BOOT on sdb1 (root dir label overrides NO NAME in BPB) */
+    snprintf(p, sizeof(p), "%s/sys/block/sdb/sdb1", root); mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/sys/block/sdb/dev", root); write_text(p, "8:16\n");
+    snprintf(p, sizeof(p), "%s/sys/block/sdb/sdb1/dev", root); write_text(p, "8:17\n");
+    snprintf(p, sizeof(p), "%s/dev/sdb", root); write_text(p, "MBR-NOT-FAT");
+    snprintf(p, sizeof(p), "%s/dev/sdb1", root); write_fat32_image(p, "NO NAME", "TC002BOOT");
+
+    /* Write payload & loader files and compute real SHA-256 digests */
+    const char *k_data = "FAKE-ZIMAGE-PAYLOAD-BYTES-1234567890";
+    const char *l_data = "FAKE-SOFTBOOT-KO-MODULE-BYTES-ABCDEF";
+    const char *d_data = "FAKE-DTB-BLOB-BYTES";
+    const char *i_data = "FAKE-INITRD-CPIO-GZ-BYTES";
+
+    char k_hex[65], l_hex[65], d_hex[65], i_hex[65];
+    sha256_buf_hex((const uint8_t *)k_data, strlen(k_data), k_hex);
+    sha256_buf_hex((const uint8_t *)l_data, strlen(l_data), l_hex);
+    sha256_buf_hex((const uint8_t *)d_data, strlen(d_data), d_hex);
+    sha256_buf_hex((const uint8_t *)i_data, strlen(i_data), i_hex);
+
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/payload/testp/zImage", root);
+    write_text(p, k_data);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/loader/tc002-softboot-1624.ko", root);
+    write_text(p, l_data);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/payload/testp/board.dtb", root);
+    write_text(p, d_data);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/payload/testp/initrd.cpio.gz", root);
+    write_text(p, i_data);
+
+    /* loader.compat with verbatim stock #1624 line starting with '#' */
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/loader/loader.compat", root);
+    write_text(p, "#1624 SMP PREEMPT Wed May 27 13:08:02 UTC 2026\n");
+
+    char mf[2048];
+    snprintf(mf, sizeof(mf),
+             "format=1\n"
+             "payload=testp\n"
+             "kernel=payload/testp/zImage\n"
+             "kernel_sha256=%s\n"
+             "dtb=%s\n"
+             "dtb_sha256=%s\n"
+             "initrd=%s\n"
+             "initrd_sha256=%s\n"
+             "loader=loader/tc002-softboot-1624.ko\n"
+             "loader_sha256=%s\n"
+             "kernel_addr=0x20008000\n"
+             "dtb_addr=0x21f00000\n"
+             "initrd_addr=0x22000000\n"
+             "cmdline=%s\n"
+             "%s%s%s"
+             "max_attempts=2\n",
+             k_hex,
+             with_dtb ? "payload/testp/board.dtb" : "",
+             with_dtb ? d_hex : "",
+             with_initrd ? "payload/testp/initrd.cpio.gz" : "",
+             with_initrd ? i_hex : "",
+             l_hex,
+             extra_cmdline ? extra_cmdline : "console=ttyS0,115200 LX_MEM=0x3FE0000 loglevel=0",
+             wdt_str ? "wdt=" : "",
+             wdt_str ? wdt_str : "",
+             wdt_str ? "\n" : "");
+
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/manifest.txt", root);
+    write_text(p, mf);
+}
+
+/* ==================== UNIT & INTEGRATION TESTS ==================== */
+
+static void test_probe(void) {
+    char root[256];
+    make_sandbox(root, sizeof(root));
+    /* Remove /proc/cmdline to ensure --probe never even opens it */
+    char *argv[] = {"tc002-stage1", "--probe"};
+    int rc = stage1_main(2, argv);
+    CHECK(rc == 0, "--probe must return 0");
+    CHECK(g_mock.early_mount_count == 0, "--probe must not mount VFS");
+    CHECK(g_mock.fail_safe_called == 0, "--probe must not call fail_safe_exit");
+    CHECK(g_mock.execv_called == 0, "--probe must not execv");
+    CHECK(g_mock.init_module_called == 0, "--probe must not call init_module");
+    g_pass++;
+}
+
+static void test_softboot_guard_fail_closed(void) {
+    char root[256];
+    char *argv[] = {"tc002-stage1"};
+
+    /* 1. Unreadable /proc/cmdline -> fail_safe_exit, never touch /data or /sbin/init */
+    make_sandbox(root, sizeof(root));
+    int rc = stage1_main(1, argv);
+    CHECK(rc == STAGE1_RC_FAIL_SAFE, "missing /proc/cmdline must trigger fail_safe_exit");
+    CHECK(g_mock.fail_safe_called == 1, "wdt_reboot_1s must be called");
+    CHECK(g_mock.execv_called == 0, "must never execv /sbin/init on fail_safe_exit");
+    CHECK(g_mock.umount_count == 0, "must never unmount /data on fail_safe_exit");
+    /* Verify early VFS mounts happened when PID 1 */
+    CHECK(g_mock.early_mount_count == 3, "PID 1 must mount /proc, /sys, /tmp");
+    CHECK(strcmp(g_mock.early_mounts[0], "proc:/proc") == 0, "first mount /proc");
+    CHECK(strcmp(g_mock.early_mounts[1], "sysfs:/sys") == 0, "second mount /sys");
+    CHECK(strcmp(g_mock.early_mounts[2], "tmpfs:/tmp") == 0, "third mount /tmp");
+
+    /* 2. Exact softboot=1 token -> fail_safe_exit (and verify /dev/kmsg logged, EBUSY ignored) */
+    make_sandbox(root, sizeof(root));
+    g_mock.early_mount_ebusy = 1;
+    setup_stock_cmdline(root, "console=ttyS0 softboot=1 panic=5");
+    rc = stage1_main(1, argv);
+    CHECK(rc == STAGE1_RC_FAIL_SAFE, "softboot=1 must trigger fail_safe_exit");
+    CHECK(g_mock.fail_safe_called == 1, "wdt_reboot_1s called for softboot=1");
+    CHECK(g_mock.execv_called == 0, "never exec /sbin/init under softboot=1");
+    CHECK(g_mock.umount_count == 0, "never touch /data under softboot=1");
+    {
+        char kmsg_path[512], kmsg_buf[512];
+        snprintf(kmsg_path, sizeof(kmsg_path), "%s/dev/kmsg", root);
+        CHECK(read_text(kmsg_path, kmsg_buf, sizeof(kmsg_buf)) == 0, "read /dev/kmsg");
+        CHECK(strstr(kmsg_buf, "FAIL_SAFE_EXIT") != NULL, "kmsg contains FAIL_SAFE_EXIT");
+        CHECK(strstr(kmsg_buf, "early mount") == NULL, "EBUSY on early mounts must be ignored silently");
+    }
+
+    /* 3. False-positive tokens softboot=10 and nosoftboot=1 must NOT trigger fail_safe_exit */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, "console=ttyS0 softboot=10 nosoftboot=1 mysoftboot=1");
+    rc = stage1_main(1, argv);
+    CHECK(rc == STAGE1_RC_FALLBACK_FACTORY, "softboot=10 / nosoftboot=1 must not fail_safe_exit");
+    CHECK(g_mock.fail_safe_called == 0, "fail_safe must not be called for softboot=10");
+    CHECK(g_mock.execv_called == 1, "should fall back cleanly to /sbin/init when no stick");
+    g_pass++;
+}
+
+static void test_cmdline_mtdparts_ro_and_injection(void) {
+    /* Exact token checks */
+    CHECK(cmdline_has_token("softboot=1", "softboot=1") == 1, "exact start");
+    CHECK(cmdline_has_token("a softboot=1 b", "softboot=1") == 1, "exact middle");
+    CHECK(cmdline_has_token("a\tsoftboot=1\n", "softboot=1") == 1, "exact tab/nl");
+    CHECK(cmdline_has_token("softboot=10", "softboot=1") == 0, "reject softboot=10");
+    CHECK(cmdline_has_token("nosoftboot=1", "softboot=1") == 0, "reject nosoftboot=1");
+
+    /* Forbidden manifest cmdline tokens */
+    CHECK(cmdline_validate_manifest("console=ttyS0,115200 loglevel=0") == 0, "safe cmdline");
+    CHECK(cmdline_validate_manifest("console=ttyS0 -- init=/bin/sh") != 0, "reject --");
+    CHECK(cmdline_validate_manifest("cmdlinepart.mtdparts=nor0:1M(a)") != 0, "reject cmdlinepart.");
+    CHECK(cmdline_validate_manifest("mtdparts=nor0:1M(a)") != 0, "reject mtdparts=");
+    CHECK(cmdline_validate_manifest("softboot=0 console=ttyS0") != 0, "reject softboot=");
+    CHECK(cmdline_validate_manifest("panic=0 console=ttyS0") != 0, "reject panic=");
+    CHECK(cmdline_validate_manifest("console=ttyS0\nloglevel=0") != 0, "reject control char");
+    CHECK(cmdline_validate_manifest("   ") != 0, "reject whitespace-only");
+
+    /* Dynamic mtdparts extraction + idempotent ro */
+    char out1[512], out2[512];
+    CHECK(cmdline_extract_mtdparts_ro(STOCK_CMDLINE, out1, sizeof(out1)) == 0, "extract stock mtdparts");
+    CHECK(strcmp(out1,
+                 "mtdparts=nor0:0x50000(BOOT0)ro,0x1f0000(KERNEL)ro,0x450000(rootfs)ro,"
+                 "0x800000(res)ro,0xB0000(config)ro,0x40000(MISC)ro,0x800000(data)ro,"
+                 "0x880000(UDISK)ro") == 0,
+          "every partition gets ro");
+
+    /* Idempotency */
+    CHECK(cmdline_extract_mtdparts_ro(out1, out2, sizeof(out2)) == 0, "idempotent extract");
+    CHECK(strcmp(out1, out2) == 0, "mtdparts ro must be idempotent");
+
+    /* lk -> rolk */
+    CHECK(cmdline_extract_mtdparts_ro("mtdparts=nor0:0x50000(BOOT0)lk,0x10000(a)ro",
+                                      out1, sizeof(out1)) == 0, "lk extract");
+    CHECK(strcmp(out1, "mtdparts=nor0:0x50000(BOOT0)rolk,0x10000(a)ro") == 0, "lk becomes rolk");
+
+    /* mtdparts after -- must be ignored -> fail closed */
+    CHECK(cmdline_extract_mtdparts_ro("console=ttyS0 -- mtdparts=nor0:0x50000(a)",
+                                      out1, sizeof(out1)) != 0, "ignore mtdparts after --");
+    g_pass++;
+}
+
+static void test_stick_discovery_and_happy_path(void) {
+    char root[256];
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "30", 1, 1, NULL);
+
+    char *argv[] = {"tc002-stage1"};
+    int rc = stage1_main(1, argv);
+    CHECK(rc == STAGE1_RC_SOFTBOOT_OK, "happy path should launch init_module");
+    CHECK(g_mock.init_module_called == 1, "init_module called once");
+    CHECK(strstr(g_mock.last_mounted_usb_src, "tc002_sdb1") != NULL,
+          "must select sdb1 TC002BOOT over sda1 OTHERDISK");
+    CHECK(g_mock.saw_ro_remount_before_init_module == 1,
+          "must umount, sync, and remount MS_RDONLY before init_module");
+    CHECK(g_mock.mount_ro_active == 1, "TC002BOOT must be mounted MS_RDONLY at init_module");
+
+    /* Verify exact Frozen Contract #2 event ordering: umount -> sync -> mount(MS_RDONLY) -> init_module */
+    {
+        char expected_ro[64];
+        snprintf(expected_ro, sizeof(expected_ro), "mount:vfat:/mnt/usb1:flags=%lu",
+                 (unsigned long)STAGE1_MS_RDONLY);
+        CHECK(g_mock.event_count >= 4, "at least 4 events recorded");
+        int n = g_mock.event_count;
+        CHECK(strcmp(g_mock.events[n - 4], "umount:/mnt/usb1") == 0, "event -4: umount /mnt/usb1");
+        CHECK(strcmp(g_mock.events[n - 3], "sync") == 0, "event -3: sync");
+        CHECK(strcmp(g_mock.events[n - 2], expected_ro) == 0, "event -2: mount MS_RDONLY /mnt/usb1");
+        CHECK(strcmp(g_mock.events[n - 1], "init_module") == 0, "event -1: init_module");
+    }
+
+    /* Check exact frozen init_module params */
+    CHECK(strstr(g_mock.init_module_args, "image_path=/mnt/usb1/tc002boot/payload/testp/zImage ") != NULL,
+          "image_path param");
+    CHECK(strstr(g_mock.init_module_args, "image_sha256=") != NULL, "image_sha256 param");
+    CHECK(strstr(g_mock.init_module_args, "cmdline_path=/tmp/stage1.cmdline ") != NULL,
+          "cmdline_path param");
+    CHECK(strstr(g_mock.init_module_args, "kernel_addr=0x20008000 ") != NULL, "kernel_addr param");
+    CHECK(strstr(g_mock.init_module_args, "wdt_sec=30") != NULL, "wdt_sec=30");
+    CHECK(strstr(g_mock.init_module_args, "dtb_path=/mnt/usb1/tc002boot/payload/testp/board.dtb ") != NULL,
+          "dtb_path param");
+    CHECK(strstr(g_mock.init_module_args, "dtb_sha256=") != NULL, "dtb_sha256 param");
+    CHECK(strstr(g_mock.init_module_args, "dtb_addr=0x21f00000") != NULL, "dtb_addr param");
+    CHECK(strstr(g_mock.init_module_args, "initrd_path=/mnt/usb1/tc002boot/payload/testp/initrd.cpio.gz ") != NULL,
+          "initrd_path param");
+    CHECK(strstr(g_mock.init_module_args, "initrd_sha256=") != NULL, "initrd_sha256 param");
+    CHECK(strstr(g_mock.init_module_args, "initrd_addr=0x22000000") != NULL, "initrd_addr param");
+
+    /* Verify /tmp/stage1.cmdline has prepended enforced tokens */
+    char cmd_path[512], cmd_buf[1024];
+    snprintf(cmd_path, sizeof(cmd_path), "%s/tmp/stage1.cmdline", root);
+    CHECK(read_text(cmd_path, cmd_buf, sizeof(cmd_buf)) == 0, "stage1.cmdline written");
+    CHECK(strncmp(cmd_buf, "softboot=1 mtdparts=nor0:0x50000(BOOT0)ro,", 42) == 0,
+          "enforced prefix with softboot=1 + mtdparts ro");
+    CHECK(strstr(cmd_buf, " panic=5 tc002.attempt=1 console=ttyS0,115200") != NULL,
+          "panic=5 + tc002.attempt=1 + manifest cmdline");
+
+    /* Verify state.txt updated to attempts=1, last=booting */
+    char st_path[512], st_buf[256];
+    snprintf(st_path, sizeof(st_path), "%s/mnt/usb1/tc002boot/state.txt", root);
+    CHECK(read_text(st_path, st_buf, sizeof(st_buf)) == 0, "state.txt written");
+    CHECK(strcmp(st_buf, "attempts=1\nlast=booting\n") == 0, "state.txt == attempts=1 booting");
+    g_pass++;
+}
+
+static void test_superfloppy_fat_discovery(void) {
+    char root[256];
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, NULL, 0, 0, NULL);
+
+    /* Remove sdb1 and make whole-disk sda a superfloppy FAT32 with BPB label TC002BOOT */
+    char p[512];
+    snprintf(p, sizeof(p), "%s/sys/block/sdb/sdb1/dev", root); unlink(p);
+    snprintf(p, sizeof(p), "%s/sys/block/sda/sda1/dev", root); unlink(p);
+    snprintf(p, sizeof(p), "%s/dev/sda", root);
+    CHECK(write_fat32_image(p, "TC002BOOT", NULL) == 0, "write superfloppy BPB");
+
+    char *argv[] = {"tc002-stage1"};
+    int rc = stage1_main(1, argv);
+    CHECK(rc == STAGE1_RC_SOFTBOOT_OK, "superfloppy whole-disk FAT must boot");
+    CHECK(strstr(g_mock.last_mounted_usb_src, "tc002_sda") != NULL, "selected whole-disk sda");
+    CHECK(strstr(g_mock.init_module_args, "wdt_sec=45") != NULL, "default wdt_sec=45");
+    CHECK(strstr(g_mock.init_module_args, "dtb_path=") == NULL, "no dtb_path when omitted");
+    CHECK(strstr(g_mock.init_module_args, "initrd_path=") == NULL, "no initrd_path when omitted");
+    g_pass++;
+}
+
+static void test_manifest_and_sha256_rejections(void) {
+    char root[256], p[512];
+    char *argv[] = {"tc002-stage1"};
+
+    /* 1. format=2 rejected */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 0, 0, NULL);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/manifest.txt", root);
+    write_text(p,
+               "format=2\npayload=p\nkernel=payload/testp/zImage\n"
+               "kernel_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+               "loader=loader/tc002-softboot-1624.ko\n"
+               "loader_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+               "cmdline=console=ttyS0\n");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "format=2 must fall back");
+    CHECK(g_mock.init_module_called == 0, "format=2 must not call init_module");
+
+    /* 2. Missing required key (loader_sha256) */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 0, 0, NULL);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/manifest.txt", root);
+    write_text(p,
+               "format=1\npayload=p\nkernel=payload/testp/zImage\n"
+               "kernel_sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+               "loader=loader/tc002-softboot-1624.ko\n"
+               "cmdline=console=ttyS0\n");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "missing key must fall back");
+
+    /* 3. Disallowed manifest paths */
+    CHECK(manifest_validate_relpath("/abs/kernel") != 0, "reject leading /");
+    CHECK(manifest_validate_relpath("../escape") != 0, "reject ..");
+    CHECK(manifest_validate_relpath("payload/a/../b") != 0, "reject inner ..");
+    CHECK(manifest_validate_relpath("payload/\"quoted\"") != 0, "reject quotes");
+    CHECK(manifest_validate_relpath("payload/with space") != 0, "reject whitespace");
+    CHECK(manifest_validate_relpath("payload/semi;colon") != 0, "reject semicolon");
+    CHECK(manifest_validate_relpath("payload/./zImage") != 0, "reject . segment");
+    CHECK(manifest_validate_relpath("payload/custom-4.9.84_r17/zImage") == 0, "allow valid relpath");
+
+    /* 4. Cmdline injection via manifest.txt (e.g., -- or cmdlinepart. or mtdparts=) */
+    static const char *const bad_cmds[] = {
+        "console=ttyS0 -- init=/bin/sh",
+        "console=ttyS0 cmdlinepart.mtdparts=nor0:1M(x)",
+        "console=ttyS0 mtdparts=nor0:1M(x)",
+        "console=ttyS0 softboot=0",
+        "console=ttyS0 panic=0"
+    };
+    for (size_t i = 0; i < sizeof(bad_cmds) / sizeof(bad_cmds[0]); i++) {
+        make_sandbox(root, sizeof(root));
+        setup_stock_cmdline(root, STOCK_CMDLINE);
+        setup_valid_stick(root, "45", 0, 0, bad_cmds[i]);
+        CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "bad manifest cmdline falls back");
+        CHECK(g_mock.init_module_called == 0, "bad manifest cmdline never calls init_module");
+    }
+
+    /* 5. SHA-256 mismatch on kernel */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 0, 0, NULL);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/payload/testp/zImage", root);
+    write_text(p, "CORRUPTED-KERNEL-BYTES");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "kernel sha mismatch falls back");
+    CHECK(g_mock.init_module_called == 0, "kernel sha mismatch never calls init_module");
+
+    /* 6. SHA-256 mismatch on loader */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 0, 0, NULL);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/loader/tc002-softboot-1624.ko", root);
+    write_text(p, "CORRUPTED-LOADER-BYTES");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "loader sha mismatch falls back");
+    CHECK(g_mock.init_module_called == 0, "loader sha mismatch never calls init_module");
+
+    /* 7. SHA-256 mismatch on dtb */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 1, 0, NULL);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/payload/testp/board.dtb", root);
+    write_text(p, "CORRUPTED-DTB-BYTES");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "dtb sha mismatch falls back");
+    CHECK(g_mock.init_module_called == 0, "dtb sha mismatch never calls init_module");
+
+    /* 8. SHA-256 mismatch on initrd */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 0, 1, NULL);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/payload/testp/initrd.cpio.gz", root);
+    write_text(p, "CORRUPTED-INITRD-BYTES");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "initrd sha mismatch falls back");
+    CHECK(g_mock.init_module_called == 0, "initrd sha mismatch never calls init_module");
+
+    /* 9. Missing mtdparts= in /proc/cmdline fails closed to Pure Factory without incrementing attempts */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, "console=ttyS0,115200 root=/dev/mtdblock2 ro");
+    setup_valid_stick(root, "45", 0, 0, NULL);
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "missing mtdparts falls back");
+    CHECK(g_mock.init_module_called == 0, "missing mtdparts never calls init_module");
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/state.txt", root);
+    CHECK(access(p, F_OK) != 0, "missing mtdparts must not mutate state.txt");
+
+    /* 10. Embedded NUL byte in manifest.txt rejected */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 0, 0, NULL);
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/manifest.txt", root);
+    {
+        int fd = open(p, O_WRONLY | O_APPEND);
+        CHECK(fd >= 0, "open manifest for NUL test");
+        char nul_tail[4] = {'\n', '\0', 'x', '\n'};
+        CHECK(write(fd, nul_tail, sizeof(nul_tail)) == 4, "append NUL");
+        close(fd);
+    }
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "embedded NUL in manifest rejected");
+    CHECK(g_mock.init_module_called == 0, "embedded NUL never calls init_module");
+    g_pass++;
+}
+
+static void test_loader_compat_verbatim_hash(void) {
+    char root[256], p[512], log_buf[1024];
+    char *argv[] = {"tc002-stage1"};
+
+    /* 1. Verbatim match against stock #1624 starting with '#' */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 0, 0, NULL);
+    snprintf(g_mock.uname_version, sizeof(g_mock.uname_version),
+             "#1624 SMP PREEMPT Wed May 27 13:08:02 UTC 2026");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_SOFTBOOT_OK,
+          "verbatim #1624 line must match without treating '#' as comment");
+
+    /* 2. Mismatch logs LOADER_INCOMPATIBLE and falls back cleanly */
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 0, 0, NULL);
+    snprintf(g_mock.uname_version, sizeof(g_mock.uname_version),
+             "#1625 SMP PREEMPT Thu May 28 01:00:00 UTC 2026");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "mismatched uname must fall back");
+    CHECK(g_mock.init_module_called == 0, "mismatched loader never calls init_module");
+
+    snprintf(p, sizeof(p), "%s/mnt/usb1/tc002boot/logs/stage1.log", root);
+    CHECK(read_text(p, log_buf, sizeof(log_buf)) == 0, "stage1.log written on mismatch");
+    CHECK(strstr(log_buf, "LOADER_INCOMPATIBLE") != NULL, "log contains LOADER_INCOMPATIBLE");
+    g_pass++;
+}
+
+static void test_attempts_state_machine_and_boot_once_and_wdt_clamp(void) {
+    char root[256], st_path[512], once_path[512], st_buf[256];
+    char *argv[] = {"tc002-stage1"};
+
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "5", 0, 0, NULL); /* wdt=5 -> clamps to 10 */
+
+    snprintf(st_path, sizeof(st_path), "%s/mnt/usb1/tc002boot/state.txt", root);
+    snprintf(once_path, sizeof(once_path), "%s/mnt/usb1/tc002boot/boot.once", root);
+
+    /* Attempt 1: 0 -> 1 */
+    CHECK(stage1_main(1, argv) == STAGE1_RC_SOFTBOOT_OK, "attempt 1 succeeds");
+    CHECK(strstr(g_mock.init_module_args, "wdt_sec=10") != NULL, "wdt<10 clamps to 10");
+    CHECK(read_text(st_path, st_buf, sizeof(st_buf)) == 0, "read state.txt after attempt 1");
+    CHECK(strcmp(st_buf, "attempts=1\nlast=booting\n") == 0, "state 0 -> 1");
+
+    /* Attempt 2: 1 -> 2, test wdt=99 -> clamps to 45 */
+    mock_reset(root);
+    setup_valid_stick(root, "99", 0, 0, NULL);
+    CHECK(stage1_main(1, argv) == STAGE1_RC_SOFTBOOT_OK, "attempt 2 succeeds");
+    CHECK(strstr(g_mock.init_module_args, "wdt_sec=45") != NULL, "wdt>45 clamps to 45");
+    CHECK(read_text(st_path, st_buf, sizeof(st_buf)) == 0, "read state.txt after attempt 2");
+    CHECK(strcmp(st_buf, "attempts=2\nlast=booting\n") == 0, "state 1 -> 2");
+
+    /* Attempt 3: attempts==2 >= max_attempts(2) -> giveup & Pure Factory */
+    mock_reset(root);
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "attempt 3 must giveup");
+    CHECK(g_mock.init_module_called == 0, "giveup must not call init_module");
+    CHECK(read_text(st_path, st_buf, sizeof(st_buf)) == 0, "read state.txt after giveup");
+    CHECK(strcmp(st_buf, "attempts=2\nlast=giveup\n") == 0, "state 2 -> giveup");
+
+    /* boot.once present: deletes boot.once, runs trial WITHOUT incrementing attempts, enforces default wdt=45 */
+    mock_reset(root);
+    setup_valid_stick(root, NULL, 0, 0, NULL); /* no wdt -> default 45 */
+    write_text(once_path, "1\n");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_SOFTBOOT_OK, "boot.once runs single trial");
+    CHECK(access(once_path, F_OK) != 0 && errno == ENOENT, "boot.once deleted before launch");
+    CHECK(strstr(g_mock.init_module_args, "wdt_sec=45") != NULL, "boot.once still enforces wdt=45");
+    CHECK(g_mock.saw_ro_remount_before_init_module == 1, "boot.once remounts RO before init_module");
+    CHECK(read_text(st_path, st_buf, sizeof(st_buf)) == 0, "state.txt preserved after boot.once");
+    CHECK(strcmp(st_buf, "attempts=2\nlast=giveup\n") == 0, "boot.once must not increment attempts");
+    g_pass++;
+}
+
+static void test_fallback_unmount_order_and_log_after_init_module_fail(void) {
+    char root[256], log_path[512], log_buf[1024];
+    char *argv[] = {"tc002-stage1"};
+
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    setup_valid_stick(root, "45", 0, 0, NULL);
+    g_mock.init_module_rc = -1;
+    g_mock.init_module_errno = EINVAL;
+
+    int rc = stage1_main(1, argv);
+    CHECK(rc == STAGE1_RC_FALLBACK_FACTORY, "failed init_module must fall back cleanly");
+    CHECK(g_mock.execv_called == 1, "must execv /sbin/init");
+    CHECK(strcmp(g_mock.execv_path, "/sbin/init") == 0, "execv target is /sbin/init");
+
+    /* Verify log was flushed after RW remount */
+    snprintf(log_path, sizeof(log_path), "%s/mnt/usb1/tc002boot/logs/stage1.log", root);
+    CHECK(read_text(log_path, log_buf, sizeof(log_buf)) == 0, "stage1.log flushed after init_module failure");
+    CHECK(strstr(log_buf, "INIT_MODULE_FAILED") != NULL, "stage1.log records INIT_MODULE_FAILED");
+
+    /*
+     * Last 5 umount calls must be in exact order:
+     *   /mnt/usb1, /tmp, /sys, /proc, /data
+     */
+    CHECK(g_mock.umount_count >= 5, "at least 5 umount calls");
+    int base = g_mock.umount_count - 5;
+    CHECK(strcmp(g_mock.umounts[base + 0], "/mnt/usb1") == 0, "umount 1: /mnt/usb1");
+    CHECK(strcmp(g_mock.umounts[base + 1], "/tmp") == 0, "umount 2: /tmp");
+    CHECK(strcmp(g_mock.umounts[base + 2], "/sys") == 0, "umount 3: /sys");
+    CHECK(strcmp(g_mock.umounts[base + 3], "/proc") == 0, "umount 4: /proc");
+    CHECK(strcmp(g_mock.umounts[base + 4], "/data") == 0, "umount 5: /data");
+    g_pass++;
+}
+
+static void test_static_fixtures(void) {
+    /* Verify committed fixtures under tests/fixtures/ parse cleanly */
+    char cmd[4096];
+    if (cmdline_read_file("tests/fixtures/stock_cmdline.txt", cmd, sizeof(cmd)) == 0) {
+        char mtd_ro[512];
+        CHECK(cmdline_extract_mtdparts_ro(cmd, mtd_ro, sizeof(mtd_ro)) == 0,
+              "fixture stock_cmdline.txt mtdparts extraction");
+        CHECK(cmdline_has_token(cmd, "softboot=1") == 0,
+              "fixture stock_cmdline.txt has no softboot=1");
+
+        stage1_manifest_t mf;
+        char err[128];
+        CHECK(manifest_parse_file("tests/fixtures/manifest_valid.txt", &mf, err, sizeof(err)) == 0,
+              "fixture manifest_valid.txt parses cleanly");
+        CHECK(mf.format == 1 && mf.wdt == 45 && mf.max_attempts == 2, "fixture manifest fields");
+        CHECK(manifest_check_loader_compat("tests/fixtures/loader.compat",
+                                           "#1624 SMP PREEMPT Wed May 27 13:08:02 UTC 2026") == 1,
+              "fixture loader.compat matches #1624");
+    }
+    g_pass++;
+}
+
+int main(void) {
+    stage1_set_sys_hooks(&g_hooks);
+
+    test_probe();
+    test_softboot_guard_fail_closed();
+    test_cmdline_mtdparts_ro_and_injection();
+    test_stick_discovery_and_happy_path();
+    test_superfloppy_fat_discovery();
+    test_manifest_and_sha256_rejections();
+    test_loader_compat_verbatim_hash();
+    test_attempts_state_machine_and_boot_once_and_wdt_clamp();
+    test_fallback_unmount_order_and_log_after_init_module_fail();
+    test_static_fixtures();
+
+    printf("test_stage1 summary: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}
