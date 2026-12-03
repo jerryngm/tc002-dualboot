@@ -1,0 +1,42 @@
+# Pinned multi-stage builder for TC002 USB boot image (initrd.cpio.gz, overlay.tar.gz, tc002-usb-boot.img.xz)
+# Stage 1: ARMv7 musl runtime tools (busybox-static, mke2fs + libs, dropbear + libs)
+FROM --platform=linux/arm/v7 alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS armv7-tools
+
+RUN apk add --no-cache busybox-static e2fsprogs dropbear \
+    && mkdir -p /opt/armv7/mke2fs-libs /opt/armv7/dropbear \
+    && cp /bin/busybox.static /opt/armv7/busybox \
+    && chmod 0755 /opt/armv7/busybox \
+    && /bin/busybox.static --list | grep -v '^nandwrite$' > /opt/armv7/busybox-applets.txt \
+    && cp /sbin/mke2fs /opt/armv7/mke2fs \
+    && cp -L /lib/ld-musl-armhf.so.1 /opt/armv7/mke2fs-libs/ld-musl-armhf.so.1 \
+    && for lib in $(ldd /sbin/mke2fs | awk '/=>/ {print $3}'); do \
+         cp -L "$lib" /opt/armv7/mke2fs-libs/; \
+       done \
+    && cp /usr/sbin/dropbear /opt/armv7/dropbear/dropbear.bin \
+    && cp -L /lib/ld-musl-armhf.so.1 /opt/armv7/dropbear/ld-musl-armhf.so.1 \
+    && for lib in $(ldd /usr/sbin/dropbear | awk '/=>/ {print $3}'); do \
+         cp -L "$lib" /opt/armv7/dropbear/; \
+       done
+
+# Stage 2: Host image assembly & sparse-image test environment
+FROM debian@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        cpio \
+        dosfstools \
+        e2fsprogs \
+        fdisk \
+        file \
+        gzip \
+        mtools \
+        python3 \
+        tar \
+        util-linux \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=armv7-tools /opt/armv7 /opt/armv7
+
+WORKDIR /work

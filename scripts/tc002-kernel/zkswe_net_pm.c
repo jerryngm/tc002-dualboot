@@ -68,7 +68,9 @@ void sunxi_wlan_set_status(int on)
 {
 	if (!g_net_pm)
 		return;
+	mutex_lock(&g_net_pm->lock);
 	g_net_pm->wifi_state = on ? 1 : 0;
+	mutex_unlock(&g_net_pm->lock);
 }
 EXPORT_SYMBOL(sunxi_wlan_set_status);
 
@@ -92,7 +94,12 @@ static ssize_t state_wifi_show(struct device *dev,
 			       struct device_attribute *attr, char *buf)
 {
 	struct zkswe_net_pm_data *d = dev_get_drvdata(dev);
-	return sprintf(buf, "%s\n", d->wifi_state ? "on" : "off");
+	int state;
+
+	mutex_lock(&d->lock);
+	state = d->wifi_state;
+	mutex_unlock(&d->lock);
+	return sprintf(buf, "%s\n", state ? "on" : "off");
 }
 
 static ssize_t state_wifi_store(struct device *dev,
@@ -124,7 +131,12 @@ static ssize_t state_bt_show(struct device *dev,
 			     struct device_attribute *attr, char *buf)
 {
 	struct zkswe_net_pm_data *d = dev_get_drvdata(dev);
-	return sprintf(buf, "%s\n", d->bt_state ? "on" : "off");
+	int state;
+
+	mutex_lock(&d->lock);
+	state = d->bt_state;
+	mutex_unlock(&d->lock);
+	return sprintf(buf, "%s\n", state ? "on" : "off");
 }
 
 static ssize_t state_bt_store(struct device *dev,
