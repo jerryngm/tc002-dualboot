@@ -18,13 +18,15 @@ import (
 // fakeADBServer is an in-process TCP ADB server simulating both modern (exec:)
 // and legacy 4 KiB adbd (rejecting exec:, supporting shell: + sync:).
 type fakeADBServer struct {
-	ln           net.Listener
-	peerMaxData  uint32
-	allowExec    bool
-	mu           sync.Mutex
-	files        map[string][]byte // device paths -> contents (including /dev/mtd/* and /tmp/*)
-	ddChunksSeen int
-	maxTmpSize   int
+	ln             net.Listener
+	peerMaxData    uint32
+	allowExec      bool
+	ddMissing      bool
+	mu             sync.Mutex
+	files          map[string][]byte // device paths -> contents (including /dev/mtd/* and /tmp/*)
+	ddChunksSeen   int
+	readChunksSeen int
+	maxTmpSize     int
 }
 
 func startFakeADBServer(t *testing.T, peerMaxData uint32, allowExec bool, files map[string][]byte) *fakeADBServer {
@@ -166,7 +168,17 @@ func (s *fakeADBServer) runShell(cmd string) string {
 
 	switch {
 	case strings.HasPrefix(inner, "dd "):
-		rc = s.handleDD(inner)
+		s.mu.Lock()
+		ddMissing := s.ddMissing
+		s.mu.Unlock()
+		if ddMissing {
+			out = "/bin/sh: dd: not found"
+			rc = 127
+		} else {
+			rc = s.handleDD(inner)
+		}
+	case strings.HasPrefix(inner, "/tmp/tc002-dualboot read-chunk "):
+		rc = s.handleReadChunk(inner)
 	case strings.HasPrefix(inner, "rm -f "):
 		path := strings.TrimSpace(strings.TrimPrefix(inner, "rm -f "))
 		s.mu.Lock()
@@ -225,6 +237,58 @@ func (s *fakeADBServer) handleDD(cmd string) int {
 	copy(chunk, src[start:end])
 	s.files[outPath] = chunk
 	s.ddChunksSeen++
+	if len(chunk) > s.maxTmpSize {
+		s.maxTmpSize = len(chunk)
+	}
+	return 0
+}
+
+func (s *fakeADBServer) handleReadChunk(cmd string) int {
+	var inPath, outPath string
+	var offset, length int64
+	fields := strings.Fields(cmd)
+	for i := 0; i < len(fields); i++ {
+		switch fields[i] {
+		case "--src":
+			if i+1 < len(fields) {
+				inPath = fields[i+1]
+				i++
+			}
+		case "--out":
+			if i+1 < len(fields) {
+				outPath = fields[i+1]
+				i++
+			}
+		case "--offset":
+			if i+1 < len(fields) {
+				offset, _ = strconv.ParseInt(fields[i+1], 10, 64)
+				i++
+			}
+		case "--len":
+			if i+1 < len(fields) {
+				length, _ = strconv.ParseInt(fields[i+1], 10, 64)
+				i++
+			}
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src, ok := s.files[inPath]
+	if !ok {
+		return 1
+	}
+	if offset >= int64(len(src)) {
+		s.files[outPath] = []byte{}
+		return 0
+	}
+	end := offset + length
+	if end > int64(len(src)) {
+		end = int64(len(src))
+	}
+	chunk := make([]byte, end-offset)
+	copy(chunk, src[offset:end])
+	s.files[outPath] = chunk
+	s.readChunksSeen++
 	if len(chunk) > s.maxTmpSize {
 		s.maxTmpSize = len(chunk)
 	}
@@ -453,6 +517,43 @@ func TestLegacyADBDExecRejectionFallsBackTo512KiBDDChunks(t *testing.T) {
 	srv.mu.Unlock()
 	if leftover {
 		t.Fatalf("expected /tmp/.tc002-chunk.bin to be removed after pull")
+	}
+}
+
+func TestLegacyADBDWithoutDDFallsBackToDualbootReadChunk(t *testing.T) {
+	want := makeBinaryFixture(1200 * 1024)
+	srv := startFakeADBServer(t, 4096, false, map[string][]byte{
+		"/dev/mtd/mtd3": want,
+	})
+	srv.mu.Lock()
+	srv.ddMissing = true
+	srv.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client, err := Connect(ctx, srv.Addr())
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer client.Close()
+
+	var got bytes.Buffer
+	usedFallback, err := client.ExecOrChunkedPull(ctx, "/dev/mtd/mtd3", int64(len(want)), &got, nil)
+	if err != nil {
+		t.Fatalf("ExecOrChunkedPull read-chunk fallback: %v", err)
+	}
+	if !usedFallback {
+		t.Fatalf("expected fallback=true")
+	}
+	if !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("read-chunk fallback binary mismatch: got %d bytes, want %d bytes", got.Len(), len(want))
+	}
+	if srv.readChunksSeen != 3 {
+		t.Fatalf("expected 3 read-chunk calls, got %d", srv.readChunksSeen)
+	}
+	if srv.maxTmpSize > int(ChunkSize) {
+		t.Fatalf("tmp chunk exceeded 512 KiB bound: %d", srv.maxTmpSize)
 	}
 }
 

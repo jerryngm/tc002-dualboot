@@ -62,6 +62,7 @@ type Client struct {
 	nextLocalID   uint32
 	execProbeDone bool
 	execSupported bool
+	ddMissing     bool
 }
 
 // NormalizeAddr ensures addr has a port, defaulting to :5555.
@@ -639,14 +640,41 @@ func (c *Client) ExecOrChunkedPull(
 		if totalSize > 0 && written >= totalSize {
 			break
 		}
-		ddCmd := fmt.Sprintf("dd if=%s of=%s bs=%d skip=%d count=1 2>/dev/null",
-			devicePath, tmpChunk, ChunkSize, skip)
-		out, rc, err := c.Shell(ctx, ddCmd)
-		if err != nil {
-			return true, fmt.Errorf("chunked dd skip=%d: %w", skip, err)
+		c.mu.Lock()
+		noDD := c.ddMissing
+		c.mu.Unlock()
+
+		var (
+			out string
+			rc  int
+			err error
+		)
+		if !noDD {
+			ddCmd := fmt.Sprintf("dd if=%s of=%s bs=%d skip=%d count=1 2>/dev/null",
+				devicePath, tmpChunk, ChunkSize, skip)
+			out, rc, err = c.Shell(ctx, ddCmd)
+			if err != nil {
+				return true, fmt.Errorf("chunked dd skip=%d: %w", skip, err)
+			}
+			if rc == 127 {
+				c.mu.Lock()
+				c.ddMissing = true
+				c.mu.Unlock()
+				noDD = true
+			} else if rc != 0 {
+				return true, fmt.Errorf("chunked dd skip=%d failed (rc=%d): %s", skip, rc, out)
+			}
 		}
-		if rc != 0 {
-			return true, fmt.Errorf("chunked dd skip=%d failed (rc=%d): %s", skip, rc, out)
+		if noDD {
+			rcmd := fmt.Sprintf("/tmp/tc002-dualboot read-chunk --src %s --offset %d --len %d --out %s",
+				devicePath, skip*ChunkSize, ChunkSize, tmpChunk)
+			out, rc, err = c.Shell(ctx, rcmd)
+			if err != nil {
+				return true, fmt.Errorf("chunked read-chunk offset=%d: %w", skip*ChunkSize, err)
+			}
+			if rc != 0 {
+				return true, fmt.Errorf("chunked read-chunk offset=%d failed (rc=%d): %s", skip*ChunkSize, rc, out)
+			}
 		}
 
 		n, err := c.Pull(ctx, tmpChunk, dst)

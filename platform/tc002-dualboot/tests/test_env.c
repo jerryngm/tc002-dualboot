@@ -681,6 +681,61 @@ static void test_scenario_7_upgrade_stage1_probe_gate(void) {
     PASS_TEST();
 }
 
+static void test_scenario_8_read_chunk(void) {
+    char src_path[300], out_path[300], out[512], err[512];
+    snprintf(src_path, sizeof(src_path), "/tmp/tc002_src_%d.bin", (int)getpid());
+    snprintf(out_path, sizeof(out_path), "/tmp/tc002_chunk_%d.bin", (int)getpid());
+
+    uint8_t src_buf[1000];
+    for (size_t i = 0; i < sizeof(src_buf); i++) {
+        src_buf[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+    }
+    CHECK(write_file_bytes(src_path, src_buf, sizeof(src_buf), 0600) == 0, "write src");
+
+    /* Slice from offset 250, len 300 */
+    {
+        char *args[] = { (char *)g_cli_bin, "read-chunk", "--src", src_path,
+                         "--offset", "250", "--len", "300", "--out", out_path, NULL };
+        int rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 0, "read-chunk slice rc=%d err=%s", rc, err);
+        uint8_t got[300];
+        FILE *f = fopen(out_path, "rb");
+        CHECK(f != NULL, "open chunk out");
+        size_t nr = fread(got, 1, sizeof(got), f);
+        int extra = fgetc(f);
+        fclose(f);
+        CHECK(nr == 300 && extra == EOF, "expected exact 300 bytes, got %zu", nr);
+        CHECK(memcmp(got, src_buf + 250, 300) == 0, "slice bytes mismatch");
+    }
+
+    /* Slice past EOF (offset 900, len 300 -> 100 bytes) */
+    {
+        char *args[] = { (char *)g_cli_bin, "read-chunk", "--src", src_path,
+                         "--offset", "900", "--len", "300", "--out", out_path, NULL };
+        int rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 0, "read-chunk EOF rc=%d err=%s", rc, err);
+        uint8_t got[300];
+        FILE *f = fopen(out_path, "rb");
+        CHECK(f != NULL, "open eof chunk out");
+        size_t nr = fread(got, 1, sizeof(got), f);
+        fclose(f);
+        CHECK(nr == 100, "expected 100 bytes at EOF, got %zu", nr);
+        CHECK(memcmp(got, src_buf + 900, 100) == 0, "EOF slice bytes mismatch");
+    }
+
+    /* Non-/tmp/ output MUST be refused */
+    {
+        char *args[] = { (char *)g_cli_bin, "read-chunk", "--src", src_path,
+                         "--offset", "0", "--len", "10", "--out", "/data/bad_out.bin", NULL };
+        int rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 1, "read-chunk non-/tmp/ must return 1, got %d", rc);
+    }
+
+    unlink(src_path);
+    unlink(out_path);
+    PASS_TEST();
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <fixtures-dir> <tc002-dualboot-bin>\n", argv[0]);
@@ -697,6 +752,7 @@ int main(int argc, char **argv) {
     test_mlock_in_process_rollback();
     test_scenario_6_cli_and_restore_block4();
     test_scenario_7_upgrade_stage1_probe_gate();
+    test_scenario_8_read_chunk();
 
     printf("\nSUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

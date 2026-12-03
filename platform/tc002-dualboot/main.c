@@ -667,6 +667,96 @@ static int cmd_restore_block4(const char *mtd0_opt, const char *root_prefix,
     return 0;
 }
 
+static int parse_nonneg_ll(const char *s, long long *out) {
+    if (!s || !*s || s[0] == '-') return -1;
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < 0) return -1;
+    *out = v;
+    return 0;
+}
+
+static int cmd_read_chunk(const char *src_path, const char *offset_opt,
+                          const char *len_opt, const char *out_path) {
+    if (!src_path || !out_path || !len_opt) {
+        fprintf(stderr, "ERROR: read-chunk requires --src, --len, and --out\n");
+        return 1;
+    }
+    if (strncmp(out_path, "/tmp/", 5) != 0 || strstr(out_path, "..") != NULL) {
+        fprintf(stderr, "ERROR: read-chunk --out must reside under /tmp/: %s\n", out_path);
+        return 1;
+    }
+
+    long long offset = 0;
+    if (offset_opt && parse_nonneg_ll(offset_opt, &offset) != 0) {
+        fprintf(stderr, "ERROR: invalid --offset: %s\n", offset_opt);
+        return 1;
+    }
+
+    long long req_len = 0;
+    if (parse_nonneg_ll(len_opt, &req_len) != 0 || req_len <= 0 || req_len > 4LL * 1024 * 1024) {
+        fprintf(stderr, "ERROR: invalid --len (must be 1..4194304): %s\n", len_opt);
+        return 1;
+    }
+
+    int in_fd = open(src_path, O_RDONLY);
+    if (in_fd < 0) {
+        fprintf(stderr, "ERROR: open %s failed: %s\n", src_path, strerror(errno));
+        return 1;
+    }
+    if (offset > 0 && lseek(in_fd, (off_t)offset, SEEK_SET) == (off_t)-1) {
+        fprintf(stderr, "ERROR: lseek %s to %lld failed: %s\n", src_path, offset, strerror(errno));
+        close(in_fd);
+        return 1;
+    }
+
+    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out_fd < 0) {
+        fprintf(stderr, "ERROR: open %s failed: %s\n", out_path, strerror(errno));
+        close(in_fd);
+        return 1;
+    }
+
+    uint8_t buf[65536];
+    size_t remaining = (size_t)req_len;
+    while (remaining > 0) {
+        size_t chunk = remaining < sizeof(buf) ? remaining : sizeof(buf);
+        ssize_t n = read(in_fd, buf, chunk);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            fprintf(stderr, "ERROR: read %s failed: %s\n", src_path, strerror(errno));
+            close(out_fd);
+            close(in_fd);
+            return 1;
+        }
+        if (n == 0) {
+            break; /* EOF */
+        }
+        size_t off = 0;
+        while (off < (size_t)n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)n - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                fprintf(stderr, "ERROR: write %s failed: %s\n", out_path, strerror(errno));
+                close(out_fd);
+                close(in_fd);
+                return 1;
+            }
+            off += (size_t)w;
+        }
+        remaining -= (size_t)n;
+    }
+
+    if (close(out_fd) != 0) {
+        fprintf(stderr, "ERROR: close %s failed: %s\n", out_path, strerror(errno));
+        close(in_fd);
+        return 1;
+    }
+    close(in_fd);
+    return 0;
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage:\n"
@@ -678,10 +768,11 @@ static void usage(const char *prog) {
         "  %s uninstall --backup <path> --i-accept-uboot-erase-window\n"
         "  %s restore-block4 --backup <path> --i-accept-uboot-erase-window\n"
         "  %s ramlog-dump\n"
+        "  %s read-chunk --src <path> [--offset <bytes>] --len <bytes> --out </tmp/...>\n"
         "\nGlobal/test options (before or after subcommand):\n"
         "  --mtd0 <path>    Override MTD0 device/file (default: /dev/mtd/mtd0, fallback /dev/mtd0)\n"
         "  --root <prefix>  Prefix for /proc/cmdline, /data/tc002, /dev/mem, /dev/mtd*\n",
-        prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -691,6 +782,9 @@ int main(int argc, char **argv) {
     const char *src_opt = NULL;
     const char *sha_opt = NULL;
     const char *backup_opt = NULL;
+    const char *offset_opt = NULL;
+    const char *len_opt = NULL;
+    const char *out_opt = NULL;
 
     int json_mode = 0;
     int unlock_ram = 0;
@@ -728,6 +822,15 @@ int main(int argc, char **argv) {
         } else if (strcmp(arg, "--backup") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "ERROR: --backup requires a value\n"); return 1; }
             backup_opt = argv[++i];
+        } else if (strcmp(arg, "--offset") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "ERROR: --offset requires a value\n"); return 1; }
+            offset_opt = argv[++i];
+        } else if (strcmp(arg, "--len") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "ERROR: --len requires a value\n"); return 1; }
+            len_opt = argv[++i];
+        } else if (strcmp(arg, "--out") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "ERROR: --out requires a value\n"); return 1; }
+            out_opt = argv[++i];
         } else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
             usage(argv[0]);
             return 0;
@@ -749,7 +852,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(subcmd, "status") == 0) {
         if (unlock_ram || keep_ram || enable_ram || disable_ram || accepted_erase ||
-            src_opt || sha_opt || backup_opt) {
+            src_opt || sha_opt || backup_opt || offset_opt || len_opt || out_opt) {
             fprintf(stderr, "ERROR: invalid flag for status\n");
             return 1;
         }
@@ -758,7 +861,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(subcmd, "plan") == 0) {
         if (enable_ram || disable_ram || accepted_erase || src_opt || sha_opt || backup_opt ||
-            (unlock_ram && keep_ram)) {
+            offset_opt || len_opt || out_opt || (unlock_ram && keep_ram)) {
             fprintf(stderr, "ERROR: invalid flag combination for plan\n");
             return 1;
         }
@@ -767,7 +870,8 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(subcmd, "install") == 0) {
-        if (json_mode || keep_ram || enable_ram || disable_ram || src_opt || sha_opt || backup_opt) {
+        if (json_mode || keep_ram || enable_ram || disable_ram || src_opt || sha_opt ||
+            backup_opt || offset_opt || len_opt || out_opt) {
             fprintf(stderr, "ERROR: invalid flag for install\n");
             return 1;
         }
@@ -777,7 +881,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(subcmd, "upgrade-stage1") == 0) {
         if (json_mode || unlock_ram || keep_ram || enable_ram || disable_ram ||
-            accepted_erase || backup_opt) {
+            accepted_erase || backup_opt || offset_opt || len_opt || out_opt) {
             fprintf(stderr, "ERROR: invalid flag for upgrade-stage1\n");
             return 1;
         }
@@ -786,7 +890,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(subcmd, "ram-unlock") == 0) {
         if (json_mode || unlock_ram || keep_ram || src_opt || sha_opt || backup_opt ||
-            (enable_ram == disable_ram)) {
+            offset_opt || len_opt || out_opt || (enable_ram == disable_ram)) {
             fprintf(stderr, "ERROR: ram-unlock requires exactly one of --enable or --disable\n");
             return 1;
         }
@@ -795,7 +899,8 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(subcmd, "uninstall") == 0) {
-        if (json_mode || unlock_ram || keep_ram || enable_ram || disable_ram || src_opt || sha_opt) {
+        if (json_mode || unlock_ram || keep_ram || enable_ram || disable_ram || src_opt ||
+            sha_opt || offset_opt || len_opt || out_opt) {
             fprintf(stderr, "ERROR: invalid flag for uninstall\n");
             return 1;
         }
@@ -803,7 +908,8 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(subcmd, "restore-block4") == 0) {
-        if (json_mode || unlock_ram || keep_ram || enable_ram || disable_ram || src_opt || sha_opt) {
+        if (json_mode || unlock_ram || keep_ram || enable_ram || disable_ram || src_opt ||
+            sha_opt || offset_opt || len_opt || out_opt) {
             fprintf(stderr, "ERROR: invalid flag for restore-block4\n");
             return 1;
         }
@@ -812,11 +918,21 @@ int main(int argc, char **argv) {
 
     if (strcmp(subcmd, "ramlog-dump") == 0) {
         if (json_mode || unlock_ram || keep_ram || enable_ram || disable_ram ||
-            accepted_erase || src_opt || sha_opt || backup_opt || mtd0_opt) {
+            accepted_erase || src_opt || sha_opt || backup_opt || mtd0_opt ||
+            offset_opt || len_opt || out_opt) {
             fprintf(stderr, "ERROR: invalid flag for ramlog-dump\n");
             return 1;
         }
         return ramlog_dump(root_prefix);
+    }
+
+    if (strcmp(subcmd, "read-chunk") == 0) {
+        if (json_mode || unlock_ram || keep_ram || enable_ram || disable_ram ||
+            accepted_erase || sha_opt || backup_opt || mtd0_opt || root_prefix) {
+            fprintf(stderr, "ERROR: invalid flag for read-chunk\n");
+            return 1;
+        }
+        return cmd_read_chunk(src_opt, offset_opt, len_opt, out_opt);
     }
 
     fprintf(stderr, "ERROR: unknown subcommand: %s\n", subcmd);
