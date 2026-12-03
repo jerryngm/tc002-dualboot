@@ -87,6 +87,7 @@ fi
 
 # 5. Locate TC002BOOT partition
 BOOT_DEV=""
+BOOT_DEV_MAJMIN=""
 for sdir in /sys/block/sd*; do
     [ -d "$sdir" ] || continue
     dname="${sdir##*/}"
@@ -96,6 +97,7 @@ for sdir in /sys/block/sd*; do
         for cand in "/dev/block/${pname}" "/dev/${pname}"; do
             if [ -b "$cand" ] && "$BB" blkid "$cand" 2>/dev/null | "$BB" grep -q 'LABEL="TC002BOOT"'; then
                 BOOT_DEV="$cand"
+                [ -r "${pdir}/dev" ] && read -r BOOT_DEV_MAJMIN < "${pdir}/dev"
                 break 3
             fi
         done
@@ -107,18 +109,11 @@ if [ -z "$BOOT_DEV" ]; then
     exit 1
 fi
 
-# 6. Coordinate with vold via /proc/mounts
-EXISTING_MNT="$("$BB" awk -v dev="$BOOT_DEV" '
-    $1 == dev { print $2; exit }
+# 6. Coordinate with vold via /proc/mounts (matching device path or /dev/block/vold/<maj>:<min>)
+BASE_NAME="${BOOT_DEV##*/}"
+EXISTING_MNT="$("$BB" awk -v dev="$BOOT_DEV" -v mm="$BOOT_DEV_MAJMIN" -v bn="$BASE_NAME" '
+    $1 == dev || (mm != "" && $1 == ("/dev/block/vold/" mm)) || ($1 ~ ("/" bn "$") && $3 == "vfat") { print $2; exit }
 ' /proc/mounts 2>/dev/null)"
-
-# Also check by major:minor or basename in case /dev/block/sda1 vs /dev/sda1
-if [ -z "$EXISTING_MNT" ]; then
-    BASE_NAME="${BOOT_DEV##*/}"
-    EXISTING_MNT="$("$BB" awk -v bn="$BASE_NAME" '
-        $1 ~ ("/" bn "$") && $3 == "vfat" { print $2; exit }
-    ' /proc/mounts 2>/dev/null)"
-fi
 
 PRIV_MNT=""
 TARGET_MNT=""

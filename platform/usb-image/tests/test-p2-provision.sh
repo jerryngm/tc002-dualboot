@@ -286,13 +286,17 @@ EOF
         echo "==> Test (rc.patch.awk + artifact hygiene)"
         cat <<EOF > "$WORK/mock-init.rc"
 on fs
+    mount squashfs /dev/block/mtdblock4 /config noatime nodiratime
     mount jffs2 mtd:data /data
-    mount vfat /dev/sda1 /mnt/storage
+    mount squashfs  /dev/block/mtdblock3 /res noatime nodiratime
+    mount vfat /dev/block/mtdblock7 /mnt/storage ro
 service zkswe /bin/zkgui
     class main
 EOF
         awk -v target=init.rc -f /src/overlay/usr/local/share/tc002/rc.patch.awk "$WORK/mock-init.rc" > "$WORK/patched-init.rc"
         ! grep -q "mtd:data" "$WORK/patched-init.rc" || fail "awk: mtd:data still present"
+        grep -q "mount squashfs /dev/block/mtdblock4 /config ro noatime nodiratime" "$WORK/patched-init.rc" || fail "awk: /config missing ro flag"
+        grep -q "mount squashfs /dev/block/mtdblock3 /res ro noatime nodiratime" "$WORK/patched-init.rc" || fail "awk: /res missing ro flag"
         grep -q "service zkswe /usr/local/bin/tc002-usb-awtrix.sh" "$WORK/patched-init.rc" || fail "awk: zkswe service not patched"
 
         cat <<EOF > "$WORK/mock-ssd_init.sh"

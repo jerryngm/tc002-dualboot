@@ -9,6 +9,24 @@ target == "init.rc" {
         replaced_data = 1
         next
     }
+    if ($1 == "mount" && $2 == "squashfs" && ($4 == "/config" || $4 == "/res")) {
+        has_ro = 0
+        rest = ""
+        for (i = 5; i <= NF; i++) {
+            if ($i == "ro") {
+                has_ro = 1
+            }
+            rest = rest " " $i
+        }
+        if (has_ro) {
+            print
+        } else {
+            print "    mount squashfs " $3 " " $4 " ro" rest
+        }
+        if ($4 == "/config") patched_config = 1
+        if ($4 == "/res")    patched_res = 1
+        next
+    }
     if ($0 ~ /^service zkswe \/bin\/zkgui([[:space:]]|$)/) {
         print "service zkswe /usr/local/bin/tc002-usb-awtrix.sh"
         replaced_zkswe = 1
@@ -68,6 +86,14 @@ END {
     if (target == "init.rc") {
         if (!replaced_data) {
             print "ERROR: did not find mtd:data mount line in init.rc" > "/dev/stderr"
+            exit 1
+        }
+        if (!patched_config) {
+            print "ERROR: did not find squashfs /config mount line in init.rc" > "/dev/stderr"
+            exit 1
+        }
+        if (!patched_res) {
+            print "ERROR: did not find squashfs /res mount line in init.rc" > "/dev/stderr"
             exit 1
         }
         if (!replaced_zkswe) {
