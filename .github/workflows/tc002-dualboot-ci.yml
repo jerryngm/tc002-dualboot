@@ -1,0 +1,123 @@
+name: TC002 Dual-Boot CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'platform/tc002-dualboot/**'
+      - 'platform/tc002-stage1/**'
+      - 'host/tc002-tool/**'
+      - '.github/workflows/tc002-dualboot-ci.yml'
+  pull_request:
+    paths:
+      - 'platform/tc002-dualboot/**'
+      - 'platform/tc002-stage1/**'
+      - 'host/tc002-tool/**'
+      - '.github/workflows/tc002-dualboot-ci.yml'
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: '0.13.0'
+  GOLANG_IMAGE: 'golang:1.23-bookworm@sha256:167053a2bb901972bf2c1611f8f52c44d5fe7e762e5cab213708d82c421614db'
+  ARMV7_IMAGE: 'debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
+
+jobs:
+  device-binaries:
+    name: Build & Test ARMv7 Device Binaries (Phases 1-2)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU for ARMv7 container tests
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm/v7
+
+      - name: Install pinned Zig ${{ env.ZIG_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          mkdir -p /opt/zig
+          tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+          /opt/zig/zig version
+
+      - name: Build & test Phase 1 (tc002-dualboot)
+        working-directory: platform/tc002-dualboot
+        run: |
+          set -euo pipefail
+          make all
+          make test
+          docker run --rm --platform linux/arm/v7 -v "$PWD:/work" -w /work "${ARMV7_IMAGE}" \
+            sh -c './build/tc002-dualboot --help >/dev/null 2>&1 || true'
+
+      - name: Build & test Phase 2 (tc002-stage1)
+        working-directory: platform/tc002-stage1
+        run: |
+          set -euo pipefail
+          make all
+          make test
+          docker run --rm --platform linux/arm/v7 -v "$PWD:/work" -w /work "${ARMV7_IMAGE}" \
+            sh -c './build/tc002-stage1 --probe'
+
+      - name: Upload ARMv7 device binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: tc002-armv7-binaries
+          path: |
+            platform/tc002-dualboot/build/tc002-dualboot
+            platform/tc002-stage1/build/tc002-stage1
+          if-no-files-found: error
+
+  go-host-tool:
+    name: Test & Cross-Compile Go Host Tool (Phase 5)
+    runs-on: ubuntu-24.04
+    needs: [device-binaries]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Go unit tests (with dev placeholders fail-closed test)
+        working-directory: host/tc002-tool
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "${GOLANG_IMAGE}" \
+            go test -v ./...
+
+      - name: Download ARMv7 device binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: tc002-armv7-binaries
+          path: /tmp/tc002-bins
+
+      - name: Embed verified ARMv7 binaries & SHA256SUMS
+        working-directory: host/tc002-tool
+        run: |
+          set -euo pipefail
+          cp /tmp/tc002-bins/platform/tc002-dualboot/build/tc002-dualboot internal/assets/bins/tc002-dualboot
+          cp /tmp/tc002-bins/platform/tc002-stage1/build/tc002-stage1 internal/assets/bins/stage1
+          (cd internal/assets/bins && sha256sum tc002-dualboot stage1 > SHA256SUMS)
+          cat internal/assets/bins/SHA256SUMS
+
+      - name: Cross-compile 6 CGO_ENABLED=0 release targets
+        working-directory: host/tc002-tool
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "${GOLANG_IMAGE}" \
+            sh -c 'set -eu; mkdir -p dist; \
+            for plat in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do \
+              os="${plat%/*}"; arch="${plat#*/}"; \
+              ext=""; [ "$os" = "windows" ] && ext=".exe"; \
+              out="dist/tc002-tool-${os}-${arch}${ext}"; \
+              echo "Building ${out}"; \
+              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o "${out}" ./cmd/tc002-tool; \
+            done; \
+            cd dist && sha256sum tc002-tool-* > SHA256SUMS.txt && ls -lh'
+
+      - name: Upload cross-compiled tc002-tool binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: tc002-tool-dist
+          path: host/tc002-tool/dist/
+          if-no-files-found: error
