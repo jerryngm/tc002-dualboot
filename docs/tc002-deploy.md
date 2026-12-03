@@ -1,27 +1,29 @@
 # Ulanzi TC002 Deployment & Device Analysis Runbook
 
-This runbook documents how to connect to an **AWTRIX NG** Ulanzi TC002 from macOS (including recovering from the macOS Apple Silicon USB ADB `0xe00002ed` stall), deploy the Rust weather server (`service-rs/`) and `Beautiful-Weather-AU.ax`, and install an AWTRIX-safe Dropbear SSH + `nshbox` environment from `Daniel-Nashed/tc002-tools` for reliable Wi-Fi access and diagnostics.
+This runbook documents how to connect to a Ulanzi TC002 across **Dual-Boot Mode A (USB OS)**, **Pure Factory Mode B**, and **internal-NOR AWTRIX NG** setups, recover from the macOS Apple Silicon USB ADB `0xe00002ed` stall, deploy the Rust weather server (`service-rs/`) and [Beautiful-Weather-AU.ax](../scripts/Beautiful-Weather-AU.ax), and manage dual-boot / RAM unlock / recovery with [`tc002-tool`](../host/tc002-tool/README.md).
 
 ## Device & Runtime Profile
 
-| Property | Value (observed on TC002 running AWTRIX NG 1.3.0) |
-| --- | --- |
-| SoC / Arch | SigmaStar SSD210 (`armv7l`, dual-core Cortex-A7) |
-| Persistent flash (`/data`) | `mtd:data` (`jffs2`), `8192` KB total |
-| Volatile RAM disk (`/tmp`) | `tmpfs`, `16504` KB total |
-| Usable RAM (`MemTotal`) | `33168` KB (`~8–13` MB `MemAvailable` with AWTRIX NG + weather + Dropbear) |
-| USB ADB identity | `Zkswe` (`VID 0x18d1`, `PID 0xd002`, serial `0123456789ABCDEF`) |
-| Network ADB (`5555`) | **Disabled on boot by AWTRIX NG** (`wifi: adb: usb only, no tcp listener`) |
-| LAN / mDNS | `awtrixng.local` (HTTP API on port `80`, weather service on port `8081`) |
+| Property | Internal-NOR AWTRIX NG | Dual-Boot Mode A (USB OS) |
+| --- | --- | --- |
+| SoC / Arch | SigmaStar SSD210 (`armv7l`, dual Cortex-A7) | SigmaStar SSD210 (`armv7l`, dual Cortex-A7, custom `4.9.84`) |
+| Persistent `/data` | NOR `mtd:data` (`jffs2`, `8192` KB) | USB `p2` `TC002DATA` (`ext4`, full remaining USB drive capacity; NOR `mtd:data` RO at `/mnt/nor-data`) |
+| Rootfs (`/`) | Stock NOR `mtdblock2` | Project-only `overlay.tar.gz` (`tmpfs`) over RO NOR `mtdblock2` (`/config`, `/res` RO) |
+| Usable RAM (`MemTotal`) | `33,168` KB (or `~49,552` KB if `ram-unlock` enabled) | `~49,552` KB (always unlocked via `manifest.txt`) + `16` MiB LZ4 `zram0` swap |
+| Network ADB (`:5555`) | **Disabled on boot by AWTRIX NG** | **Disabled** (`/dev/android_adb` stub keeps `adbd` idle) |
+| Wi-Fi SSH (`:22`) | Optional manual Dropbear install (`/data/bin/sshd.sh`) | **Bundled out of the box** (`/usr/local/sbin/dropbear -D /data/etc/dropbear` on `:22`) |
+| LAN / HTTP | `awtrixng.local` (`:80` AWTRIX, `:8081` weather) | `awtrixng.local` (`:80` AWTRIX when installed, `:8081` weather) |
 
-> [!NOTE]
-> Because AWTRIX NG disables TCP ADB (`5555`) at startup, `tc002-tools`'s default Wi-Fi `adb connect <IP>:5555` workflow does not work on AWTRIX NG clocks. Initial provisioning must go over USB ADB (or once Dropbear SSH is installed, all subsequent deploys and diagnostics run over Wi-Fi SSH/`scp -O`).
+> [!IMPORTANT]
+> **Wi-Fi ADB (`:5555`) vs. AWTRIX NG & USB OS:**
+> - **Stock factory firmware (Mode B)** exposes Wi-Fi ADB on TCP **`:5555`**, which [`tc002-tool`](../host/tc002-tool/README.md) uses directly over LAN.
+> - **AWTRIX NG** disables TCP `:5555` at boot (`wifi: adb: usb only, no tcp listener`). If you run `tc002-tool` against a clock currently booted into AWTRIX NG, `:5555` will refuse connection — either **unplug the USB stick to boot Pure Factory Mode B**, **connect the clock via USB** for initial provisioning, or use **Dropbear SSH on `:22`** (`-D /data/etc/dropbear` bundled in Mode A USB OS, or `/data/bin/sshd.sh` on internal-NOR AWTRIX NG) for Wi-Fi deployments and updates.
 
 ---
 
 ## macOS Apple Silicon USB ADB Recovery (`0xe00002ed`)
 
-On macOS (observed on macOS 27.0.1 Apple Silicon; tracked upstream in `Blueforcer/awtrix-ng#155`), macOS enumerates the TC002 (`0x18d1:0xd002`) in `ioreg`, but `adb devices -l` stays empty and `ADB_TRACE=usb,transport` logs:
+On macOS Apple Silicon (tracked upstream in `Blueforcer/awtrix-ng#155`), macOS enumerates the TC002 (`VID 0x18d1`, `PID 0xd002`, serial `0123456789ABCDEF`) in `ioreg`, but `adb devices -l` stays empty and `ADB_TRACE=usb,transport` logs:
 
 ```text
 usb_osx.cpp:593 usb_write failed with status: e00002ed
@@ -56,47 +58,38 @@ usb_osx.cpp:593 usb_write failed with status: e00002ed
 
 ## TC002 ADB & Filesystem Traps
 
-- **Always pass `-s 0123456789ABCDEF`** to `adb` (all TC002 units share the same USB serial; attach one at a time).
-- **Never `adb push` directly into `/data/...`**: pushing straight to JFFS2 wedges USB. Always stage **one file at a time** into `/tmp/`, then `cp`, `chmod`, `rm`, and `sync`:
+- **Always pass `-s 0123456789ABCDEF`** to USB `adb` (all TC002 units share the same USB serial; attach one at a time).
+- **Never `adb push` directly into JFFS2 `/data/...`**: pushing straight onto NOR JFFS2 wedges USB. Always stage into `/tmp/` first, verify checksum/size, then copy and `sync` (`tc002-tool` enforces `/tmp/` staging + SHA-256 verification automatically):
   ```sh
   adb -s 0123456789ABCDEF push local-file /tmp/stage-file
   adb -s 0123456789ABCDEF shell "cp /tmp/stage-file /data/target && chmod 755 /data/target && rm -f /tmp/stage-file && sync; echo RC=\$?"
   ```
-- **Stock `adbd` exit codes are unreliable**: append `; echo RC=$?` to remote shell commands and verify `RC=0`.
-- **Minimal stock BusyBox**: stock firmware lacks `df -h`, `grep`, `head`, `tr`, and `sleep` (use `df /data /tmp`, and filter output on macOS until `nshbox` is installed).
+- **Stock `adbd` exit codes & legacy `maxdata`**: append `; echo RC=$?` when running manual `adb shell` commands (`tc002-tool`'s pure-Go ADB client handles `; echo; echo RC=$?`, 4 KiB legacy `maxdata`, and `exec:` -> bounded 512 KiB `dd` + `sync:RECV` fallback automatically).
 - **USB OTG sysfs nodes**: only read `/sys/bus/platform/devices/soc:usbotg/otg_role` — reading the sibling `usb_device`, `usb_host`, or `usb_null` nodes triggers side effects on read.
 
 ---
 
-## On-Device Layout & AWTRIX Autostart
+## SSH Access: Dual-Boot Mode A (Bundled) vs. Internal-NOR AWTRIX NG
 
-AWTRIX NG (`awtrix-tc002d`) natively supervises one executable at `/data/awtrix-ng/state/autostart`:
-- Must be a **regular file** (not a symlink), owned by `root` (`0:0`), mode `700` (not writable by group/others).
-- Must start with `#!/bin/sh` and keep the primary process in the foreground (`exec`), otherwise `awtrix-tc002d` restarts it with backoff and stops after 5 consecutive failures.
-- Stdout/stderr are captured to `/tmp/awtrix-tc002d/daemon.log` as `autostart:` lines.
+### Option A — Dual-Boot Mode A (`tc002-usb-boot.img.xz`, Recommended)
 
-### Weather server layout (`/data/weather/`)
+Mode A (`overlay.tar.gz` + [rc.patch.awk](../platform/usb-image/overlay/usr/local/share/tc002/rc.patch.awk)) bundles Dropbear SSH out of the box — **no manual `dropbearmulti` download is required**:
+- Runs `/usr/local/sbin/dropbear -R -r /data/etc/dropbear/dropbear_ed25519_host_key -r /data/etc/dropbear/dropbear_ecdsa_host_key -D /data/etc/dropbear -P /tmp/dropbear.pid -p 22`.
+- Authorized public keys live at **`/data/etc/dropbear/authorized_keys`** (`chmod 0600`; automatically seeded on Boot #1 from read-only NOR `mtd:data` if `/etc/dropbear/authorized_keys` or `/.ssh/authorized_keys` existed, or migrated from `/data/home/.ssh/authorized_keys`).
+- Bundled BusyBox applets live at `/usr/local/bin/busybox` (with `nandwrite` intentionally omitted for NOR safety).
 
-- `/data/weather/weather` (`chmod 755`): static ARMv7 musl Rust binary built from `service-rs/` (embeds Mozilla root CAs via `webpki-roots`; no `/etc/ssl` or `/etc/passwd` dependency).
-- `/data/weather/localities-au.csv` (`chmod 644`): locality lookup table from [localities-au.csv](../service-rs/data/localities-au.csv).
-- `/data/weather/settings.json`: persisted automatically when saving a postcode/station at `http://awtrixng.local:8081/`.
+### Option B — Internal-NOR AWTRIX NG (`tc002-tools` v0.9.1 Dropbear + `nshbox`)
 
-### AWTRIX-safe Dropbear SSH + `nshbox` (`tc002-tools` v0.9.1)
+If you run AWTRIX NG directly on internal NOR without USB dual-boot:
 
 > [!WARNING]
 > **Do not install or run `tc002-tools`'s `setup_etc.sh` on an AWTRIX NG clock.** `setup_etc.sh` bind-mounts `/data/etc` over all of `/etc`, shadowing AWTRIX NG's DHCP-managed `/etc/resolv.conf` (`BoundResolvConf`). `dropbearmulti` already includes a compiled-in synthetic `root` passwd fallback pointing to `/data/home` and `DEFAULT_ROOT_PATH=/data/bin:/usr/sbin:/usr/bin:/sbin:/bin`.
 
 Download and verify the two static ARM32 binaries from `Daniel-Nashed/tc002-tools` `v0.9.1`:
-
 - `dropbearmulti-0.9.1-arm32` (`461,260` bytes, SHA-256 `04967252a7606057a8fefc3619e8acb1b829f094ef26490a9d5891c5c5486baa`)
 - `nshbox-0.9.1-arm32` (`660,704` bytes, SHA-256 `445f5c390f224e45e43521c53d9ee6d162d72dc921c8fe099e8709e84f7da0c5`)
 
-On-device permissions and layout:
-- `/data` stays `0771` (`etc-init.rc` runs `chmod 0771 /data` on every boot so `system`/`wifi`/`dhcp` UIDs can traverse `/data/misc/*`); Dropbear's `checkpubkeyperms()` checks `$HOME` (`/data/home`, `0755`), `/data/home/.ssh` (`0700`), and `/data/home/.ssh/authorized_keys` (`0600`), not `/data`.
-- `/data/bin` (`0755`): `dropbearmulti` (`0755`) + symlinks (`dropbear`, `scp`, `dropbearkey`, `dbclient`, `dropbearconvert`), `nshbox` (`0755`) + `/data/bin/nshbox install -fq` applets, and `sshd.sh` (`0755`).
-- `/data/home` (`0755`), `/data/home/.ssh` (`0700`), `/data/home/.ssh/authorized_keys` (`0600`), `/data/home/dropbear_ed25519_host_key` (`0600`, generated on first start).
-
-#### `/data/bin/sshd.sh` (`chmod 755`)
+Install into `/data/bin` (`0755`) with keys in `/data/home/.ssh/authorized_keys` (`0600`, `/data/home/.ssh` `0700`, `/data/home` `0755`; `/data` stays `0771`), and launch via `/data/bin/sshd.sh` (`chmod 755`):
 
 ```sh
 #!/bin/sh
@@ -137,13 +130,28 @@ mkdir -p "$LOG_DIR"
 "${BIN_DIR}/dropbear" -E -s -p 22 -r "$HOST_KEY" -P "$PID_FILE" </dev/null >>"$LOG_FILE" 2>&1
 ```
 
+---
+
+## On-Device Weather Layout & AWTRIX Autostart
+
+AWTRIX NG (`awtrix-tc002d`) natively supervises one executable at `/data/awtrix-ng/state/autostart`:
+- Must be a **regular file** (not a symlink), owned by `root` (`0:0`), mode `700` (not writable by group/others).
+- Must start with `#!/bin/sh` and keep the primary process in the foreground (`exec`), otherwise `awtrix-tc002d` restarts it with backoff and stops after 5 consecutive failures.
+- Stdout/stderr are captured to `/tmp/awtrix-tc002d/daemon.log` as `autostart:` lines.
+
+### Weather server layout (`/data/weather/`)
+
+- `/data/weather/weather` (`chmod 755`): static ARMv7 musl Rust binary built from `service-rs/` (embeds Mozilla root CAs via `webpki-roots`; no `/etc/ssl` or `/etc/passwd` dependency).
+- `/data/weather/localities-au.csv` (`chmod 644`): locality lookup table from [localities-au.csv](../service-rs/data/localities-au.csv).
+- `/data/weather/settings.json`: persisted automatically when saving a postcode/station at `http://awtrixng.local:8081/`.
+
 #### `/data/awtrix-ng/state/autostart` (`chmod 700`)
 
 ```sh
 #!/bin/sh
-PATH="/data/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+PATH="/usr/local/bin:/usr/local/sbin:/data/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
-if [ -x /data/bin/sshd.sh ]; then
+if [ ! -f /etc/usb-booted ] && [ -x /data/bin/sshd.sh ]; then
   /data/bin/sshd.sh
 fi
 export PORT=8081
@@ -152,17 +160,13 @@ export CSV_PATH=/data/weather/localities-au.csv
 exec /data/weather/weather
 ```
 
-Apply and start immediately without rebooting:
-
-```sh
-adb -s 0123456789ABCDEF shell "/tmp/awtrix-release/bin/awtrix-tc002d ctl restart-autostart; echo RC=\$?"
-```
+*(Optional: [tc002-boot-indicator.sh](../scripts/tc002-boot-indicator.sh) can also be invoked in the background to show a one-time cyan `USB` / amber `NOR` boot indicator once `:80/api/v1/device` comes up.)*
 
 ---
 
 ## Ongoing Access, Updates & Diagnostics over Wi-Fi SSH
 
-Once Dropbear is running, USB ADB is no longer needed for routine inspection or binary updates.
+Once Dropbear is running on `:22`, USB ADB is no longer needed for routine inspection or binary updates:
 
 ```sh
 # Interactive shell or one-off command:
@@ -170,15 +174,6 @@ ssh -i ~/.ssh/mk20_dev_ed25519 root@awtrixng.local
 
 # File transfer (Dropbear supports legacy SCP, not SFTP — always pass -O):
 scp -O -i ~/.ssh/mk20_dev_ed25519 local-file root@awtrixng.local:/tmp/
-```
-
-Optional `~/.ssh/config` entry for `ssh tc002`:
-
-```sshconfig
-Host tc002
-  HostName awtrixng.local
-  User root
-  IdentityFile ~/.ssh/mk20_dev_ed25519
 ```
 
 ### Updating the cross-compiled `weather` binary over Wi-Fi
@@ -199,17 +194,14 @@ ssh -i ~/.ssh/mk20_dev_ed25519 root@awtrixng.local '
 ### Device analysis & health checks
 
 ```sh
-# Supervisor, autostart, memory, flash, DNS, and logs over SSH:
 ssh -i ~/.ssh/mk20_dev_ed25519 root@awtrixng.local '
   /tmp/awtrix-release/bin/awtrix-tc002d ctl status;
   echo "---DF---"; df /data /tmp;
   echo "---FREE---"; free;
-  echo "---RESOLV---"; cat /etc/resolv.conf;
-  echo "---DROPBEAR---"; cat /tmp/log/dropbear.log;
+  echo "---SWAPS---"; cat /proc/swaps 2>/dev/null || true;
   echo "---DAEMON---"; tail -n 40 /tmp/awtrix-tc002d/daemon.log
 '
 
-# HTTP API & weather service checks from host:
 curl -sf http://awtrixng.local:8081/health
 curl -sf http://awtrixng.local:8081/weather
 curl -sf http://awtrixng.local/api/v1/apps
@@ -238,52 +230,43 @@ curl -s "http://awtrixng.local/api/v1/display/screen"
 
 ---
 
-## Rollback / Uninstall
+## Dual-Boot Management, Factory RAM Unlock & Recovery (`tc002-tool`)
 
-To disable autostarted services (`weather` and `sshd.sh`) on the TC002 over SSH (or USB ADB):
+All U-Boot ENV operations, `stage1` updates, optional factory RAM unlocking, crash-log dumps, and factory restoration are handled by the cross-platform Go CLI [`tc002-tool`](../host/tc002-tool/README.md) (see [tc002-brand-new-dualboot-guide.md](tc002-brand-new-dualboot-guide.md) for full end-to-end setup).
 
-```sh
-rm -f /data/awtrix-ng/state/autostart
-/tmp/awtrix-release/bin/awtrix-tc002d ctl restart-autostart
-```
+*(Obsolete `phase3a`/`phase3b`/`phase4-*`/`linux-usb-pivot` ENV profiles and legacy scripts have been retired to [scripts/dev/](../scripts/dev/README.md); invoking [tc002-dualboot-install.sh](../scripts/tc002-dualboot-install.sh) prints a deprecation notice and exits `1`.)*
 
-To also reclaim flash space after stopping autostart, remove `/data/weather`, `/data/bin`, and `/data/home`.
+### Summary of Platform Architecture
 
----
+- **Clean 2-Mode Dual-Boot:**
+  - **Mode A (USB OS):** Flash 1-partition 512 MiB FAT32 (`TC002BOOT`) `tc002-usb-boot.img.xz` (built via [build-usb-image.sh](../platform/usb-image/build-usb-image.sh)). Boot #1 `initramfs` unpacks `overlay.tar.gz` over read-only NOR `mtdblock2`/`/config`/`/res` and auto-provisions `p2` (`0xDA` -> `0x83`, `TC002DATA` `ext4` + read-only NOR Wi-Fi/config seeding; manual full-disk FAT32 sticks fail cleanly with `NO_DATA_PARTITION`). Always unlocks +16 MB RAM via `manifest.txt`.
+  - **Mode B (Pure Factory):** Unplug the USB stick (or exceed `max_attempts` -> `last=giveup`) to boot pure factory NOR firmware with factory RAM unlock **OFF by default**.
+- **Planned `tc002-tool` Roadmap Feature:** Interactive USB payload selector/downloader during USB setup (prompting users whether to download & install the latest AWTRIX NG or future OS payloads onto the USB drive).
 
-## RAM Unlock, Linux USB Rootfs Pivot & Visual Boot Indicator
-
-### Active Configuration (`linux-usb-pivot`)
-
-- **U-Boot `ENV` / `ENV1` (`mtd0` block 4)**:
-  - Reclaims **+16 MB DRAM** for Linux (`mma_heap=mma_heap_name0,miu=0,sz=0x800000` instead of `sz=0x1800000` -> `MemTotal: 49,552 kB`).
-  - Keeps fast stock NOR `bootcmd` (`~2.3 s` U-Boot handoff).
-  - Sets `init=/bin/sh -- -c "(/bin/mount -t jffs2 mtd:data /data || /bin/mount -t jffs2 /dev/mtdblock6 /data); [ -x /data/bin/tc002-usb-init ] && exec /data/bin/tc002-usb-init; /bin/umount /data; exec /sbin/init"`.
-  - Verified `/dev/mtd/mtd0` SHA-256: `f70fd9a85eb943ca8f38e0f3e7558c597f031a71a817106ff42ab6dd4d530b8f` (built by [build-tc002-env.py](../scripts/build-tc002-env.py) `--profile linux-usb-pivot`).
-- **Early PID 1 USB Pivot ([tc002-usb-init.c](../scripts/tc002-usb-init.c) → `/data/bin/tc002-usb-init`)**:
-  - Switches `soc:usbotg` to `usb_host` (`host_chose finished!`), polls up to `2.5 s` for USB device attachment (`1-1` / `sda2`) and up to `6.0 s` for `/sys/block/sda/sda2/dev` (`8:2`, works with direct SanDisk USB-C drive or USB 2.0 hub on the powered dock).
-  - Mounts `sda2` SquashFS onto `/mnt/usb1`, verifies `/sbin/init`, `/etc/usb-booted`, `/etc/otg_role_usb_device`, and `/mnt/usbotg`, unmounts temporary early filesystems cleanly, runs `pivot_root . mnt/usbotg`, detaches NOR root, and `exec`s USB `/sbin/init`.
-  - Falls back cleanly to NOR `/sbin/init` after `~2.5 s` if no USB drive is present. Early log is saved to `/data/usb-init.log`.
-- **Visual Boot Indicator ([tc002-boot-indicator.sh](../scripts/tc002-boot-indicator.sh) → `/data/bin/boot-indicator.sh`)**:
-  - Launched once per boot in the background by `/data/bin/sshd.sh` (`/tmp/boot-indicator.done` prevents repeats).
-  - Waits for `awtrix-linux` HTTP API (`127.0.0.1:80/api/v1/device`), then checks `[ -f /etc/usb-booted ]`:
-    - **USB rootfs**: sets **Indicator 3** ON in **cyan (`#00D0FF`)** and displays a **`USB`** cyan notification.
-    - **NOR rootfs**: ensures **Indicator 3** is OFF and displays an amber (**`#FF9900`**) **`NOR`** notification.
-
-### Reverting `mtd0` to RAM-Unlock-Only (`phase3a`) or Stock
-
-Never reboot after writing `mtd0` unless readback SHA-256 matches `expected` byte-for-byte. Example revert to `phase3a-block4.bin` (`49,552 kB` RAM, standard `init=/sbin/init`):
+### Common `tc002-tool` Operations (Run Against Pure Factory Mode B on `:5555`)
 
 ```sh
-scp -O -i ~/.ssh/mk20_dev_ed25519 \
-  build/tc002-usb/phase3a-block4.bin build/tc002-usb/tc002-mtd-write-block \
-  root@192.168.1.163:/tmp/
+# 1. Inspect live status & preview structural bootargs diff (zero flash writes)
+tc002-tool status --host <TC002_IP>
+tc002-tool plan   --host <TC002_IP> [--unlock-ram | --keep-ram]
 
-ssh -i ~/.ssh/mk20_dev_ed25519 root@192.168.1.163 '
-  /tmp/tc002-mtd-write-block --mtd /dev/mtd/mtd0 --block-index 4 \
-    --image /tmp/phase3a-block4.bin \
-    --expect-old-sha256 f70fd9a85eb943ca8f38e0f3e7558c597f031a71a817106ff42ab6dd4d530b8f \
-    --expect-new-sha256 6499896f448780ecd380c3c624001470c30d5dd235292ce4f5092975d67d6b3b \
-    --write
-'
+# 2. Take a standalone verified mtd0..mtd5 backup to OS user-data directory
+tc002-tool backup --host <TC002_IP>
+
+# 3. Install dual-boot (factory RAM unlock OFF by default; add --unlock-ram to enable)
+tc002-tool install --host <TC002_IP> --i-accept-uboot-erase-window
+
+# 4. Upgrade /data/tc002/stage1 atomically (--probe before rename, zero mtd0 writes)
+tc002-tool upgrade-stage1 --host <TC002_IP>
+
+# 5. Toggle optional +16 MB RAM unlock in Factory Mode independently
+tc002-tool ram-unlock --host <TC002_IP> --enable  --i-accept-uboot-erase-window
+tc002-tool ram-unlock --host <TC002_IP> --disable --i-accept-uboot-erase-window
+
+# 6. Dump persistent custom-kernel crash ramlog after a WDT fallback
+tc002-tool ramlog-dump --host <TC002_IP>
+
+# 7. H1 block-4 recovery or full factory uninstall using your unit's mtd0 backup
+tc002-tool restore-block4 --host <TC002_IP> --backup <path/to/mtd0-BOOT0.bin> --i-accept-uboot-erase-window
+tc002-tool uninstall      --host <TC002_IP> --backup <path/to/mtd0-BOOT0.bin> --i-accept-uboot-erase-window
 ```
