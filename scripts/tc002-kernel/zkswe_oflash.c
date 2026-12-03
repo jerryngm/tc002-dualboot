@@ -326,7 +326,7 @@ static int oflash_release(struct inode *inode, struct file *filp)
 
 static int oflash_mmap(struct file *filp, struct vm_area_struct *vma)
 {
-	return 0;
+	return -ENODEV;
 }
 
 static loff_t oflash_llseek(struct file *filp, loff_t offset, int whence)
@@ -337,6 +337,7 @@ static loff_t oflash_llseek(struct file *filp, loff_t offset, int whence)
 	if (!ctx)
 		return -EINVAL;
 
+	mutex_lock(&ctx->lock);
 	switch (whence) {
 	case SEEK_SET:
 		newpos = offset;
@@ -348,11 +349,15 @@ static loff_t oflash_llseek(struct file *filp, loff_t offset, int whence)
 		newpos = (loff_t)ctx->buf_len - offset;
 		break;
 	default:
+		mutex_unlock(&ctx->lock);
 		return -EINVAL;
 	}
-	if (newpos < 0 || newpos > (loff_t)ctx->buf_len)
+	if (newpos < 0 || newpos > (loff_t)ctx->buf_len) {
+		mutex_unlock(&ctx->lock);
 		return -EINVAL;
+	}
 	filp->f_pos = newpos;
+	mutex_unlock(&ctx->lock);
 	return newpos;
 }
 
@@ -362,10 +367,14 @@ static ssize_t oflash_read(struct file *filp, char __user *ubuf, size_t count, l
 	size_t i, n;
 	u8 *tmp;
 
-	if (!ctx || !ctx->buf || ctx->buf_len == 0)
-		return 0;
+	if (!ctx)
+		return -EINVAL;
 
 	mutex_lock(&ctx->lock);
+	if (!ctx->buf || ctx->buf_len == 0) {
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
 	n = min_t(size_t, count, ctx->buf_len);
 	tmp = kmalloc(n, GFP_KERNEL);
 	if (!tmp) {
@@ -397,10 +406,14 @@ static ssize_t oflash_write(struct file *filp, const char __user *ubuf, size_t c
 {
 	struct oflash_file_ctx *ctx = filp->private_data;
 
-	if (!ctx || !ctx->buf || count > ctx->buf_len)
-		return 0;
+	if (!ctx)
+		return -EINVAL;
 
 	mutex_lock(&ctx->lock);
+	if (!ctx->buf || count > ctx->buf_len) {
+		mutex_unlock(&ctx->lock);
+		return -EINVAL;
+	}
 	if (copy_from_user(ctx->buf, ubuf, count)) {
 		mutex_unlock(&ctx->lock);
 		return -EFAULT;

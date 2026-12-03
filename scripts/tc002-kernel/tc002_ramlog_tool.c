@@ -73,9 +73,12 @@ static int cmd_disarm_wdt(int fd) {
     uint16_t old_l = wdt[0x10 / 2];
     uint16_t old_h = wdt[0x14 / 2];
 
-    wdt[0x00 / 2] = 0;
-    wdt[0x14 / 2] = 0;
+    /* Strict disarm sequence (M5/H4): kick -> L=0 -> H=0 -> readback verify */
+    wdt[0x00 / 2] = 1;
+    __sync_synchronize();
     wdt[0x10 / 2] = 0;
+    __sync_synchronize();
+    wdt[0x14 / 2] = 0;
     __sync_synchronize();
 
     uint16_t new_clr = wdt[0x00 / 2];
@@ -83,8 +86,25 @@ static int cmd_disarm_wdt(int fd) {
     uint16_t new_h = wdt[0x14 / 2];
     munmap((void *)wdt, 0x1000);
 
+    if (new_l != 0 || new_h != 0) {
+        fprintf(stderr,
+                "WDT_DISARM_FAILED old(clr=0x%04x h=0x%04x l=0x%04x) new(clr=0x%04x h=0x%04x l=0x%04x)\n",
+                old_clr, old_h, old_l, new_clr, new_h, new_l);
+        return 1;
+    }
+
     printf("WDT_DISARMED old(clr=0x%04x h=0x%04x l=0x%04x) new(clr=0x%04x h=0x%04x l=0x%04x)\n",
            old_clr, old_h, old_l, new_clr, new_h, new_l);
+    return 0;
+}
+
+static int cmd_pet_wdt(int fd) {
+    volatile uint16_t *wdt = (volatile uint16_t *)map_phys(fd, WDT_PAGE_PA, 0x1000);
+    if (!wdt) return 1;
+    wdt[0x00 / 2] = 1;
+    __sync_synchronize();
+    munmap((void *)wdt, 0x1000);
+    printf("WDT_PETTED\n");
     return 0;
 }
 
@@ -212,13 +232,35 @@ static int cmd_alias_test(int fd) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || (strcmp(argv[1], "--dump") != 0 &&
-                      strcmp(argv[1], "--disarm-wdt") != 0 &&
-                      strcmp(argv[1], "--probe") != 0 &&
-                      strcmp(argv[1], "--dump-tail") != 0 &&
-                      strcmp(argv[1], "--reboot-wdt") != 0 &&
-                      strcmp(argv[1], "--alias-test") != 0)) {
-        fprintf(stderr, "Usage: %s --dump | --disarm-wdt | --probe | --dump-tail | --reboot-wdt | --alias-test\n", argv[0]);
+    const char *cmd = NULL;
+    int dev_mode = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--dev") == 0) {
+            dev_mode = 1;
+        } else if (!cmd) {
+            cmd = argv[i];
+        } else {
+            cmd = NULL;
+            break;
+        }
+    }
+
+    if (!cmd || (strcmp(cmd, "--dump") != 0 &&
+                 strcmp(cmd, "--disarm-wdt") != 0 &&
+                 strcmp(cmd, "--pet-wdt") != 0 &&
+                 strcmp(cmd, "--probe") != 0 &&
+                 strcmp(cmd, "--dump-tail") != 0 &&
+                 strcmp(cmd, "--reboot-wdt") != 0 &&
+                 strcmp(cmd, "--alias-test") != 0)) {
+        fprintf(stderr,
+                "Usage: %s --dump | --disarm-wdt | --pet-wdt | --probe | --dump-tail | --dev --reboot-wdt | --dev --alias-test\n",
+                argv[0]);
+        return 2;
+    }
+
+    if ((strcmp(cmd, "--reboot-wdt") == 0 || strcmp(cmd, "--alias-test") == 0) && !dev_mode) {
+        fprintf(stderr, "ERROR: %s requires --dev\n", cmd);
         return 2;
     }
 
@@ -229,11 +271,12 @@ int main(int argc, char **argv) {
     }
 
     int rc = 0;
-    if (strcmp(argv[1], "--dump") == 0) rc = cmd_dump(fd);
-    else if (strcmp(argv[1], "--disarm-wdt") == 0) rc = cmd_disarm_wdt(fd);
-    else if (strcmp(argv[1], "--probe") == 0) rc = cmd_probe(fd);
-    else if (strcmp(argv[1], "--dump-tail") == 0) rc = cmd_dump_tail(fd);
-    else if (strcmp(argv[1], "--reboot-wdt") == 0) rc = cmd_reboot_wdt(fd);
+    if (strcmp(cmd, "--dump") == 0) rc = cmd_dump(fd);
+    else if (strcmp(cmd, "--disarm-wdt") == 0) rc = cmd_disarm_wdt(fd);
+    else if (strcmp(cmd, "--pet-wdt") == 0) rc = cmd_pet_wdt(fd);
+    else if (strcmp(cmd, "--probe") == 0) rc = cmd_probe(fd);
+    else if (strcmp(cmd, "--dump-tail") == 0) rc = cmd_dump_tail(fd);
+    else if (strcmp(cmd, "--reboot-wdt") == 0) rc = cmd_reboot_wdt(fd);
     else rc = cmd_alias_test(fd);
     close(fd);
     return rc;

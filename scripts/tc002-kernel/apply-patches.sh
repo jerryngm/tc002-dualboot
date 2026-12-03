@@ -5,7 +5,7 @@ KDIR="${1:-/kernel}"
 PATCH_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 echo "==> Resetting patched kernel files to clean git state (preserving .config)"
-git -C "${KDIR}" checkout -- arch/arm/Makefile arch/arm/mach-sstar/pioneer3/soc.c kernel/printk/printk.c drivers/sstar/sdmmc/ms_sdmmc_lnx.c drivers/sstar/flash_isp/src/drvSPINOR.c drivers/sstar/flash_isp/src/mtd_serflash.c drivers/sstar/Kconfig drivers/sstar/Makefile include/linux/netdevice.h drivers/input/keyboard/gpio_keys_polled.c drivers/misc/Kconfig drivers/misc/Makefile
+git -C "${KDIR}" checkout -- arch/arm/Makefile arch/arm/mach-sstar/pioneer3/soc.c kernel/printk/printk.c drivers/sstar/sdmmc/ms_sdmmc_lnx.c drivers/sstar/flash_isp/src/drvSPINOR.c drivers/sstar/flash_isp/src/mtd_serflash.c drivers/sstar/Kconfig drivers/sstar/Makefile include/linux/netdevice.h drivers/input/keyboard/gpio_keys_polled.c drivers/misc/Kconfig drivers/misc/Makefile scripts/ms_bin_option_update_int.py
 
 echo "==> 1. Patching arch/arm/Makefile for GCC 12 ARMv7 Thumb-2"
 python3 - "${KDIR}/arch/arm/Makefile" <<'PY'
@@ -123,9 +123,22 @@ anchor_map = "static void __init mstar_map_io(void)\n{\n    iotable_init(mstar_i
 assert anchor_map in s, "mstar_map_io anchor not found in soc.c"
 s = s.replace(
     anchor_map,
+    "#include <linux/bug.h>\n"
+    "#include <linux/skbuff.h>\n"
+    "#include <linux/netdevice.h>\n"
+    "#include <linux/blkdev.h>\n\n"
+    "static void __init tc002_stock_abi_guards(void)\n"
+    "{\n"
+    "    BUILD_BUG_ON(sizeof(struct sk_buff) != 168);\n"
+    "    BUILD_BUG_ON(offsetof(struct net_device, proto_down) != 1244);\n"
+    "    BUILD_BUG_ON(ALIGN(sizeof(struct net_device), 32) > 1280);\n"
+    "    BUILD_BUG_ON(offsetof(struct request_queue, queuedata) != 0x2e8);\n"
+    "    BUILD_BUG_ON(sizeof(sector_t) != 4);\n"
+    "}\n\n"
     "extern void __init tc002_ramlog_init(void __iomem *base);\n\n"
     "static void __init mstar_map_io(void)\n"
     "{\n"
+    "    tc002_stock_abi_guards();\n"
     "    iotable_init(mstar_io_desc, ARRAY_SIZE(mstar_io_desc));\n"
     "    __raw_writel(7U, (void __iomem *)(0xF9800000UL + 0x1F04UL));\n"
     "    wmb();\n"
@@ -231,6 +244,9 @@ assert inc_anchor in s, "delay.h anchor not found in drvSPINOR.c"
 s = s.replace(inc_anchor, inc_anchor + "\n#include <linux/export.h>\n#include <linux/errno.h>", 1)
 
 helpers = """
+extern void mtd_serflash_spi_lock(void);
+extern void mtd_serflash_spi_unlock(void);
+
 int DRV_SPINOR_ReadOTP(u8 page, u8 offset, u8 *buf, u32 len)
 {
     u8 cmd[5];
@@ -245,11 +261,13 @@ int DRV_SPINOR_ReadOTP(u8 page, u8 offset, u8 *buf, u32 len)
     cmd[3] = offset;
     cmd[4] = 0x00;
 
+    mtd_serflash_spi_lock();
     DRV_QSPI_pull_cs(0);
     status = _DRV_SPINOR_simple_transmission(cmd, 5);
     if (status == ERR_SPINOR_SUCCESS)
         status = DRV_SPINOR_receive_data(buf, len);
     DRV_QSPI_pull_cs(1);
+    mtd_serflash_spi_unlock();
 
     return (status == ERR_SPINOR_SUCCESS) ? 0 : -EIO;
 }
@@ -285,11 +303,13 @@ int DRV_SPINOR_ReadUniqueID(u32 jedec_id, u8 *buf, u8 *len_out)
         raw_len = 8;
     }
 
+    mtd_serflash_spi_lock();
     DRV_QSPI_pull_cs(0);
     status = _DRV_SPINOR_simple_transmission(cmd, 5);
     if (status == ERR_SPINOR_SUCCESS)
         status = DRV_SPINOR_receive_data(buf, raw_len);
     DRV_QSPI_pull_cs(1);
+    mtd_serflash_spi_unlock();
 
     if (status != ERR_SPINOR_SUCCESS)
         return -EIO;
@@ -413,7 +433,7 @@ if added:
     open(mk_path, "w").write(mk)
 PY
 
-echo "==> 11. Patching drivers/sstar/flash_isp/src/mtd_serflash.c to report 64 KiB erasesize"
+echo "==> 11. Patching drivers/sstar/flash_isp/src/mtd_serflash.c (64 KiB erasesize + SPI lock export)"
 python3 - "${KDIR}/drivers/sstar/flash_isp/src/mtd_serflash.c" <<'PY'
 import sys
 p = sys.argv[1]
@@ -423,13 +443,68 @@ s = raw.decode("utf-8", errors="surrogateescape").replace("\r\n", "\n")
 
 new_line = "pst_flash_info->u32_eraseSize = g_pst_spinor_info->u32_BlkBytesCnt;"
 old_line = "pst_flash_info->u32_eraseSize = g_pst_spinor_info->u16_SectorByteCnt;"
-if new_line in s:
-    sys.exit(0)
-assert old_line in s, "u32_eraseSize anchor not found in mtd_serflash.c"
-s = s.replace(old_line, new_line, 1)
+if new_line not in s:
+    assert old_line in s, "u32_eraseSize anchor not found in mtd_serflash.c"
+    s = s.replace(old_line, new_line, 1)
+
+if "mtd_serflash_spi_lock" not in s:
+    lock_anchor = """static inline struct serflash *mtd_to_serflash(struct mtd_info *mtd)
+{
+    return container_of(mtd, struct serflash, mtd);
+}"""
+    assert lock_anchor in s, "mtd_to_serflash anchor not found in mtd_serflash.c"
+    lock_helpers = lock_anchor + """
+
+static struct mutex *g_serflash_spi_lock;
+
+void mtd_serflash_spi_lock(void)
+{
+    if (g_serflash_spi_lock)
+        mutex_lock(g_serflash_spi_lock);
+}
+EXPORT_SYMBOL(mtd_serflash_spi_lock);
+
+void mtd_serflash_spi_unlock(void)
+{
+    if (g_serflash_spi_lock)
+        mutex_unlock(g_serflash_spi_lock);
+}
+EXPORT_SYMBOL(mtd_serflash_spi_unlock);"""
+    s = s.replace(lock_anchor, lock_helpers, 1)
+
+    init_anchor = "    mutex_init(&flash->lock);"
+    assert init_anchor in s, "mutex_init anchor not found in mtd_serflash.c"
+    s = s.replace(init_anchor, init_anchor + "\n    g_serflash_spi_lock = &flash->lock;", 1)
+
+    rm_anchor = "static int serflash_remove(struct platform_device *pdev)\n{\n    struct mtd_info *mtd;\n    struct serflash\t*flash;"
+    assert rm_anchor in s, "serflash_remove anchor not found in mtd_serflash.c"
+    s = s.replace(rm_anchor, rm_anchor + "\n    g_serflash_spi_lock = NULL;", 1)
+
 if nl == "\r\n":
     s = s.replace("\n", "\r\n")
 open(p, "wb").write(s.encode("utf-8", errors="surrogateescape"))
+PY
+
+echo "==> 12. Patching scripts/ms_bin_option_update_int.py for Python 3 compatibility"
+python3 - "${KDIR}/scripts/ms_bin_option_update_int.py" <<'PY'
+import sys
+p = sys.argv[1]
+s = """#!/usr/bin/env python3
+import mmap, os, struct, sys
+
+if __name__ == '__main__':
+    name = sys.argv[2].encode('ascii')
+    value = int(sys.argv[3], 16) if sys.argv[3].upper().startswith('0X') else int(sys.argv[3])
+    fd = os.open(sys.argv[1], os.O_RDWR)
+    fmap = mmap.mmap(fd, 0)
+    offset = fmap.find(name)
+    if offset >= 0:
+        fmap.seek(offset + 8, os.SEEK_SET)
+        fmap.write(struct.pack('<I', value & 0xFFFFFFFF))
+    fmap.close()
+    os.close(fd)
+"""
+open(p, "w").write(s)
 PY
 
 echo "==> Kernel patches applied cleanly."

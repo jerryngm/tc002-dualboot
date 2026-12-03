@@ -1,0 +1,271 @@
+#!/bin/busybox sh
+# TC002 Payload initramfs PID 1
+# - Scans /sys/block/sd* for TC002BOOT (never hardcodes sda)
+# - Unpacks project-only overlay.tar.gz to tmpfs before p1 unmount
+# - Auto-provisions MBR p2 (0xDA -> 0x83, 4.9.84-safe ext4) on first boot
+# - Seeds Wi-Fi/settings from strictly RO NOR mtd:data (zero NOR writes)
+# - Mounts overlayfs over RO NOR mtdblock2 and switches root to /sbin/init
+
+export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
+BB="/bin/busybox"
+
+log() {
+    echo "[tc002-initrd] $*" > /dev/kmsg 2>/dev/null || true
+    echo "[tc002-initrd] $*"
+}
+
+pet_wdt() {
+    if [ -x /bin/tc002-ramlog-tool ]; then
+        /bin/tc002-ramlog-tool --pet-wdt >/dev/null 2>&1 || true
+    fi
+}
+
+fail_boot() {
+    code="$1"
+    shift || true
+    log "FAIL ${code}: $*"
+    "$BB" sync || true
+    "$BB" sleep 1 || true
+    "$BB" reboot -f 2>/dev/null || true
+    while true; do
+        "$BB" sleep 5
+    done
+}
+
+ensure_bdev() {
+    name="$1"
+    sysdev="$2"
+    devpath="/dev/${name}"
+    if [ ! -b "$devpath" ] && [ -r "$sysdev" ]; then
+        IFS=: read -r maj min < "$sysdev"
+        "$BB" mknod "$devpath" b "$maj" "$min" 2>/dev/null || true
+    fi
+}
+
+# 1. Early VFS mounts
+"$BB" mkdir -p /proc /sys /dev /tmp /mnt/usb1 /mnt/ovl /mnt/mtd2 /mnt/rw /mnt/data /mnt/nor-seed /mnt/newroot
+"$BB" mount -t proc proc /proc
+"$BB" mount -t sysfs sysfs /sys
+"$BB" mount -t devtmpfs devtmpfs /dev 2>/dev/null || "$BB" mount -t tmpfs tmpfs /dev
+"$BB" mount -t tmpfs tmpfs /tmp
+"$BB" mount -t tmpfs tmpfs /mnt/ovl
+"$BB" mount -t tmpfs tmpfs /mnt/rw
+"$BB" mkdir -p /mnt/rw/upper /mnt/rw/work
+
+[ -c /dev/null ] || "$BB" mknod /dev/null c 1 3 2>/dev/null || true
+[ -c /dev/console ] || "$BB" mknod /dev/console c 5 1 2>/dev/null || true
+[ -c /dev/kmsg ] || "$BB" mknod /dev/kmsg c 1 11 2>/dev/null || true
+[ -c /dev/mem ] || "$BB" mknod /dev/mem c 1 1 2>/dev/null || true
+[ -b /dev/mtdblock2 ] || "$BB" mknod /dev/mtdblock2 b 31 2 2>/dev/null || true
+[ -b /dev/mtdblock6 ] || "$BB" mknod /dev/mtdblock6 b 31 6 2>/dev/null || true
+
+pet_wdt
+log "Starting TC002 payload initramfs"
+
+# 2. Scan /sys/block/sd* for TC002BOOT
+BOOT_DISK=""
+BOOT_DISK_NAME=""
+BOOT_P1=""
+BOOT_P1_NAME=""
+BOOT_P2=""
+BOOT_P2_NAME=""
+
+wait_i=0
+while [ "$wait_i" -lt 20 ] && [ -z "$BOOT_P1" ]; do
+    pet_wdt
+    for sdir in /sys/block/sd*; do
+        [ -d "$sdir" ] || continue
+        dname="${sdir##*/}"
+        ensure_bdev "$dname" "${sdir}/dev"
+        for pdir in "${sdir}/${dname}"[1-4]; do
+            [ -d "$pdir" ] || continue
+            pname="${pdir##*/}"
+            ensure_bdev "$pname" "${pdir}/dev"
+            if "$BB" blkid "/dev/${pname}" 2>/dev/null | "$BB" grep -q 'LABEL="TC002BOOT"'; then
+                BOOT_DISK="/dev/${dname}"
+                BOOT_DISK_NAME="$dname"
+                BOOT_P1="/dev/${pname}"
+                BOOT_P1_NAME="$pname"
+                BOOT_P2="/dev/${dname}2"
+                BOOT_P2_NAME="${dname}2"
+                break 2
+            fi
+        done
+    done
+    if [ -z "$BOOT_P1" ]; then
+        "$BB" sleep 1
+        wait_i=$((wait_i + 1))
+    fi
+done
+
+if [ -z "$BOOT_P1" ]; then
+    fail_boot "NO_TC002BOOT" "TC002BOOT partition not found on /sys/block/sd*"
+fi
+
+log "Found TC002BOOT on ${BOOT_P1} (disk ${BOOT_DISK})"
+
+# 3. Mount p1 RO and unpack project-only overlay.tar.gz into tmpfs BEFORE unmounting p1
+if ! "$BB" mount -t vfat -o ro "${BOOT_P1}" /mnt/usb1; then
+    fail_boot "P1_MOUNT_FAILED" "unable to mount ${BOOT_P1}"
+fi
+
+OVERLAY_TAR=""
+if [ -r /mnt/usb1/tc002boot/manifest.txt ]; then
+    PAYLOAD_NAME="$("$BB" awk -F= '$1=="payload" {print $2; exit}' /mnt/usb1/tc002boot/manifest.txt)"
+    if [ -n "$PAYLOAD_NAME" ] && [ -r "/mnt/usb1/tc002boot/payload/${PAYLOAD_NAME}/overlay.tar.gz" ]; then
+        OVERLAY_TAR="/mnt/usb1/tc002boot/payload/${PAYLOAD_NAME}/overlay.tar.gz"
+    fi
+fi
+if [ -z "$OVERLAY_TAR" ]; then
+    for cand in /mnt/usb1/tc002boot/payload/*/overlay.tar.gz; do
+        if [ -r "$cand" ]; then
+            OVERLAY_TAR="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$OVERLAY_TAR" ] && [ -r /overlay.tar.gz ]; then
+    OVERLAY_TAR="/overlay.tar.gz"
+fi
+if [ -z "$OVERLAY_TAR" ]; then
+    "$BB" umount /mnt/usb1 2>/dev/null || true
+    fail_boot "NO_OVERLAY" "overlay.tar.gz not found"
+fi
+
+log "Unpacking ${OVERLAY_TAR} to /mnt/ovl (tmpfs)"
+if ! "$BB" tar -xzf "${OVERLAY_TAR}" -C /mnt/ovl; then
+    "$BB" umount /mnt/usb1 2>/dev/null || true
+    fail_boot "OVERLAY_UNPACK_FAILED" "tar -xzf ${OVERLAY_TAR} failed"
+fi
+
+# Always unmount p1 before any MBR / p2 operations so BLKRRPART never hits -EBUSY
+"$BB" umount /mnt/usb1 || fail_boot "P1_UMOUNT_FAILED" "failed to unmount ${BOOT_P1}"
+
+# 4. Inspect / provision p2 (TC002DATA ext4)
+INSPECT_OUT="$(/bin/mbr-add-p2 inspect "${BOOT_DISK}" 2>&1)" || fail_boot "MBR_INSPECT_FAILED" "$INSPECT_OUT"
+log "MBR inspect: ${INSPECT_OUT}"
+P2_TYPE="$(echo "$INSPECT_OUT" | "$BB" sed -n 's/.*P2_TYPE=\([^ ]*\).*/\1/p')"
+
+P2_READY=0
+if [ "$P2_TYPE" = "0x83" ]; then
+    ensure_bdev "$BOOT_P2_NAME" "/sys/block/${BOOT_DISK_NAME}/${BOOT_P2_NAME}/dev"
+    if [ -b "$BOOT_P2" ] && "$BB" blkid "$BOOT_P2" 2>/dev/null | "$BB" grep -q 'LABEL="TC002DATA"'; then
+        if "$BB" mount -t ext4 -o noatime "$BOOT_P2" /mnt/data 2>/dev/null; then
+            if [ -f /mnt/data/.tc002data-ready ]; then
+                log "Existing TC002DATA p2 verified (.tc002data-ready present)"
+                P2_READY=1
+            else
+                "$BB" umount /mnt/data 2>/dev/null || true
+                fail_boot "FOREIGN_P2_PRESENT" "p2 type 0x83 lacks .tc002data-ready; refusing wipe"
+            fi
+        else
+            fail_boot "FOREIGN_P2_PRESENT" "p2 type 0x83 failed ext4 mount; refusing wipe"
+        fi
+    else
+        fail_boot "FOREIGN_P2_PRESENT" "p2 type 0x83 is not labeled TC002DATA; refusing wipe"
+    fi
+fi
+
+if [ "$P2_READY" -ne 1 ]; then
+    pet_wdt
+    STAGE_OUT="$(/bin/mbr-add-p2 stage "${BOOT_DISK}" 2>&1)" || fail_boot "P2_STAGE_FAILED" "$STAGE_OUT"
+    log "$STAGE_OUT"
+
+    # Wait for p2 device node to appear in sysfs
+    p2_wait=0
+    while [ "$p2_wait" -lt 10 ]; do
+        if [ -r "/sys/block/${BOOT_DISK_NAME}/${BOOT_P2_NAME}/dev" ]; then
+            ensure_bdev "$BOOT_P2_NAME" "/sys/block/${BOOT_DISK_NAME}/${BOOT_P2_NAME}/dev"
+            [ -b "$BOOT_P2" ] && break
+        fi
+        "$BB" sleep 1
+        p2_wait=$((p2_wait + 1))
+    done
+    [ -b "$BOOT_P2" ] || fail_boot "P2_NODE_MISSING" "${BOOT_P2} did not appear after BLKRRPART"
+
+    pet_wdt
+    log "Formatting ${BOOT_P2} as 4.9.84-safe ext4 (TC002DATA)"
+    if ! /bin/mke2fs -F -t ext4 -L TC002DATA \
+        -O ^huge_file,^orphan_file,^metadata_csum,^metadata_csum_seed,^64bit \
+        -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 \
+        "$BOOT_P2"; then
+        fail_boot "MKE2FS_FAILED" "mke2fs failed on ${BOOT_P2}"
+    fi
+    pet_wdt
+
+    if ! "$BB" mount -t ext4 -o noatime "$BOOT_P2" /mnt/data; then
+        fail_boot "P2_MOUNT_FAILED" "unable to mount newly formatted ${BOOT_P2}"
+    fi
+
+    # Create /data skeleton
+    "$BB" mkdir -p /mnt/data/bin /mnt/data/etc/dropbear /mnt/data/misc/wifi \
+                   /mnt/data/property /mnt/data/awtrix-ng /mnt/data/tc002
+
+    # First-boot RO NOR seeding (MS_RDONLY, zero NOR writes)
+    if "$BB" mount -t jffs2 -o ro,noatime,nodiratime mtd:data /mnt/nor-seed 2>/dev/null || \
+       "$BB" mount -t jffs2 -o ro,noatime,nodiratime /dev/mtdblock6 /mnt/nor-seed 2>/dev/null; then
+        log "Seeding initial config from RO NOR mtd:data"
+        if [ -f /mnt/nor-seed/misc/wifi/wpa_supplicant.conf ]; then
+            "$BB" cp -a /mnt/nor-seed/misc/wifi/wpa_supplicant.conf /mnt/data/misc/wifi/wpa_supplicant.conf 2>/dev/null || true
+        fi
+        if [ -d /mnt/nor-seed/property ]; then
+            "$BB" cp -a /mnt/nor-seed/property/. /mnt/data/property/ 2>/dev/null || true
+        fi
+        if [ -f /mnt/nor-seed/setting.ini ]; then
+            "$BB" cp -a /mnt/nor-seed/setting.ini /mnt/data/setting.ini 2>/dev/null || true
+        fi
+        for ak in /mnt/nor-seed/etc/dropbear/authorized_keys /mnt/nor-seed/.ssh/authorized_keys; do
+            if [ -f "$ak" ]; then
+                "$BB" cp -a "$ak" /mnt/data/etc/dropbear/authorized_keys 2>/dev/null || true
+                "$BB" chmod 0600 /mnt/data/etc/dropbear/authorized_keys 2>/dev/null || true
+                break
+            fi
+        done
+        "$BB" umount /mnt/nor-seed 2>/dev/null || true
+    else
+        log "WARN: RO NOR mtd:data seed mount unavailable; continuing with skeleton /data"
+    fi
+
+    printf "tc002data-v1\n" > /mnt/data/.tc002data-ready
+    "$BB" sync
+    FINAL_OUT="$(/bin/mbr-add-p2 finalize "${BOOT_DISK}" 2>&1)" || fail_boot "P2_FINALIZE_FAILED" "$FINAL_OUT"
+    log "$FINAL_OUT"
+    pet_wdt
+fi
+
+# 5. Mount NOR mtdblock2 RO, apply runtime awk patches into /mnt/ovl, mount overlayfs
+if ! "$BB" mount -t squashfs -o ro /dev/mtdblock2 /mnt/mtd2; then
+    fail_boot "MTD2_MOUNT_FAILED" "unable to mount /dev/mtdblock2 RO"
+fi
+
+if [ -f /mnt/ovl/usr/local/share/tc002/rc.patch.awk ]; then
+    "$BB" mkdir -p /mnt/ovl/etc /mnt/ovl/bin
+    if [ -r /mnt/mtd2/etc/init.rc ]; then
+        "$BB" awk -v target=init.rc -f /mnt/ovl/usr/local/share/tc002/rc.patch.awk \
+            /mnt/mtd2/etc/init.rc > /mnt/ovl/etc/init.rc || \
+            fail_boot "PATCH_INIT_RC_FAILED" "rc.patch.awk failed on /etc/init.rc"
+        "$BB" chmod 0755 /mnt/ovl/etc/init.rc
+    fi
+    if [ -r /mnt/mtd2/bin/ssd_init.sh ]; then
+        "$BB" awk -v target=ssd_init.sh -f /mnt/ovl/usr/local/share/tc002/rc.patch.awk \
+            /mnt/mtd2/bin/ssd_init.sh > /mnt/ovl/bin/ssd_init.sh || \
+            fail_boot "PATCH_SSD_INIT_FAILED" "rc.patch.awk failed on /bin/ssd_init.sh"
+        "$BB" chmod 0775 /mnt/ovl/bin/ssd_init.sh
+    fi
+fi
+
+if ! "$BB" mount -t overlay overlay \
+    -o lowerdir=/mnt/ovl:/mnt/mtd2,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work \
+    /mnt/newroot; then
+    fail_boot "OVERLAYFS_MOUNT_FAILED" "unable to mount overlayfs on /mnt/newroot"
+fi
+
+"$BB" mkdir -p /mnt/newroot/data
+if ! "$BB" mount --move /mnt/data /mnt/newroot/data; then
+    fail_boot "DATA_MOVE_FAILED" "unable to move /mnt/data to /mnt/newroot/data"
+fi
+
+pet_wdt
+log "Switching root to /mnt/newroot /sbin/init"
+exec "$BB" switch_root /mnt/newroot /sbin/init
+fail_boot "SWITCH_ROOT_FAILED" "exec switch_root returned"

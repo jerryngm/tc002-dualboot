@@ -17,6 +17,7 @@
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 
 struct zkswe_knob_data {
 	int gpio_a;
@@ -25,6 +26,7 @@ struct zkswe_knob_data {
 	int irq_b;
 	struct input_dev *input;
 	struct mutex lock;
+	spinlock_t irq_lock;
 	struct hrtimer timer;
 	struct work_struct work;
 	u8 last;
@@ -32,13 +34,27 @@ struct zkswe_knob_data {
 	bool active;
 };
 
+static void zkswe_knob_report_abs_force(struct zkswe_knob_data *kd, int val)
+{
+	unsigned long flags;
+
+	/*
+	 * Reset cached ABS_X value to -1 (outside 0..255) so Linux input core
+	 * does not suppress consecutive detents with the same quadrature code.
+	 */
+	spin_lock_irqsave(&kd->irq_lock, flags);
+	input_abs_set_val(kd->input, ABS_X, -1);
+	input_report_abs(kd->input, ABS_X, val);
+	input_sync(kd->input);
+	spin_unlock_irqrestore(&kd->irq_lock, flags);
+}
+
 static irqreturn_t zkswe_knob_irq_a(int irq, void *dev_id)
 {
 	struct zkswe_knob_data *kd = dev_id;
 	int val = gpio_get_value(kd->gpio_b) ? 11 : 1;
 
-	input_report_abs(kd->input, ABS_X, val);
-	input_sync(kd->input);
+	zkswe_knob_report_abs_force(kd, val);
 	return IRQ_HANDLED;
 }
 
@@ -47,8 +63,7 @@ static irqreturn_t zkswe_knob_irq_b(int irq, void *dev_id)
 	struct zkswe_knob_data *kd = dev_id;
 	int val = gpio_get_value(kd->gpio_a) ? 13 : 8;
 
-	input_report_abs(kd->input, ABS_X, val);
-	input_sync(kd->input);
+	zkswe_knob_report_abs_force(kd, val);
 	return IRQ_HANDLED;
 }
 
@@ -97,6 +112,7 @@ static int zkswe_knob_probe(struct platform_device *pdev)
 	kd->irq_a = -1;
 	kd->irq_b = -1;
 	mutex_init(&kd->lock);
+	spin_lock_init(&kd->irq_lock);
 	INIT_WORK(&kd->work, zkswe_knob_work_fn);
 	hrtimer_init(&kd->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	kd->timer.function = zkswe_knob_timer_fn;
