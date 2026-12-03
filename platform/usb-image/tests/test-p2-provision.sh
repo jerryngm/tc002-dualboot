@@ -40,7 +40,7 @@ fi
 docker run --rm --privileged \
     -v "${USB_IMG_DIR}:/src:ro" \
     -v "${BIN_DIR}:/bins:ro" \
-    "${EXTRA_MOUNTS[@]}" \
+    ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} \
     "${DOCKER_IMAGE}" \
     bash -euo pipefail -c '
         MBR_TOOL="/bins/mbr-add-p2"
