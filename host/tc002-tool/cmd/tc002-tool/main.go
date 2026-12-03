@@ -1,0 +1,335 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/awtrix-weather/tc002-tool/internal/installer"
+)
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `tc002-tool — Cross-platform host tool for the Ulanzi TC002 dual-boot platform
+
+Usage:
+  tc002-tool <command> --host <ip[:port]> [flags]
+
+Commands:
+  status          Inspect device dual-boot state, softboot flag, and hashes
+  plan            Dry-run structural U-Boot ENV patch plan (no flash writes)
+  backup          Back up mtd0..mtd5 with SHA256SUMS.txt to OS user data dir
+  install         Run the 5-step safe dual-boot install
+  upgrade-stage1  Atomically upgrade /data/tc002/stage1 (zero mtd0 writes)
+  ram-unlock      Toggle optional factory-mode +16 MB RAM unlock (--enable|--disable)
+  uninstall       Restore factory mtd0 block 4 from backup and remove /data/tc002/
+  restore-block4  H1 recovery: restore mtd0 block 4 from verified backup
+  ramlog-dump     Dump persistent kernel ramlog from Factory Mode
+
+Wi-Fi ADB (:5555) Note:
+  Stock factory firmware exposes Wi-Fi ADB on TCP :5555.
+  Units already running AWTRIX NG disable :5555 at boot — connect via USB or
+  install/enable Dropbear SSH on the clock for easier Wi-Fi updates.
+`)
+}
+
+func run(args []string) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		usage()
+		return 0
+	}
+
+	cmd := args[0]
+	rest := args[1:]
+	ctx := context.Background()
+
+	switch cmd {
+	case "status":
+		fs := flag.NewFlagSet("status", flag.ContinueOnError)
+		host := fs.String("host", "", "TC002 IP or host:port (default port 5555)")
+		asJSON := fs.Bool("json", false, "Output raw JSON")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		target := resolveHost(*host, fs.Args())
+		if target == "" {
+			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
+			return 2
+		}
+		inst := newCLIInstaller(target, false, !*asJSON)
+		st, err := inst.Status(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("State:        %s\nHook Version: %d\nSoftboot:     %v\nRAM Unlocked: %v\nDevice ID:    %s\nKernel:       %s\nmtd0 SHA-256: %s\nstage1 SHA:   %s\n",
+				st.State, st.HookVersion, st.Softboot, st.RamUnlocked, st.DeviceID, st.UnameV, st.MTD0SHA256, st.Stage1SHA256)
+		}
+		return 0
+
+	case "plan":
+		fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+		host := fs.String("host", "", "TC002 IP or host:port")
+		asJSON := fs.Bool("json", false, "Output raw JSON")
+		unlockRAM := fs.Bool("unlock-ram", false, "Plan with factory-mode +16 MB RAM unlock")
+		keepRAM := fs.Bool("keep-ram", false, "Plan keeping factory-mode mma_heap untouched (default)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if *unlockRAM && *keepRAM {
+			fmt.Fprintln(os.Stderr, "error: --unlock-ram and --keep-ram are mutually exclusive")
+			return 2
+		}
+		target := resolveHost(*host, fs.Args())
+		if target == "" {
+			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
+			return 2
+		}
+		inst := newCLIInstaller(target, false, !*asJSON)
+		pl, err := inst.Plan(ctx, installer.PlanOptions{UnlockRAM: *unlockRAM})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			printJSON(pl)
+		} else {
+			fmt.Printf("State:               %s\nAction:              %s\nRAM Unlock Current:  %v\nRAM Unlock Target:   %v\nU-Boot Tail Safe:    %v\nCurrent mtd0 SHA:    %s\nExpected mtd0 SHA:   %s\nBootargs Before:     %s\nBootargs After:      %s\n",
+				pl.State, pl.Action, pl.RamUnlockedCurrent, pl.RamUnlockedTarget, pl.UbootTailInvariant,
+				pl.CurrentMTD0SHA256, pl.ExpectedMTD0SHA256, pl.BootargsBefore, pl.BootargsAfter)
+		}
+		return 0
+
+	case "backup":
+		fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+		host := fs.String("host", "", "TC002 IP or host:port")
+		backupDir := fs.String("backup-dir", "", "Override backup output directory")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		target := resolveHost(*host, fs.Args())
+		if target == "" {
+			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
+			return 2
+		}
+		inst := newCLIInstaller(target, false, true)
+		m, err := inst.Backup(ctx, *backupDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Backup complete: %s (mtd0 sha256=%s)\n", m.Dir, m.MTD0SHA256)
+		return 0
+
+	case "install":
+		fs := flag.NewFlagSet("install", flag.ContinueOnError)
+		host := fs.String("host", "", "TC002 IP or host:port")
+		unlockRAM := fs.Bool("unlock-ram", false, "Also enable factory-mode +16 MB RAM unlock")
+		backupDir := fs.String("backup-dir", "", "Override backup output directory")
+		skipReboot := fs.Bool("skip-reboot", false, "Do not reboot automatically after flashing")
+		acceptErase := fs.Bool("i-accept-uboot-erase-window", false, "Explicitly accept C3 mtd0 block-4 erase window")
+		yes := fs.Bool("yes", false, "Non-interactive power confirmation (still requires --i-accept-uboot-erase-window)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		target := resolveHost(*host, fs.Args())
+		if target == "" {
+			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
+			return 2
+		}
+		inst := newCLIInstaller(target, *yes, true)
+		res, err := inst.Install(ctx, installer.InstallOptions{
+			UnlockRAM:              *unlockRAM,
+			BackupDir:              *backupDir,
+			SkipReboot:             *skipReboot,
+			AcceptPowerConfirm:     *yes,
+			AcceptUBootEraseWindow: *acceptErase,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Install complete. Backup: %s\n", res.Backup.Dir)
+		return 0
+
+	case "upgrade-stage1":
+		fs := flag.NewFlagSet("upgrade-stage1", flag.ContinueOnError)
+		host := fs.String("host", "", "TC002 IP or host:port")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		target := resolveHost(*host, fs.Args())
+		if target == "" {
+			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
+			return 2
+		}
+		inst := newCLIInstaller(target, false, true)
+		if err := inst.UpgradeStage1(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "ram-unlock":
+		fs := flag.NewFlagSet("ram-unlock", flag.ContinueOnError)
+		host := fs.String("host", "", "TC002 IP or host:port")
+		enable := fs.Bool("enable", false, "Enable factory-mode +16 MB RAM unlock")
+		disable := fs.Bool("disable", false, "Restore stock factory mma_heap")
+		acceptErase := fs.Bool("i-accept-uboot-erase-window", false, "Explicitly accept C3 mtd0 block-4 erase window")
+		yes := fs.Bool("yes", false, "Non-interactive mode (requires --i-accept-uboot-erase-window)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if *enable == *disable {
+			fmt.Fprintln(os.Stderr, "error: specify exactly one of --enable or --disable")
+			return 2
+		}
+		target := resolveHost(*host, fs.Args())
+		if target == "" {
+			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
+			return 2
+		}
+		inst := newCLIInstaller(target, *yes, true)
+		if err := inst.RamUnlock(ctx, installer.RamUnlockOptions{
+			Enable:                 *enable,
+			AcceptUBootEraseWindow: *acceptErase,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "uninstall":
+		fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+		host := fs.String("host", "", "TC002 IP or host:port")
+		backupPath := fs.String("backup", "", "Path to backed-up factory mtd0-BOOT0.bin")
+		acceptErase := fs.Bool("i-accept-uboot-erase-window", false, "Explicitly accept C3 mtd0 block-4 erase window")
+		yes := fs.Bool("yes", false, "Non-interactive mode (requires --i-accept-uboot-erase-window)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		target := resolveHost(*host, fs.Args())
+		if target == "" || *backupPath == "" {
+			fmt.Fprintln(os.Stderr, "error: --host <ip> and --backup <mtd0.bin> are required")
+			return 2
+		}
+		inst := newCLIInstaller(target, *yes, true)
+		if err := inst.Uninstall(ctx, installer.UninstallOptions{
+			BackupMTD0Path:         *backupPath,
+			AcceptUBootEraseWindow: *acceptErase,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "restore-block4":
+		fs := flag.NewFlagSet("restore-block4", flag.ContinueOnError)
+		host := fs.String("host", "", "TC002 IP or host:port")
+		backupPath := fs.String("backup", "", "Path to backed-up factory mtd0-BOOT0.bin")
+		acceptErase := fs.Bool("i-accept-uboot-erase-window", false, "Explicitly accept C3 mtd0 block-4 erase window")
+		yes := fs.Bool("yes", false, "Non-interactive mode (requires --i-accept-uboot-erase-window)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		target := resolveHost(*host, fs.Args())
+		if target == "" || *backupPath == "" {
+			fmt.Fprintln(os.Stderr, "error: --host <ip> and --backup <mtd0.bin> are required")
+			return 2
+		}
+		inst := newCLIInstaller(target, *yes, true)
+		if err := inst.RestoreBlock4(ctx, installer.RestoreBlock4Options{
+			BackupMTD0Path:         *backupPath,
+			AcceptUBootEraseWindow: *acceptErase,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "ramlog-dump":
+		fs := flag.NewFlagSet("ramlog-dump", flag.ContinueOnError)
+		host := fs.String("host", "", "TC002 IP or host:port")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		target := resolveHost(*host, fs.Args())
+		if target == "" {
+			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
+			return 2
+		}
+		inst := newCLIInstaller(target, false, true)
+		out, err := inst.RamlogDump(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		fmt.Println(out)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown command %q\n\n", cmd)
+		usage()
+		return 2
+	}
+}
+
+func resolveHost(flagHost string, positional []string) string {
+	if strings.TrimSpace(flagHost) != "" {
+		return strings.TrimSpace(flagHost)
+	}
+	if len(positional) > 0 {
+		return strings.TrimSpace(positional[0])
+	}
+	return ""
+}
+
+func newCLIInstaller(addr string, nonInteractive bool, verbose bool) *installer.Installer {
+	cfg := installer.Config{
+		Addr: addr,
+	}
+	if verbose {
+		cfg.OnProgress = func(ev installer.ProgressEvent) {
+			if ev.Total > 0 {
+				fmt.Fprintf(os.Stderr, "[%s] %s (%d/%d bytes)\n", ev.Step, ev.Message, ev.Current, ev.Total)
+				return
+			}
+			fmt.Fprintf(os.Stderr, "[%s] %s: %s\n", ev.Step, strings.ToUpper(string(ev.Level)), ev.Message)
+		}
+	}
+	if !nonInteractive {
+		cfg.Confirm = promptConfirm
+	}
+	return installer.New(cfg)
+}
+
+func promptConfirm(req installer.ConfirmRequest) (bool, error) {
+	fmt.Fprintf(os.Stderr, "\n=== %s ===\n%s\n", req.Title, req.Message)
+	if req.Plan != nil {
+		fmt.Fprintf(os.Stderr, "Action: %s | RAM unlock: %v -> %v | U-Boot tail invariant: %v\n",
+			req.Plan.Action, req.Plan.RamUnlockedCurrent, req.Plan.RamUnlockedTarget, req.Plan.UbootTailInvariant)
+		fmt.Fprintf(os.Stderr, "Expected mtd0 SHA-256: %s\n", req.Plan.ExpectedMTD0SHA256)
+	}
+	fmt.Fprint(os.Stderr, "Type 'yes' to continue: ")
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return false, err
+	}
+	return strings.EqualFold(strings.TrimSpace(line), "yes"), nil
+}
+
+func printJSON(v any) {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
