@@ -51,8 +51,7 @@ jobs:
           set -euo pipefail
           make all
           make test
-          docker run --rm --platform linux/arm/v7 -v "$PWD:/work" -w /work "${ARMV7_IMAGE}" \
-            sh -c './build/tc002-dualboot --help >/dev/null 2>&1 || true'
+          make DOCKER_ARMV7_IMAGE="${ARMV7_IMAGE}" test-armv7
 
       - name: Build & test Phase 2 (tc002-stage1)
         working-directory: platform/tc002-stage1
@@ -60,8 +59,9 @@ jobs:
           set -euo pipefail
           make all
           make test
+          make tests/test_stage1.arm
           docker run --rm --platform linux/arm/v7 -v "$PWD:/work" -w /work "${ARMV7_IMAGE}" \
-            sh -c './build/tc002-stage1 --probe'
+            sh -c './tc002-stage1 --probe && ./tests/test_stage1.arm'
 
       - name: Upload ARMv7 device binaries
         uses: actions/upload-artifact@v4
@@ -69,7 +69,7 @@ jobs:
           name: tc002-armv7-binaries
           path: |
             platform/tc002-dualboot/build/tc002-dualboot
-            platform/tc002-stage1/build/tc002-stage1
+            platform/tc002-stage1/tc002-stage1
           if-no-files-found: error
 
   go-host-tool:
@@ -97,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           cp /tmp/tc002-bins/platform/tc002-dualboot/build/tc002-dualboot internal/assets/bins/tc002-dualboot
-          cp /tmp/tc002-bins/platform/tc002-stage1/build/tc002-stage1 internal/assets/bins/stage1
+          cp /tmp/tc002-bins/platform/tc002-stage1/tc002-stage1 internal/assets/bins/stage1
           (cd internal/assets/bins && sha256sum tc002-dualboot stage1 > SHA256SUMS)
           cat internal/assets/bins/SHA256SUMS
 

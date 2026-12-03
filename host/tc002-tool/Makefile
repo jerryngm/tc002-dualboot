@@ -4,7 +4,7 @@ ASSETS_DIR := internal/assets/bins
 
 # Optional paths to Phase 1 & Phase 2 static ARMv7 musl binaries for embedding.
 DUALBOOT_BIN ?= ../../platform/tc002-dualboot/build/tc002-dualboot
-STAGE1_BIN   ?= ../../platform/tc002-stage1/build/tc002-stage1
+STAGE1_BIN   ?= ../../platform/tc002-stage1/tc002-stage1
 
 PLATFORMS := \
 	windows/amd64 \
@@ -28,7 +28,7 @@ embed-assets:
 	@test -f "$(STAGE1_BIN)"   || (echo "ERROR: missing STAGE1_BIN=$(STAGE1_BIN)" >&2; exit 1)
 	cp "$(DUALBOOT_BIN)" "$(ASSETS_DIR)/tc002-dualboot"
 	cp "$(STAGE1_BIN)"   "$(ASSETS_DIR)/stage1"
-	(cd "$(ASSETS_DIR)" && sha256sum tc002-dualboot stage1 > SHA256SUMS)
+	(cd "$(ASSETS_DIR)" && if command -v sha256sum >/dev/null 2>&1; then sha256sum tc002-dualboot stage1 > SHA256SUMS; else shasum -a 256 tc002-dualboot stage1 > SHA256SUMS; fi)
 
 reset-placeholders:
 	printf 'TC002_PLACEHOLDER_BINARY_DO_NOT_SHIP\n' > "$(ASSETS_DIR)/tc002-dualboot"
