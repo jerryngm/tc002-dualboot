@@ -6,12 +6,16 @@ on:
     paths:
       - 'platform/tc002-dualboot/**'
       - 'platform/tc002-stage1/**'
+      - 'platform/usb-image/**'
+      - 'scripts/tests/test-tc002-web-switcher.*'
       - 'host/tc002-tool/**'
       - '.github/workflows/tc002-dualboot-ci.yml'
   pull_request:
     paths:
       - 'platform/tc002-dualboot/**'
       - 'platform/tc002-stage1/**'
+      - 'platform/usb-image/**'
+      - 'scripts/tests/test-tc002-web-switcher.*'
       - 'host/tc002-tool/**'
       - '.github/workflows/tc002-dualboot-ci.yml'
 
@@ -59,9 +63,25 @@ jobs:
           set -euo pipefail
           make all
           make test
+          make test-linux
           make tests/test_stage1.arm
           docker run --rm --platform linux/arm/v7 -v "$PWD:/work" -w /work "${ARMV7_IMAGE}" \
             sh -c './tc002-stage1 --probe && ./tests/test_stage1.arm'
+
+      - name: Verify Linux and ARMv7 switcher behavior
+        run: bash scripts/tests/test-tc002-web-switcher.sh
+
+      - name: Verify USB image packaging and rc.patch.awk
+        run: |
+          set -euo pipefail
+          grep -Eq 'chmod 0755 .*/tc002-stage1' platform/usb-image/build-usb-image.sh
+          tmp_ssd="$(mktemp)"
+          trap 'rm -f "$tmp_ssd"' EXIT
+          printf '#!/bin/sh\nsetprop ctl.start zkdisp\n' > "$tmp_ssd"
+          patched="$(awk -v target=ssd_init.sh -f platform/usb-image/overlay/usr/local/share/tc002/rc.patch.awk "$tmp_ssd")"
+          printf '%s\n' "$patched" | sh -n
+          count="$(printf '%s\n' "$patched" | grep -c 'tc002-stage1 --web 8088')"
+          [ "$count" -eq 1 ]
 
       - name: Upload ARMv7 device binaries
         uses: actions/upload-artifact@v4
@@ -96,8 +116,8 @@ jobs:
         working-directory: host/tc002-tool
         run: |
           set -euo pipefail
-          cp /tmp/tc002-bins/platform/tc002-dualboot/build/tc002-dualboot internal/assets/bins/tc002-dualboot
-          cp /tmp/tc002-bins/platform/tc002-stage1/tc002-stage1 internal/assets/bins/stage1
+          cp /tmp/tc002-bins/tc002-dualboot/build/tc002-dualboot internal/assets/bins/tc002-dualboot
+          cp /tmp/tc002-bins/tc002-stage1/tc002-stage1 internal/assets/bins/stage1
           (cd internal/assets/bins && sha256sum tc002-dualboot stage1 > SHA256SUMS)
           cat internal/assets/bins/SHA256SUMS
 
