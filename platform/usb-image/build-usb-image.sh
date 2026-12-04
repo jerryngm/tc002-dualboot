@@ -93,7 +93,10 @@ zig cc -target arm-linux-musleabihf -static -Os -s -Wall -Wextra \
     "${REPO_ROOT}/scripts/tc002-kernel/tc002_ramlog_tool.c" \
     -o "${OUT_DIR}/staging/bins/tc002-ramlog-tool"
 
-for bin in mbr-add-p2 tc002-ramlog-tool; do
+make -C "${REPO_ROOT}/platform/tc002-stage1" arm
+cp "${REPO_ROOT}/platform/tc002-stage1/tc002-stage1" "${OUT_DIR}/staging/bins/tc002-stage1"
+
+for bin in mbr-add-p2 tc002-ramlog-tool tc002-stage1; do
     info="$(file "${OUT_DIR}/staging/bins/${bin}")"
     echo "    ${info}"
     case "$info" in
@@ -214,8 +217,9 @@ docker run --rm \
         chmod 0444 "$WORK/overlay/etc/otg_role_usb_device"
         chmod 0755 "$WORK/overlay/usr/local/bin/tc002-softboot-confirm.sh" "$WORK/overlay/usr/local/bin/tc002-usb-awtrix.sh"
 
+        cp /out/staging/bins/tc002-stage1 "$WORK/overlay/usr/local/bin/tc002-stage1"
         cp /out/staging/bins/tc002-ramlog-tool "$WORK/overlay/usr/local/bin/tc002-ramlog-tool"
-        chmod 0755 "$WORK/overlay/usr/local/bin/tc002-ramlog-tool"
+        chmod 0755 "$WORK/overlay/usr/local/bin/tc002-stage1" "$WORK/overlay/usr/local/bin/tc002-ramlog-tool"
 
         cp /opt/armv7/busybox "$WORK/overlay/usr/local/bin/busybox"
         chmod 0755 "$WORK/overlay/usr/local/bin/busybox"
@@ -288,6 +292,7 @@ max_attempts=2
 EOF
         cp "$WORK/fat/tc002boot/manifest.txt" /out/manifest.txt
 
+        printf "unclaimed\n" > "$WORK/fat/tc002boot/switcher.auth"
         printf "attempts=0\nlast=ok\n" > "$WORK/fat/tc002boot/state.txt"
 
         # --- 4d. Build 1-partition 512 MiB FAT32 (TC002BOOT) MBR disk image ---

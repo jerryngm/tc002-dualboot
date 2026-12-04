@@ -131,7 +131,17 @@ if [ -n "$EXISTING_MNT" ]; then
 else
     PRIV_MNT="/tmp/tc002boot-confirm"
     "$BB" mkdir -p "$PRIV_MNT"
-    if ! "$BB" mount -t vfat -o rw "$BOOT_DEV" "$PRIV_MNT"; then
+    mount_ok=0
+    i=0
+    while [ "$i" -lt 10 ]; do
+        if "$BB" mount -t vfat -o rw "$BOOT_DEV" "$PRIV_MNT" 2>/dev/null; then
+            mount_ok=1
+            break
+        fi
+        i=$((i + 1))
+        "$BB" sleep 1
+    done
+    if [ "$mount_ok" -ne 1 ]; then
         echo "SOFTBOOT_CONFIRM_FAIL: failed to mount $BOOT_DEV privately"
         exit 1
     fi
