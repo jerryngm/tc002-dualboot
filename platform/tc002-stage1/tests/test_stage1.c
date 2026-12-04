@@ -5,6 +5,7 @@
 #include "../state.h"
 #include "../stick.h"
 #include "../wdt.h"
+#include "../switcher.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +14,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <signal.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#endif
 
 extern int stage1_main(int argc, char **argv);
 
@@ -46,6 +53,8 @@ typedef struct {
     int usb_ever_unmounted_before_ro;
     int sync_after_umount_before_ro;
     int saw_ro_remount_before_init_module;
+    int listener_count;
+    int listener_result;
     int fail_safe_called;
     int execv_called;
     char execv_path[256];
@@ -193,7 +202,13 @@ static int mock_is_pid1(void) {
     return g_mock.is_pid1;
 }
 
+static int mock_launch_switcher(void) {
+    g_mock.listener_count++;
+    return g_mock.listener_result;
+}
+
 static const stage1_sys_hooks_t g_hooks = {
+    .launch_switcher_fn = mock_launch_switcher,
     .mount_fn         = mock_mount,
     .umount_fn        = mock_umount,
     .sync_fn          = mock_sync,
@@ -823,6 +838,66 @@ static void test_fallback_unmount_order_and_log_after_init_module_fail(void) {
     g_pass++;
 }
 
+static void test_stock_routing(void) {
+    char root[256], path[512], st_path[512], st_buf[128];
+    char *argv[] = {"tc002-stage1"};
+    for (int result = -1; result <= 0; result++) {
+        make_sandbox(root, sizeof(root));
+        setup_stock_cmdline(root, STOCK_CMDLINE);
+        setup_valid_stick(root, "30", 1, 0, NULL);
+        snprintf(st_path, sizeof(st_path), "%s/mnt/usb1/tc002boot/state.txt", root);
+        write_text(st_path, "attempts=1\nlast=booting\n");
+        snprintf(path, sizeof(path), "%s/mnt/usb1/tc002boot/boot.mode", root);
+        write_text(path, " StOcK \n");
+        g_mock.listener_result = result;
+        CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "stock requested");
+        CHECK(g_mock.listener_count == 1 && g_mock.execv_called == 1 &&
+              !g_mock.init_module_called, "listener result must not block factory init");
+        CHECK(read_text(st_path, st_buf, sizeof(st_buf)) == 0 &&
+              strcmp(st_buf, "attempts=1\nlast=booting\n") == 0,
+              "stock route must leave state.txt untouched");
+        CHECK(g_mock.umount_count >= 5, "stock route unmounts all early mounts");
+        int base = g_mock.umount_count - 5;
+        CHECK(strcmp(g_mock.umounts[base + 0], "/mnt/usb1") == 0 &&
+              strcmp(g_mock.umounts[base + 1], "/tmp") == 0 &&
+              strcmp(g_mock.umounts[base + 2], "/sys") == 0 &&
+              strcmp(g_mock.umounts[base + 3], "/proc") == 0 &&
+              strcmp(g_mock.umounts[base + 4], "/data") == 0,
+              "stock route preserves exact unmount order");
+    }
+
+    /* boot.mode=usb and unrecognized boot.mode both route to USB softboot */
+    const char *usb_modes[] = {"usb\n", "garbage\n"};
+    for (size_t i = 0; i < sizeof(usb_modes) / sizeof(usb_modes[0]); i++) {
+        make_sandbox(root, sizeof(root));
+        setup_stock_cmdline(root, STOCK_CMDLINE);
+        setup_valid_stick(root, "30", 0, 0, NULL);
+        snprintf(path, sizeof(path), "%s/mnt/usb1/tc002boot/boot.mode", root);
+        write_text(path, usb_modes[i]);
+        CHECK(stage1_main(1, argv) == STAGE1_RC_SOFTBOOT_OK, "usb/unrecognized mode softboots");
+        CHECK(!g_mock.listener_count && g_mock.init_module_called == 1,
+              "usb/unrecognized mode skips stock listener");
+    }
+
+    /* softboot=1 guard overrides boot.mode=stock and fails closed */
+    make_sandbox(root, sizeof(root));
+    char sb_cmd[4096];
+    snprintf(sb_cmd, sizeof(sb_cmd), "%s softboot=1", STOCK_CMDLINE);
+    setup_stock_cmdline(root, sb_cmd);
+    setup_valid_stick(root, "30", 0, 0, NULL);
+    snprintf(path, sizeof(path), "%s/mnt/usb1/tc002boot/boot.mode", root);
+    write_text(path, "stock\n");
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FAIL_SAFE, "softboot=1 fails closed despite boot.mode=stock");
+    CHECK(!g_mock.listener_count && !g_mock.execv_called && !g_mock.init_module_called,
+          "softboot=1 must not launch listener or init");
+
+    make_sandbox(root, sizeof(root));
+    setup_stock_cmdline(root, STOCK_CMDLINE);
+    CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "absent drive");
+    CHECK(!g_mock.listener_count && g_mock.execv_called == 1, "pure factory without listener");
+    g_pass++;
+}
+
 static void test_static_fixtures(void) {
     /* Verify committed fixtures under tests/fixtures/ parse cleanly */
     char cmd[4096];
@@ -845,7 +920,62 @@ static void test_static_fixtures(void) {
     g_pass++;
 }
 
-int main(void) {
+#ifdef TC002_HANDOFF_TEST
+/* The child runs this same Linux executable from memfd. Test the real readiness
+ * protocol without starting init, mounting a disk, or accessing a device. */
+static void test_live_handoff(void) {
+    stage1_set_sys_hooks(NULL);
+    setenv("TC002_HANDOFF_TEST", "listener", 1);
+    CHECK(switcher_launch() == 0, "memfd child acknowledged bind");
+
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(sock >= 0, "socket for port 8088 probe");
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_port = htons(8088),
+        .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}
+    };
+    CHECK(connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0,
+          "memfd listener accepts connection on 8088");
+    const char req[] = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:8088\r\nConnection: close\r\n\r\n";
+    CHECK(send(sock, req, sizeof(req) - 1, 0) == (ssize_t)(sizeof(req) - 1), "send status probe");
+    char resp[1024];
+    ssize_t got = 0;
+    ssize_t n;
+    while ((size_t)got < sizeof(resp) - 1 &&
+           (n = recv(sock, resp + got, sizeof(resp) - 1 - (size_t)got, 0)) > 0) {
+        got += n;
+    }
+    resp[got] = '\0';
+    close(sock);
+    CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL, "memfd listener serves HTTP 200 on /api/status");
+
+    CHECK(switcher_launch() < 0, "occupied port returns to factory path");
+    int status;
+    while (waitpid(-1, &status, 0) >= 0 || errno == EINTR) {}
+    setenv("TC002_HANDOFF_TEST", "silent", 1);
+    CHECK(switcher_launch() < 0, "silent child times out");
+    CHECK(waitpid(-1, &status, WNOHANG) <= 0, "silent child already reaped by switcher_launch");
+    while (waitpid(-1, &status, 0) >= 0 || errno == EINTR) {}
+    unsetenv("TC002_HANDOFF_TEST");
+    stage1_set_sys_hooks(&g_hooks);
+    g_pass++;
+}
+#endif
+
+int main(int argc, char **argv) {
+#ifdef TC002_HANDOFF_TEST
+    if (argc == 2 && !strcmp(argv[1], "--stock-web")) {
+        const char *mode = getenv("TC002_HANDOFF_TEST");
+        if (!mode) return 1;
+        alarm(4);
+        if (!strcmp(mode, "silent")) { for (;;) pause(); }
+        return stage1_main(argc, argv);
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     stage1_set_sys_hooks(&g_hooks);
 
     test_probe();
@@ -858,6 +988,10 @@ int main(void) {
     test_attempts_state_machine_and_boot_once_and_wdt_clamp();
     test_fallback_unmount_order_and_log_after_init_module_fail();
     test_static_fixtures();
+    test_stock_routing();
+#ifdef TC002_HANDOFF_TEST
+    test_live_handoff();
+#endif
 
     printf("test_stage1 summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

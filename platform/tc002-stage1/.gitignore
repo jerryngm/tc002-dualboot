@@ -1,4 +1,5 @@
 tc002-stage1
 tests/test_stage1
 tests/test_stage1.arm
+tests/test_stage1.linux
 *.o

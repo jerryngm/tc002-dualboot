@@ -37,6 +37,7 @@ typedef struct {
     int (*execv_init_fn)(const char *path, char *const argv[]);
     void (*wdt_reboot_1s)(void);
     int (*is_pid1_fn)(void);
+    int (*launch_switcher_fn)(void);
 } stage1_sys_hooks_t;
 
 void stage1_set_sys_hooks(const stage1_sys_hooks_t *hooks);

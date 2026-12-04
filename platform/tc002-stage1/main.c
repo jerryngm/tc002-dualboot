@@ -5,6 +5,7 @@
 #include "state.h"
 #include "stick.h"
 #include "wdt.h"
+#include "switcher.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -269,8 +270,22 @@ int stage1_main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--probe") == 0) {
         return run_probe();
     }
+    if (argc == 2 && !strcmp(argv[1], "--set-password"))
+        return switcher_password_stdin();
+    if (argc == 2 && !strcmp(argv[1], "--web"))
+        return switcher_web(8088, -1);
+    if (argc == 2 && !strcmp(argv[1], "--stock-web")) {
+        return switcher_web(8088, 3);
+    }
+    if (argc == 3 && !strcmp(argv[1], "--web")) {
+        char *end;
+        long port = strtol(argv[2], &end, 10);
+        if (*end || port <= 0 || port > 65535)
+            return 1;
+        return switcher_web((int)port, -1);
+    }
     if (argc != 1) {
-        fprintf(stderr, "Usage: %s [--probe]\n", argc > 0 ? argv[0] : "stage1");
+        fprintf(stderr, "Usage: %s [--probe | --web [port] | --set-password]\n", argc > 0 ? argv[0] : "stage1");
         return 1;
     }
 
@@ -319,6 +334,17 @@ int stage1_main(int argc, char **argv) {
                       "%s/tc002boot", stick.mnt_path);
     if (dn <= 0 || (size_t)dn >= sizeof(tc002boot_dir)) {
         return fallback_factory(&stick);
+    }
+
+    int boot_dir = open(tc002boot_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (boot_dir >= 0) {
+        int stock = switcher_mode(boot_dir);
+        close(boot_dir);
+        if (stock) {
+            int ready = switcher_launch() == 0;
+            stage1_logf("STOCK_MODE listener %s\n", ready ? "ready" : "unavailable");
+            return fallback_factory(&stick);
+        }
     }
 
     /* Step 3: Strict manifest.txt (format=1) parsing & validation */
