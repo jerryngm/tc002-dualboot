@@ -28,16 +28,41 @@ Backups contain unit-specific calibration and Wi-Fi credentials — keep them pr
 ## Usage
 
 ```sh
-tc002-tool status --host 192.168.1.50
-tc002-tool plan --host 192.168.1.50 [--unlock-ram | --keep-ram]
-tc002-tool install --host 192.168.1.50 [--unlock-ram] [--switcher-volume /Volumes/TC002BOOT]
+tc002-tool status --host 192.168.1.50 [--json]
+tc002-tool plan --host 192.168.1.50 [--json] [--unlock-ram | --keep-ram]
+tc002-tool backup --host 192.168.1.50 [--backup-dir DIR]
+tc002-tool install --host 192.168.1.50 [--unlock-ram] [--switcher-volume /Volumes/TC002BOOT] [--backup-dir DIR] [--skip-reboot] [--i-accept-uboot-erase-window] [--yes]
 tc002-tool switcher-password --volume /Volumes/TC002BOOT
 tc002-tool upgrade-stage1 --host 192.168.1.50
-tc002-tool ram-unlock --host 192.168.1.50 --enable
-tc002-tool uninstall --host 192.168.1.50 --backup /path/to/mtd0-BOOT0.bin
-tc002-tool restore-block4 --host 192.168.1.50 --backup /path/to/mtd0-BOOT0.bin
+tc002-tool ram-unlock --host 192.168.1.50 (--enable | --disable) [--i-accept-uboot-erase-window] [--yes]
+tc002-tool uninstall --host 192.168.1.50 --backup /path/to/mtd0-BOOT0.bin [--i-accept-uboot-erase-window] [--yes]
+tc002-tool restore-block4 --host 192.168.1.50 --backup /path/to/mtd0-BOOT0.bin [--i-accept-uboot-erase-window] [--yes]
 tc002-tool ramlog-dump --host 192.168.1.50
 ```
+
+The device IP may also be given as a positional argument instead of `--host`.
+
+## Options
+
+| Command | Options |
+|---|---|
+| `status` | `--host`, `--json` |
+| `plan` | `--host`, `--json`, `--unlock-ram` or `--keep-ram` (mutually exclusive; dry run, no flash writes) |
+| `backup` | `--host`, `--backup-dir` (override the backup output directory) |
+| `install` | `--host`, `--unlock-ram` (adds the factory-mode +16 MB RAM unlock; off by default), `--switcher-volume` (set an initial switcher password; prompts twice), `--backup-dir` (override the mtd0–mtd5 backup location), `--skip-reboot` (skip the final reboot and the `installed` state check), `--i-accept-uboot-erase-window`, `--yes` |
+| `ram-unlock` | exactly one of `--enable` / `--disable`, plus `--host`, `--i-accept-uboot-erase-window`, `--yes` |
+| `switcher-password` | `--volume` (TC002BOOT mount root) |
+| `upgrade-stage1` | `--host` only (no mtd0 writes) |
+| `uninstall`, `restore-block4` | `--host`, `--backup` (required), `--i-accept-uboot-erase-window`, `--yes` |
+| `ramlog-dump` | `--host` |
+
+Notes:
+
+- Without `--yes`, `install` asks for a power confirmation and then for the mtd0 block-4 erase window (type `yes` each time). `--yes` is non-interactive and must be combined with `--i-accept-uboot-erase-window`.
+- `install` refuses to run in softboot, or when the device state is anything other than `factory` or `installed` (for example `foreign-env` or `unknown`).
+- `--unlock-ram` only affects Pure Factory Mode B. The USB OS (Mode A) always gets the +16 MB through `manifest.txt`.
+- `tc002-tool` does not install AWTRIX NG. It only sets up the dual-boot hook and `stage1`. AWTRIX NG lives on the USB drive's `TC002DATA` partition (`/data/awtrix-ng/release`); if absent, the USB OS falls back to the stock `/bin/zkgui`.
+- ADB timeouts and reboot wait times are fixed defaults and have no CLI flags.
 
 ## Switcher password
 

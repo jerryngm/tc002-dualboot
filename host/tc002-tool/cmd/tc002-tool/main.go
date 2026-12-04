@@ -37,6 +37,20 @@ Commands:
   restore-block4  H1 recovery: restore mtd0 block 4 from verified backup
   ramlog-dump     Dump persistent kernel ramlog from Factory Mode
 
+Common flags (the IP may also be given as a positional argument):
+  --host <ip[:port]>   Device address (all commands except switcher-password)
+
+Per-command flags:
+  status          --json
+  plan            --json, --unlock-ram | --keep-ram
+  backup          --backup-dir <dir>
+  install         --unlock-ram, --switcher-volume <TC002BOOT root>, --backup-dir <dir>,
+                  --skip-reboot, --i-accept-uboot-erase-window, --yes
+  switcher-password --volume <TC002BOOT root>
+  ram-unlock      --enable | --disable, --i-accept-uboot-erase-window, --yes
+  uninstall       --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes
+  restore-block4  --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes
+
 Wi-Fi ADB (:5555) Note:
   Stock factory firmware exposes Wi-Fi ADB on TCP :5555.
   Units already running AWTRIX NG disable :5555 at boot — connect via USB or
