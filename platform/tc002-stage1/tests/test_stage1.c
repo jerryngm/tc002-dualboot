@@ -895,6 +895,15 @@ static void test_stock_routing(void) {
     setup_stock_cmdline(root, STOCK_CMDLINE);
     CHECK(stage1_main(1, argv) == STAGE1_RC_FALLBACK_FACTORY, "absent drive");
     CHECK(!g_mock.listener_count && g_mock.execv_called == 1, "pure factory without listener");
+
+    CHECK(switcher_has_mnt_opt("rw,relatime,fmask=0000,errors=remount-ro", "ro") == 0,
+          "errors=remount-ro must not match ro");
+    CHECK(switcher_has_mnt_opt("ro,relatime,errors=remount-ro", "ro") == 1, "leading ro matches");
+    CHECK(switcher_has_mnt_opt("relatime,ro", "ro") == 1, "trailing ro matches");
+    CHECK(switcher_has_mnt_opt("ro", "ro") == 1, "exact ro matches");
+    CHECK(switcher_has_mnt_opt("rw,ro,relatime", "ro") == 1, "middle ro matches");
+    CHECK(switcher_has_mnt_opt("rw,relatime,rodata", "ro") == 0, "rodata must not match ro");
+    CHECK(switcher_has_mnt_opt("", "ro") == 0, "empty opts must not match");
     g_pass++;
 }
 

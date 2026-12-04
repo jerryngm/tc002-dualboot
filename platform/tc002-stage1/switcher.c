@@ -39,6 +39,23 @@ int switcher_ct_eq(const char *a, const char *b, size_t n) {
     return diff == 0;
 }
 
+int switcher_has_mnt_opt(const char *opts, const char *want) {
+    if (!opts || !want || !*want)
+        return 0;
+    size_t wlen = strlen(want);
+    const char *p = opts;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == wlen && !strncmp(p, want, wlen))
+            return 1;
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
 static int read_all_fd(int fd, char *out, size_t want) {
     size_t got = 0;
     while (got < want) {
@@ -355,7 +372,7 @@ static int existing_mount(dev_t device, int writable, int *found) {
         if (stat(ent->mnt_dir, &st) || st.st_dev != device)
             continue;
         *found = 1;
-        if (writable && hasmntopt(ent, "ro"))
+        if (writable && switcher_has_mnt_opt(ent->mnt_opts, "ro"))
             continue;
         dir = boot_directory(ent->mnt_dir, device);
         if (dir >= 0)

@@ -13,4 +13,5 @@ int switcher_launch(void);
 int switcher_password_stdin(void);
 int switcher_ct_eq(const char *a, const char *b, size_t n);
 void switcher_wipe(void *p, size_t n);
+int switcher_has_mnt_opt(const char *opts, const char *want);
 #endif
