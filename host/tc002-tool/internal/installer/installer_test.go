@@ -433,3 +433,58 @@ func TestStagingFallsBackToSyncRecvWhenSha256sumMissing(t *testing.T) {
 		t.Fatalf("expected readback sha256 mismatch error, got: %v", err)
 	}
 }
+
+func TestInstallSwitcherPreflightFailsBeforeDialOrMutation(t *testing.T) {
+	cases := []struct {
+		name string
+		opts InstallOptions
+	}{
+		{
+			name: "password without volume",
+			opts: InstallOptions{
+				SwitcherPassword:       []byte("secret-pw"),
+				AcceptPowerConfirm:     true,
+				AcceptUBootEraseWindow: true,
+			},
+		},
+		{
+			name: "invalid empty password with volume",
+			opts: InstallOptions{
+				SwitcherVolume:         t.TempDir(),
+				SwitcherPassword:       []byte(""),
+				AcceptPowerConfirm:     true,
+				AcceptUBootEraseWindow: true,
+			},
+		},
+		{
+			name: "non-existent volume",
+			opts: InstallOptions{
+				SwitcherVolume:         filepath.Join(t.TempDir(), "missing"),
+				SwitcherPassword:       []byte("secret-pw"),
+				AcceptPowerConfirm:     true,
+				AcceptUBootEraseWindow: true,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMockTransport()
+			dialCalled := false
+			inst := New(Config{
+				Addr: "192.168.1.50",
+				Dial: func(context.Context, string) (Transport, error) {
+					dialCalled = true
+					return mock, nil
+				},
+				LoadAssets: fakeAssetLoader,
+			})
+			if _, err := inst.Install(context.Background(), tc.opts); err == nil {
+				t.Fatalf("expected preflight error for %s", tc.name)
+			}
+			if dialCalled || len(mock.commands) != 0 {
+				t.Fatalf("expected zero dial/device commands on preflight failure, dial=%v cmds=%v", dialCalled, mock.commands)
+			}
+		})
+	}
+}

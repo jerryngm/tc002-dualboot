@@ -2,10 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/awtrix-weather/tc002-tool/internal/switcher"
+	"golang.org/x/term"
 	"os"
 	"strings"
 
@@ -27,6 +30,7 @@ Commands:
   plan            Dry-run structural U-Boot ENV patch plan (no flash writes)
   backup          Back up mtd0..mtd5 with SHA256SUMS.txt to OS user data dir
   install         Run the 5-step safe dual-boot install
+  switcher-password Set or change the switcher password on local TC002BOOT (--volume)
   upgrade-stage1  Atomically upgrade /data/tc002/stage1 (zero mtd0 writes)
   ram-unlock      Toggle optional factory-mode +16 MB RAM unlock (--enable|--disable)
   uninstall       Restore factory mtd0 block 4 from backup and remove /data/tc002/
@@ -131,8 +135,31 @@ func run(args []string) int {
 		fmt.Printf("Backup complete: %s (mtd0 sha256=%s)\n", m.Dir, m.MTD0SHA256)
 		return 0
 
+	case "switcher-password":
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		volume := fs.String("volume", "", "Root of the physically attached TC002BOOT volume")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if *volume == "" || fs.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "supply --volume with the TC002BOOT mount root")
+			return 2
+		}
+		pw, err := readPassword()
+		if err == nil {
+			defer clear(pw)
+			err = switcher.SetPassword(*volume, pw, false)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println("Switcher password saved on TC002BOOT.")
+		return 0
+
 	case "install":
 		fs := flag.NewFlagSet("install", flag.ContinueOnError)
+		volume := fs.String("switcher-volume", "", "Set an initial switcher password on a locally mounted TC002BOOT volume")
 		host := fs.String("host", "", "TC002 IP or host:port")
 		unlockRAM := fs.Bool("unlock-ram", false, "Also enable factory-mode +16 MB RAM unlock")
 		backupDir := fs.String("backup-dir", "", "Override backup output directory")
@@ -148,9 +175,20 @@ func run(args []string) int {
 			return 2
 		}
 		inst := newCLIInstaller(target, *yes, true)
+		var password []byte
+		if *volume != "" {
+			var err error
+			password, err = readPassword()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			defer clear(password)
+		}
 		res, err := inst.Install(ctx, installer.InstallOptions{
-			UnlockRAM:              *unlockRAM,
-			BackupDir:              *backupDir,
+			UnlockRAM:      *unlockRAM,
+			BackupDir:      *backupDir,
+			SwitcherVolume: *volume, SwitcherPassword: password,
 			SkipReboot:             *skipReboot,
 			AcceptPowerConfirm:     *yes,
 			AcceptUBootEraseWindow: *acceptErase,
@@ -332,4 +370,35 @@ func printJSON(v any) {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
+}
+
+func readPassword() ([]byte, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return nil, fmt.Errorf("password setup requires an interactive terminal")
+	}
+	fmt.Fprint(os.Stderr, "New switcher password: ")
+	first, err := term.ReadPassword(fd)
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		clear(first)
+		return nil, err
+	}
+	fmt.Fprint(os.Stderr, "Confirm switcher password: ")
+	second, err := term.ReadPassword(fd)
+	fmt.Fprintln(os.Stderr)
+	defer clear(second)
+	if err != nil {
+		clear(first)
+		return nil, err
+	}
+	if !bytes.Equal(first, second) {
+		clear(first)
+		return nil, fmt.Errorf("passwords differ")
+	}
+	if err := switcher.ValidatePassword(first); err != nil {
+		clear(first)
+		return nil, err
+	}
+	return first, nil
 }

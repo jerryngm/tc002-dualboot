@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/awtrix-weather/tc002-tool/internal/switcher"
 	"io"
 	"os"
 	"path/filepath"
@@ -422,6 +423,8 @@ func (in *Installer) Backup(ctx context.Context, backupDir string) (*backup.Mani
 
 // InstallOptions controls the 5-step dual-boot install flow.
 type InstallOptions struct {
+	SwitcherVolume         string
+	SwitcherPassword       []byte
 	UnlockRAM              bool
 	BackupDir              string
 	SkipReboot             bool
@@ -445,6 +448,19 @@ type InstallResult struct {
 //  4. plan --json, explicit C3 confirmation, invoke install (with exit-2 host restore-block4 fallback)
 //  5. Reboot and verify status --json reports state == "installed"
 func (in *Installer) Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
+	defer clear(opts.SwitcherPassword)
+	if opts.SwitcherVolume != "" || len(opts.SwitcherPassword) > 0 {
+		if opts.SwitcherVolume == "" {
+			return nil, fmt.Errorf("switcher volume required")
+		}
+		if err := switcher.ValidatePassword(opts.SwitcherPassword); err != nil {
+			return nil, fmt.Errorf("initial switcher password: %w", err)
+		}
+		if err := switcher.PreflightVolume(opts.SwitcherVolume, true); err != nil {
+			return nil, fmt.Errorf("initial switcher volume preflight: %w", err)
+		}
+	}
+
 	tr, bundle, err := in.connectAndStageDualboot(ctx)
 	if err != nil {
 		return nil, err
@@ -511,6 +527,18 @@ func (in *Installer) Install(ctx context.Context, opts InstallOptions) (*Install
 		Plan:    plan,
 	}, opts.AcceptUBootEraseWindow); err != nil {
 		return nil, err
+	}
+
+	if opts.SwitcherVolume != "" || len(opts.SwitcherPassword) > 0 {
+		if opts.SwitcherVolume == "" {
+			return nil, fmt.Errorf("switcher volume required")
+		}
+		err := switcher.SetPassword(opts.SwitcherVolume, opts.SwitcherPassword, true)
+		clear(opts.SwitcherPassword)
+		if err != nil {
+			return nil, fmt.Errorf("initial switcher password: %w", err)
+		}
+		in.emit("switcher", LevelSuccess, "Initial switcher password saved on TC002BOOT")
 	}
 
 	installCmd := remoteDualbootPath + " install"
