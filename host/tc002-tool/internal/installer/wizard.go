@@ -16,6 +16,7 @@ type QuestionID string
 
 const (
 	QuestionUSBApp      QuestionID = "usbApp"
+	QuestionWifi        QuestionID = "wifi"
 	QuestionMCUUpdate   QuestionID = "mcuUpdate"
 	QuestionInternalApp QuestionID = "internalApp"
 	QuestionToolbox     QuestionID = "toolbox"
@@ -43,10 +44,26 @@ type Question struct {
 	Preview *SetupPreview `json:"preview,omitempty"`
 }
 
+// TextQuestion is a free-text prompt. Secret prompts must not echo the answer.
+type TextQuestion struct {
+	ID    QuestionID `json:"id"`
+	Title string     `json:"title"`
+	Help  string     `json:"help,omitempty"`
+	// Error explains why the previous answer was refused; it never contains
+	// the answer itself.
+	Error string `json:"error,omitempty"`
+	// Secret is true for the password prompt.
+	Secret bool `json:"secret,omitempty"`
+}
+
 // Prompter asks one question and returns the chosen option value. Returning
 // ErrGuidedCancelled (or a context error) aborts without changes.
+// AskText returns a typed answer; ErrGuidedBack steps back. For a Secret
+// question the frontend reads the answer without echo, and an empty answer is
+// allowed (open network).
 type Prompter interface {
 	Ask(ctx context.Context, q Question) (string, error)
+	AskText(ctx context.Context, q TextQuestion) (Secret, error)
 }
 
 // ErrGuidedCancelled reports that the user left the guided setup.
@@ -73,6 +90,15 @@ func GuidedQuestion(id QuestionID, sel Selection) Question {
 				{Value: string(USBAppStock), Label: "Keep the Ulanzi UI", Description: "No change to the USB app."},
 				{Value: string(USBAppAwtrix), Label: "AWTRIX NG (latest stable)", Description: "Downloaded from the official GitHub release and verified before use."},
 				gate(Option{Value: string(USBAppAtomic), Label: "Atomicstack", Description: "Needs the USB drive to stay mounted."}),
+			}}
+	case QuestionWifi:
+		return Question{ID: id, Title: "Set the clock's Wi-Fi now?",
+			Help: "Optional, AWTRIX only. The network name and password are converted on this computer and written to the USB drive; " +
+				"the drive's copy is deleted after the first boot. The password is never shown or logged.",
+			Default: "no",
+			Options: []Option{
+				{Value: "no", Label: "No, set it up on the clock later", Description: "A network the clock already has is kept."},
+				{Value: "yes", Label: "Yes, enter the network name and password", Description: "Replaces any network the clock already has."},
 			}}
 	case QuestionMCUUpdate:
 		return Question{ID: id, Title: "Update the microphone chip for full AWTRIX microphone support?",
@@ -118,14 +144,19 @@ func RunGuided(ctx context.Context, p Prompter, base Selection, r Resolver, now 
 	if err := sel.Validate(); err != nil {
 		return Selection{}, nil, err
 	}
-	order := []QuestionID{QuestionUSBApp, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionConfirm}
+	order := []QuestionID{QuestionUSBApp, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionConfirm}
 	for i := 0; i < len(order); {
 		if err := ctx.Err(); err != nil {
 			return Selection{}, nil, err
 		}
 		id := order[i]
-		if id == QuestionMCUUpdate && sel.USBApp != USBAppAwtrix {
-			sel.MCUUpdate = false
+		if skippedQuestion(id, sel) {
+			switch id {
+			case QuestionMCUUpdate:
+				sel.MCUUpdate = false
+			case QuestionWifi:
+				clearWifi(&sel)
+			}
 			i++
 			continue
 		}
@@ -146,7 +177,7 @@ func RunGuided(ctx context.Context, p Prompter, base Selection, r Resolver, now 
 		if errors.Is(err, ErrGuidedBack) {
 			for i > 0 {
 				i--
-				if order[i] != QuestionMCUUpdate || sel.USBApp == USBAppAwtrix {
+				if !skippedQuestion(order[i], sel) {
 					break
 				}
 			}
@@ -161,6 +192,17 @@ func RunGuided(ctx context.Context, p Prompter, base Selection, r Resolver, now 
 		switch id {
 		case QuestionUSBApp:
 			sel.USBApp = USBAppChoice(ans)
+		case QuestionWifi:
+			clearWifi(&sel)
+			if ans == "yes" {
+				back, err := askWifi(ctx, p, &sel)
+				if err != nil {
+					return Selection{}, nil, err
+				}
+				if back {
+					continue
+				}
+			}
 		case QuestionMCUUpdate:
 			sel.MCUUpdate = ans == "yes"
 		case QuestionInternalApp:
@@ -176,6 +218,57 @@ func RunGuided(ctx context.Context, p Prompter, base Selection, r Resolver, now 
 		i++
 	}
 	return Selection{}, nil, ErrGuidedCancelled
+}
+
+// skippedQuestion reports questions that apply only to USB AWTRIX.
+func skippedQuestion(id QuestionID, sel Selection) bool {
+	return (id == QuestionMCUUpdate || id == QuestionWifi) && sel.USBApp != USBAppAwtrix
+}
+
+func clearWifi(sel *Selection) {
+	sel.WifiPassword.Zero()
+	sel.WifiSSID, sel.WifiReplace, sel.WifiPassword = "", false, Secret{}
+}
+
+// askWifi collects the network name and password, asking again until the pair
+// is acceptable. back reports that the user left the Wi-Fi step. Entering the
+// credentials means replacing whatever the clock has, so WifiReplace is set.
+func askWifi(ctx context.Context, p Prompter, sel *Selection) (back bool, err error) {
+	ssidQ := TextQuestion{ID: QuestionWifi, Title: "Wi-Fi network name (SSID)", Help: "1 to 32 bytes."}
+	for {
+		ssid, err := p.AskText(ctx, ssidQ)
+		if errors.Is(err, ErrGuidedBack) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		name := string(ssid.Bytes())
+		ssid.Zero()
+		if validateWifi(name, nil) != nil {
+			ssidQ.Error = "The network name must be 1 to 32 bytes."
+			continue
+		}
+		ssidQ.Error = ""
+		pwQ := TextQuestion{ID: QuestionWifi, Secret: true, Title: "Wi-Fi password (not shown)",
+			Help: "8 to 63 characters, or 64 hex digits. Leave empty only for an open network."}
+		for {
+			pw, err := p.AskText(ctx, pwQ)
+			if errors.Is(err, ErrGuidedBack) {
+				break // ask the name again
+			}
+			if err != nil {
+				return false, err
+			}
+			if validateWifi(name, pw.Bytes()) != nil {
+				pw.Zero()
+				pwQ.Error = "That password is not valid: use 8 to 63 printable characters, 64 hex digits, or nothing for an open network."
+				continue
+			}
+			sel.WifiSSID, sel.WifiPassword, sel.WifiReplace = name, pw, true
+			return false, nil
+		}
+	}
 }
 
 // ErrInvalidAnswer: a prompter returned a value that is not an enabled option.

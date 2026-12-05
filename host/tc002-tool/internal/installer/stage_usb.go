@@ -84,6 +84,14 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	// The record is built up front so bad input is refused before any write.
+	var wifiRec []byte
+	if sel.WifiSSID != "" {
+		if wifiRec, err = EncodeAwtrixWifi(sel.WifiSSID, sel.WifiPassword.Bytes()); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidSelection, err)
+		}
+		defer clear(wifiRec)
+	}
 
 	s.progress("check", "Checking the USB drive", 1, 4)
 	verify := s.VerifyVolume
@@ -190,6 +198,20 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 		line("app_files", pkgDirName+"/"+filesName)
 	}
 
+	if wifiRec != nil {
+		// writeAtomic creates the temp file 0600, which the rename keeps where
+		// the filesystem honours modes.
+		wifiName, err := put(id+".wifi", wifiRec)
+		if err != nil {
+			return err
+		}
+		line("wifi", "set")
+		line("wifi_replace", map[bool]string{false: "0", true: "1"}[sel.WifiReplace])
+		line("wifi_file", pkgDirName+"/"+wifiName)
+		line("wifi_sha256", sha256Hex(wifiRec))
+		line("wifi_size", fmt.Sprint(len(wifiRec)))
+	}
+
 	if spec.nshbox == nil {
 		line("toolbox", "keep")
 	} else {
@@ -262,6 +284,10 @@ func (s *USBStager) specFor(sel Selection) (*stageSpec, error) {
 	if sel.USBApp == USBAppAwtrix {
 		if spec.awtrix = find(packages.AwtrixRepo); spec.awtrix == nil {
 			return nil, fmt.Errorf("%w: preview has no AWTRIX package", ErrInvalidSelection)
+		}
+		if sel.WifiSSID != "" && spec.awtrix.Tag != wifiReviewedTag {
+			return nil, fmt.Errorf("%w: Wi-Fi credentials can only be staged for the reviewed AWTRIX release %s, not %s",
+				ErrInvalidSelection, wifiReviewedTag, spec.awtrix.Tag)
 		}
 	}
 	if sel.Toolbox == ToolboxUSB {

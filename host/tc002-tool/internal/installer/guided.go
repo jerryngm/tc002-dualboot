@@ -47,6 +47,12 @@ type Selection struct {
 	// explicit, separate choice sets it; hook consent never implies it.
 	MCUUpdate    bool `json:"mcuUpdate"`
 	Experimental bool `json:"experimental"`
+	// WifiSSID, when set, stages AWTRIX Wi-Fi credentials (USB AWTRIX only).
+	// WifiReplace overwrites a network the clock already has. The password is
+	// never serialized or printed; an empty one means an open network.
+	WifiSSID     string `json:"wifiSsid,omitempty"`
+	WifiReplace  bool   `json:"wifiReplace,omitempty"`
+	WifiPassword Secret `json:"-"`
 }
 
 // DefaultGuidedSelection is the preselection for a fresh guided setup.
@@ -101,6 +107,16 @@ func (s Selection) validate() error {
 	if s.MCUUpdate && s.USBApp != USBAppAwtrix {
 		return fmt.Errorf("the microphone MCU update applies only to USB AWTRIX")
 	}
+	if s.WifiSSID != "" {
+		if s.USBApp != USBAppAwtrix {
+			return fmt.Errorf("Wi-Fi credentials apply only to USB AWTRIX")
+		}
+		if err := validateWifi(s.WifiSSID, s.WifiPassword.Bytes()); err != nil {
+			return err
+		}
+	} else if s.WifiReplace || s.WifiPassword.Len() > 0 {
+		return fmt.Errorf("a Wi-Fi password or replace choice needs a network name")
+	}
 	return nil
 }
 
@@ -147,6 +163,7 @@ func (g GitHubResolver) Pinned(ctx context.Context, p packages.Pinned) (packages
 
 const (
 	usbAwtrixRelease = "TC002DATA:/tc002/apps/gens/<id>/runtime (tried once, kept if healthy)"
+	usbWifiPath      = "TC002DATA:/awtrix-ng/network/wifi.cred"
 	usbToolboxPath   = "TC002DATA:/tc002/tools/bin/nshbox (mounted as /data/tc002/tools/bin/nshbox)"
 	stockToolboxPath = "internal /data/bin/nshbox (JFFS2 data partition)"
 	usbAtomicPath    = "TC002DATA:/atomicstack"
@@ -177,6 +194,21 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 		}
 		a := add(art)
 		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbAwtrixRelease, What: "AWTRIX NG " + art.Tag, Package: a})
+		if sel.WifiSSID != "" {
+			if art.Tag != wifiReviewedTag {
+				return nil, fmt.Errorf("%w: Wi-Fi credentials can only be staged for the reviewed AWTRIX release %s, not %s",
+					ErrInvalidSelection, wifiReviewedTag, art.Tag)
+			}
+			what := "Wi-Fi: " + sel.WifiSSID + " (password not shown)"
+			if sel.WifiPassword.Len() == 0 {
+				what = "Wi-Fi: " + sel.WifiSSID + " (open network, no password)"
+			}
+			note := "written for AWTRIX only and deleted from the drive after the first boot; a network the clock already has is kept"
+			if sel.WifiReplace {
+				note = "written for AWTRIX only and deleted from the drive after the first boot; replaces any network the clock already has"
+			}
+			p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbWifiPath, What: what, Note: note})
+		}
 		p.USBBoot = "AWTRIX NG " + art.Tag + " (the previous app returns if the first boot is unhealthy)"
 		p.Warnings = append(p.Warnings, "AWTRIX microphone: the existing MCU is reused when capable.")
 		if sel.MCUUpdate {

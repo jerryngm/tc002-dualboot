@@ -38,7 +38,7 @@ tc002-tool ram-unlock --host 192.168.1.50 (--enable | --disable) [--i-accept-ubo
 tc002-tool uninstall --host 192.168.1.50 --backup /path/to/mtd0-BOOT0.bin [--i-accept-uboot-erase-window] [--yes]
 tc002-tool restore-block4 --host 192.168.1.50 --backup /path/to/mtd0-BOOT0.bin [--i-accept-uboot-erase-window] [--yes]
 tc002-tool ramlog-dump --host 192.168.1.50
-tc002-tool setup [--dry-run] [--usb-app stock|awtrix] [--toolbox usb|neither] [--usb-volume /Volumes/TC002BOOT] [--debug-log FILE] [--json]
+tc002-tool setup [--dry-run] [--usb-app stock|awtrix] [--toolbox usb|neither] [--usb-volume /Volumes/TC002BOOT] [--wifi-ssid NAME [--wifi-password-file FILE | --wifi-open] [--wifi-replace]] [--debug-log FILE] [--json]
 ```
 
 The device IP may also be given as a positional argument instead of `--host`.
@@ -56,7 +56,7 @@ The device IP may also be given as a positional argument instead of `--host`.
 | `upgrade-stage1` | `--host` only (no mtd0 writes) |
 | `uninstall`, `restore-block4` | `--host`, `--backup` (required), `--i-accept-uboot-erase-window`, `--yes` |
 | `ramlog-dump` | `--host` |
-| `setup` | `--dry-run` previews the plan without writing. Without it, `--usb-volume` (mounted TC002BOOT root) is required: the tool verifies the volume and that the drive's USB image can apply staged packages (otherwise it asks you to write the current `tc002-usb-boot.img.xz`), downloads and verifies the packages, then writes them and finally `tc002boot/provision/request.txt`, all under `tc002boot/provision/`. It refuses while an earlier request is still pending. Eject the drive and boot the clock from USB; the new app is tried once and kept only if healthy. Stock-internal toolbox, Atomicstack and the MCU update are not available yet and are refused before any write. |
+| `setup` | `--dry-run` previews the plan without writing. Without it, `--usb-volume` (mounted TC002BOOT root) is required: the tool verifies the volume and that the drive's USB image can apply staged packages (otherwise it asks you to write the current `tc002-usb-boot.img.xz`), downloads and verifies the packages, then writes them and finally `tc002boot/provision/request.txt`, all under `tc002boot/provision/`. It refuses while an earlier request is still pending. Eject the drive and boot the clock from USB; the new app is tried once and kept only if healthy. Stock-internal toolbox, Atomicstack and the MCU update are not available yet and are refused before any write. Optional Wi-Fi (USB AWTRIX v1.3.0 only): `--wifi-ssid NAME` stages the clock's Wi-Fi so it joins on first boot. The password is never a flag: it is read without echo from the terminal, from the first line of `--wifi-password-file`, or from `TC002_WIFI_PASSWORD`; `--wifi-open` is required for an empty password. The tool derives the key on the host and writes only a credential record (mode 0600) to `pkg/<id>.wifi`; the clock deletes it after the first boot. An existing network on the clock is kept unless `--wifi-replace` is given (guided mode replaces). The record lets anyone join that network, so keep the drive private until the first boot. The debug log records only `wifi=set` or `wifi=none`. |
 
 Notes:
 

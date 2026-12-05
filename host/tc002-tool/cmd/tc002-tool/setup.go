@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -51,6 +52,10 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	toolbox := fs.String("toolbox", string(def.Toolbox), "nshbox placement: usb|stock|both|neither")
 	mcu := fs.Bool("mcu-update", false, "Explicitly opt into the persistent shared microphone MCU update (USB AWTRIX only)")
 	experimental := fs.Bool("experimental", false, "Allow gated Atomicstack choices")
+	wifiSSID := fs.String("wifi-ssid", "", "Pre-enter the clock's Wi-Fi network name (USB AWTRIX only); the password is read without echo")
+	wifiReplace := fs.Bool("wifi-replace", false, "Replace a Wi-Fi network the clock already has (default keeps it)")
+	wifiPwFile := fs.String("wifi-password-file", "", "Read the Wi-Fi password from the first line of this file (unattended use)")
+	wifiOpen := fs.Bool("wifi-open", false, "The Wi-Fi network is open (no password)")
 	nonInteractive := fs.Bool("non-interactive", false, "Never prompt; use flags and defaults")
 	usbVolume := fs.String("usb-volume", "", "Mounted TC002BOOT drive to stage packages on (required unless --dry-run)")
 	debugLog := fs.String("debug-log", "", "Write a sanitized JSON Lines debug log to this new file")
@@ -73,7 +78,8 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	selectionFlags := explicit["usb-app"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"]
+	selectionFlags := explicit["usb-app"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"] ||
+		explicit["wifi-ssid"] || explicit["wifi-replace"] || explicit["wifi-password-file"] || explicit["wifi-open"]
 	guided := !*nonInteractive && !selectionFlags && !*asJSON && setupIsTerminal()
 	mode := "unattended"
 	if guided {
@@ -84,12 +90,24 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			"experimental": strconv.FormatBool(*experimental)}})
 
 	read := lineReader(stdin)
+	sel := installer.Selection{
+		USBApp: installer.USBAppChoice(*usbApp), InternalApp: installer.InternalAppChoice(*internalApp),
+		Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, Experimental: *experimental,
+		WifiSSID: *wifiSSID, WifiReplace: *wifiReplace,
+	}
+	if *wifiSSID != "" || *wifiOpen || *wifiPwFile != "" {
+		pw, err := wifiPasswordFromFlags(*wifiSSID, *wifiPwFile, *wifiOpen, read)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			_ = rec.Close()
+			return 2
+		}
+		sel.WifiPassword = pw
+	}
+	defer func() { sel.WifiPassword.Zero() }()
 	rc := runSetupFlow(ctx, rec, setupFlow{
 		guided: guided, dryRun: *dryRun, volume: *usbVolume, asJSON: *asJSON, read: read, stdout: stdout, stderr: stderr,
-		sel: installer.Selection{
-			USBApp: installer.USBAppChoice(*usbApp), InternalApp: installer.InternalAppChoice(*internalApp),
-			Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, Experimental: *experimental,
-		},
+		sel: sel,
 	})
 
 	if err := rec.Close(); err != nil {
@@ -118,6 +136,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 		sel = f.sel
 		err error
 	)
+	defer func() { sel.WifiPassword.Zero() }()
 	if f.guided {
 		end := rec.Step("setup", "host", "guided")
 		sel, p, err = installer.RunGuided(ctx, &cliPrompter{in: f.read, out: f.stderr}, withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), loggingResolver{setupResolver, rec}, time.Now)
@@ -152,9 +171,13 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 		}
 		return 1
 	}
+	wifi := "none"
+	if sel.WifiSSID != "" {
+		wifi = "set"
+	}
 	rec.Add(runlog.Record{Component: "setup", Target: "host", Step: "selection", Outcome: runlog.OutcomeInfo,
 		Values: map[string]string{"usbApp": string(sel.USBApp), "internalApp": string(sel.InternalApp),
-			"toolbox": string(sel.Toolbox), "mcuUpdate": strconv.FormatBool(sel.MCUUpdate),
+			"toolbox": string(sel.Toolbox), "mcuUpdate": strconv.FormatBool(sel.MCUUpdate), "wifi": wifi,
 			"downloadBytes": strconv.FormatInt(p.DownloadBytes, 10)}})
 	if f.asJSON {
 		_ = jsonEncoder(f.stdout).Encode(p)
@@ -260,11 +283,108 @@ func printPreview(w io.Writer, p *installer.SetupPreview) {
 	}
 }
 
+// readSecretLine reads one line without echo. On a terminal it uses
+// term.ReadPassword; otherwise (piped input, tests) it reads a line.
+var readSecretLine = func(read func() (string, error)) ([]byte, error) {
+	if setupIsTerminal() {
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		return b, err
+	}
+	line, err := read()
+	if err != nil && line == "" && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return []byte(strings.TrimRight(line, "\r\n")), nil
+}
+
+// wifiPasswordFromFlags resolves the password for --wifi-ssid without ever
+// accepting it on the command line: --wifi-password-file, then the
+// TC002_WIFI_PASSWORD environment variable, then a no-echo terminal prompt.
+// An empty password needs the explicit --wifi-open.
+func wifiPasswordFromFlags(ssid, file string, open bool, read func() (string, error)) (installer.Secret, error) {
+	if ssid == "" {
+		return installer.Secret{}, errors.New("--wifi-password-file and --wifi-open need --wifi-ssid")
+	}
+	env, haveEnv := os.LookupEnv("TC002_WIFI_PASSWORD")
+	if open {
+		if file != "" || (haveEnv && env != "") {
+			return installer.Secret{}, errors.New("--wifi-open cannot be combined with a Wi-Fi password")
+		}
+		return installer.Secret{}, nil
+	}
+	var pw []byte
+	switch {
+	case file != "":
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return installer.Secret{}, fmt.Errorf("--wifi-password-file: %w", err)
+		}
+		if len(raw) > 4096 {
+			clear(raw)
+			return installer.Secret{}, errors.New("--wifi-password-file: file is too large")
+		}
+		line, _, _ := bytes.Cut(raw, []byte("\n"))
+		pw = append([]byte(nil), bytes.TrimSuffix(line, []byte("\r"))...)
+		clear(raw)
+	case haveEnv && env != "":
+		pw = []byte(env)
+	case setupIsTerminal():
+		fmt.Fprintf(os.Stderr, "Wi-Fi password for the clock (not shown): ")
+		b, err := readSecretLine(read)
+		if err != nil {
+			return installer.Secret{}, errors.New("could not read the Wi-Fi password")
+		}
+		pw = b
+	default:
+		return installer.Secret{}, errors.New("--wifi-ssid needs a password: use --wifi-password-file, TC002_WIFI_PASSWORD, a terminal prompt, or --wifi-open")
+	}
+	if len(pw) == 0 {
+		return installer.Secret{}, errors.New("the Wi-Fi password is empty; pass --wifi-open for an open network")
+	}
+	return installer.NewSecret(pw), nil
+}
+
 // cliPrompter renders installer.Question on a terminal. A GUI renders the
 // same Question as a radio-button page.
 type cliPrompter struct {
 	in  func() (string, error)
 	out io.Writer
+}
+
+// AskText asks for free text; a secret answer is read without echo.
+func (c *cliPrompter) AskText(_ context.Context, q installer.TextQuestion) (installer.Secret, error) {
+	fmt.Fprintf(c.out, "\n%s\n", q.Title)
+	if q.Help != "" {
+		fmt.Fprintf(c.out, "  %s\n", q.Help)
+	}
+	if q.Error != "" {
+		fmt.Fprintf(c.out, "  %s\n", q.Error)
+	}
+	if q.Secret {
+		fmt.Fprint(c.out, "Password (b = back): ")
+		b, err := readSecretLine(c.in)
+		if err != nil {
+			return installer.Secret{}, installer.ErrGuidedCancelled
+		}
+		if string(b) == "b" {
+			return installer.Secret{}, installer.ErrGuidedBack
+		}
+		return installer.NewSecret(b), nil
+	}
+	fmt.Fprint(c.out, "Network name (b = back, q = quit): ")
+	line, err := c.in()
+	if err != nil && line == "" {
+		return installer.Secret{}, installer.ErrGuidedCancelled
+	}
+	line = strings.TrimRight(line, "\r\n")
+	switch strings.ToLower(line) {
+	case "q", "quit":
+		return installer.Secret{}, installer.ErrGuidedCancelled
+	case "b", "back":
+		return installer.Secret{}, installer.ErrGuidedBack
+	}
+	return installer.NewSecret([]byte(line)), nil
 }
 
 func (c *cliPrompter) Ask(_ context.Context, q installer.Question) (string, error) {

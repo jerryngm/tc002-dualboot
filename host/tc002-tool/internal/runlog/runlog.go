@@ -105,7 +105,7 @@ var AllowedValueKeys = map[string]bool{
 	"usbApp": true, "internalApp": true, "toolbox": true, "mcuUpdate": true,
 	"experimental": true, "mode": true, "reviewed": true, "downloadBytes": true,
 	"os": true, "arch": true, "hookState": true, "hookVersion": true,
-	"choice": true, "question": true,
+	"choice": true, "question": true, "wifi": true,
 }
 
 // AllowedStatusKeys lists device observations that may be recorded.

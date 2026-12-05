@@ -78,8 +78,8 @@ func TestSetupRejectsBadInput(t *testing.T) {
 func TestSetupGuidedDryRunThenSaveLog(t *testing.T) {
 	withOffline(t, true)
 	logPath := filepath.Join(t.TempDir(), "guided.jsonl")
-	// USB app 2 (AWTRIX), MCU default (no), internal default, toolbox default (usb), confirm default, save log path.
-	rc, out, errs := runSetupTest([]string{"--dry-run"}, "2\n\n\n\n\n"+logPath+"\n")
+	// USB app 2 (AWTRIX), Wi-Fi default (no), MCU default (no), internal default, toolbox default (usb), confirm default, save log path.
+	rc, out, errs := runSetupTest([]string{"--dry-run"}, "2\n\n\n\n\n\n"+logPath+"\n")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
@@ -211,6 +211,48 @@ func TestSetupDebugLogFlag(t *testing.T) {
 	recs = readJSONL(t, path2)
 	if last := recs[len(recs)-1]; last.Step != "stage" || last.Reason != runlog.ReasonInvalidSelection {
 		t.Fatalf("last %+v", last)
+	}
+}
+
+func TestSetupWifiPasswordNeverAppearsInOutput(t *testing.T) {
+	withOffline(t, false)
+	dir := t.TempDir()
+	pwFile := filepath.Join(dir, "pw")
+	if err := os.WriteFile(pwFile, []byte("correct horse battery\nignored second line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(dir, "run.jsonl")
+	rc, out, errs := runSetupTest([]string{"--dry-run", "--json", "--usb-app", "awtrix", "--wifi-ssid", "HomeNet",
+		"--wifi-replace", "--wifi-password-file", pwFile, "--debug-log", logPath}, "")
+	if rc != 0 {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	logRaw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, s := range map[string]string{"stdout": out, "stderr": errs, "debug log": string(logRaw)} {
+		if strings.Contains(s, "correct horse") || strings.Contains(s, "ignored second") {
+			t.Fatalf("%s leaks the password", name)
+		}
+	}
+	if !strings.Contains(out, "password not shown") || strings.Contains(string(logRaw), "HomeNet") ||
+		!strings.Contains(string(logRaw), `"wifi":"set"`) {
+		t.Fatalf("stdout=%s\nlog=%s", out, logRaw)
+	}
+}
+
+func TestSetupWifiNeedsExplicitPasswordSource(t *testing.T) {
+	withOffline(t, false)
+	t.Setenv("TC002_WIFI_PASSWORD", "")
+	for _, args := range [][]string{
+		{"--dry-run", "--usb-app", "awtrix", "--wifi-ssid", "HomeNet"},               // no source, not a terminal
+		{"--dry-run", "--usb-app", "stock", "--wifi-ssid", "HomeNet", "--wifi-open"}, // not AWTRIX
+		{"--dry-run", "--usb-app", "awtrix", "--wifi-open"},                          // no SSID
+	} {
+		if rc, _, _ := runSetupTest(args, ""); rc != 2 {
+			t.Fatalf("%v: rc=%d, want 2", args, rc)
+		}
 	}
 }
 

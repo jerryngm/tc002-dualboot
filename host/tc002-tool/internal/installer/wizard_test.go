@@ -2,7 +2,9 @@ package installer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,7 +13,36 @@ import (
 
 type scripted struct {
 	answers []any // string answer or error
+	texts   []string
 	asked   []Question
+}
+
+func (s *scripted) AskText(context.Context, TextQuestion) (Secret, error) {
+	if len(s.texts) == 0 {
+		return Secret{}, errors.New("text script exhausted")
+	}
+	a := s.texts[0]
+	s.texts = s.texts[1:]
+	return NewSecret([]byte(a)), nil
+}
+
+func TestGuidedWifiAsksNameThenPasswordAndKeepsItOutOfJSON(t *testing.T) {
+	// The first password is too short and is asked for again.
+	p := &scripted{answers: []any{"awtrix", "yes", "no", "stock", "usb", "yes"}, texts: []string{"HomeNet", "short", "correct horse"}}
+	sel, prev, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sel.WifiSSID != "HomeNet" || string(sel.WifiPassword.Bytes()) != "correct horse" || !sel.WifiReplace {
+		t.Fatalf("sel %+v", sel)
+	}
+	raw, _ := json.Marshal(prev)
+	if strings.Contains(string(raw), "correct horse") || !strings.Contains(string(raw), "password not shown") {
+		t.Fatalf("preview leaks or lacks the Wi-Fi line: %s", raw)
+	}
+	if p.asked[1].ID != QuestionWifi || p.asked[1].Default != "no" {
+		t.Fatalf("wifi question %+v", p.asked[1])
+	}
 }
 
 func (s *scripted) Ask(_ context.Context, q Question) (string, error) {
@@ -36,22 +67,22 @@ func ids(qs []Question) []QuestionID {
 }
 
 func TestGuidedAwtrixFlowAsksMCUAndConfirms(t *testing.T) {
-	p := &scripted{answers: []any{"awtrix", "no", "stock", "usb", "yes"}}
+	p := &scripted{answers: []any{"awtrix", "no", "no", "stock", "usb", "yes"}}
 	sel, prev, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []QuestionID{QuestionUSBApp, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionConfirm}
+	want := []QuestionID{QuestionUSBApp, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionConfirm}
 	if got := ids(p.asked); len(got) != len(want) {
 		t.Fatalf("asked %v", got)
 	}
 	if sel.USBApp != USBAppAwtrix || sel.MCUUpdate || prev == nil || len(prev.Packages) != 2 {
 		t.Fatalf("sel=%+v prev=%+v", sel, prev)
 	}
-	if p.asked[0].Default != "stock" || p.asked[3].Default != "usb" {
+	if p.asked[0].Default != "stock" || p.asked[4].Default != "usb" {
 		t.Fatal("fresh guided defaults must keep the UI and preselect USB nshbox")
 	}
-	if p.asked[1].Default != "no" {
+	if p.asked[2].Default != "no" {
 		t.Fatal("MCU update must default to no")
 	}
 }
@@ -74,7 +105,7 @@ func TestGuidedSkipsMCUForStock(t *testing.T) {
 
 func TestGuidedBackClearsMCUWhenAppChanges(t *testing.T) {
 	// awtrix -> yes(MCU) -> back -> back -> stock -> internal stock -> toolbox -> confirm
-	p := &scripted{answers: []any{"awtrix", "yes", ErrGuidedBack, ErrGuidedBack, "stock", "stock", "usb", "yes"}}
+	p := &scripted{answers: []any{"awtrix", "no", "yes", ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, "stock", "stock", "usb", "yes"}}
 	sel, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -111,11 +142,11 @@ func TestGuidedCancelAtConfirm(t *testing.T) {
 
 func TestGuidedUpdateKeepsCurrentSelection(t *testing.T) {
 	cur := Selection{USBApp: USBAppAwtrix, InternalApp: InternalAppStock, Toolbox: ToolboxBoth}
-	p := &scripted{answers: []any{"awtrix", "no", "stock", "both", "yes"}}
+	p := &scripted{answers: []any{"awtrix", "no", "no", "stock", "both", "yes"}}
 	if _, _, err := RunGuided(context.Background(), p, cur, newFake(), time.Now); err != nil {
 		t.Fatal(err)
 	}
-	if p.asked[0].Default != "awtrix" || p.asked[3].Default != "both" {
+	if p.asked[0].Default != "awtrix" || p.asked[4].Default != "both" {
 		t.Fatal("update must default to the current selection")
 	}
 }
@@ -123,7 +154,7 @@ func TestGuidedUpdateKeepsCurrentSelection(t *testing.T) {
 func TestGuidedResolveFailureClassified(t *testing.T) {
 	r := newFake()
 	r.fail = errors.New("boom")
-	p := &scripted{answers: []any{"awtrix", "no", "stock", "usb"}}
+	p := &scripted{answers: []any{"awtrix", "no", "no", "stock", "usb"}}
 	_, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), r, time.Now)
 	if err == nil {
 		t.Fatal("want error")
