@@ -275,6 +275,60 @@ func detectMTDSubdir(ctx context.Context, tr Transport) bool {
 	return strings.Contains(out, "SUBDIR")
 }
 
+// resolveBackupDir returns a fresh, empty directory for a backup (code review
+// H1). With no override it uses the per-device timestamped default. An
+// override that is missing or empty is used directly; a non-empty override
+// gets a new `<device>-<timestamp>` subdirectory so an earlier (possibly
+// factory) backup is never overwritten.
+func resolveBackupDir(override, deviceID string, now time.Time) (string, error) {
+	var dir string
+	if override == "" {
+		d, err := backup.TargetDir(deviceID, now)
+		if err != nil {
+			return "", err
+		}
+		dir = d
+	} else {
+		dir = override
+		entries, err := os.ReadDir(override)
+		switch {
+		case err == nil && len(entries) > 0:
+			dir = backup.TargetDirIn(override, deviceID, now)
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			return "", fmt.Errorf("inspect backup dir %s: %w", override, err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return "", fmt.Errorf("create backup parent %s: %w", filepath.Dir(dir), err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("create backup dir %s: %w", dir, err)
+		}
+		entries, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			return "", fmt.Errorf("inspect backup dir %s: %w", dir, rerr)
+		}
+		if len(entries) > 0 {
+			return "", fmt.Errorf("backup dir %s already contains files; refusing to overwrite an existing backup", dir)
+		}
+	}
+	return dir, nil
+}
+
+// writeNewFile creates path with 0600 permissions and fails if it exists.
+func writeNewFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 func (in *Installer) performBackup(ctx context.Context, tr Transport, deviceID, backupDir string) (*backup.Manifest, error) {
 	procMTD, rc, err := tr.Shell(ctx, "cat /proc/mtd")
 	if err != nil || rc != 0 {
@@ -289,15 +343,9 @@ func (in *Installer) performBackup(ctx context.Context, tr Transport, deviceID, 
 		return nil, err
 	}
 
-	dir := strings.TrimSpace(backupDir)
-	if dir == "" {
-		dir, err = backup.TargetDir(deviceID, in.cfg.Now())
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("create backup dir %s: %w", dir, err)
+	dir, err := resolveBackupDir(strings.TrimSpace(backupDir), deviceID, in.cfg.Now())
+	if err != nil {
+		return nil, err
 	}
 
 	in.emit("backup", LevelWarning, backup.PersonalBackupWarning)
@@ -315,7 +363,7 @@ func (in *Installer) performBackup(ctx context.Context, tr Transport, deviceID, 
 
 	// Save /proc/mtd and /proc/cmdline alongside partition dumps.
 	procMTDPath := filepath.Join(dir, "proc-mtd.txt")
-	if err := os.WriteFile(procMTDPath, []byte(procMTD+"\n"), 0o600); err != nil {
+	if err := writeNewFile(procMTDPath, []byte(procMTD+"\n")); err != nil {
 		return nil, err
 	}
 	if sum, sz, err := backup.VerifyFileSizeAndSHA256(procMTDPath, 0); err == nil {
@@ -325,7 +373,7 @@ func (in *Installer) performBackup(ctx context.Context, tr Transport, deviceID, 
 
 	if cmdline, rc, err := tr.Shell(ctx, "cat /proc/cmdline"); err == nil && rc == 0 {
 		cmdlinePath := filepath.Join(dir, "proc-cmdline.txt")
-		if err := os.WriteFile(cmdlinePath, []byte(cmdline+"\n"), 0o600); err == nil {
+		if err := writeNewFile(cmdlinePath, []byte(cmdline+"\n")); err == nil {
 			if sum, sz, err := backup.VerifyFileSizeAndSHA256(cmdlinePath, 0); err == nil {
 				manifest.Files["proc-cmdline.txt"] = sum
 				manifest.Sizes["proc-cmdline.txt"] = sz
@@ -338,7 +386,7 @@ func (in *Installer) performBackup(ctx context.Context, tr Transport, deviceID, 
 		fname := part.Filename()
 		outPath := filepath.Join(dir, fname)
 
-		f, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		f, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("create %s: %w", outPath, err)
 		}
@@ -449,6 +497,16 @@ type InstallResult struct {
 //  5. Reboot and verify status --json reports state == "installed"
 func (in *Installer) Install(ctx context.Context, opts InstallOptions) (*InstallResult, error) {
 	defer clear(opts.SwitcherPassword)
+	// H3: in non-interactive mode both consents must be supplied up front, so a
+	// missing erase-window consent can never leave a stage1 write behind.
+	if in.cfg.Confirm == nil {
+		if !opts.AcceptPowerConfirm {
+			return nil, fmt.Errorf("%w: %s", ErrConfirmationDeclined, ConfirmPower)
+		}
+		if !opts.AcceptUBootEraseWindow {
+			return nil, fmt.Errorf("%w: %s", ErrConfirmationDeclined, ConfirmUBootEraseWindow)
+		}
+	}
 	if opts.SwitcherVolume != "" || len(opts.SwitcherPassword) > 0 {
 		if opts.SwitcherVolume == "" {
 			return nil, fmt.Errorf("switcher volume required")

@@ -76,7 +76,10 @@ func run(args []string) int {
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		target := resolveHost(*host, fs.Args())
+		target, ok := hostArg(fs, *host)
+		if !ok {
+			return 2
+		}
 		if target == "" {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
@@ -108,7 +111,10 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "error: --unlock-ram and --keep-ram are mutually exclusive")
 			return 2
 		}
-		target := resolveHost(*host, fs.Args())
+		target, ok := hostArg(fs, *host)
+		if !ok {
+			return 2
+		}
 		if target == "" {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
@@ -135,7 +141,10 @@ func run(args []string) int {
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		target := resolveHost(*host, fs.Args())
+		target, ok := hostArg(fs, *host)
+		if !ok {
+			return 2
+		}
 		if target == "" {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
@@ -183,7 +192,10 @@ func run(args []string) int {
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		target := resolveHost(*host, fs.Args())
+		target, ok := hostArg(fs, *host)
+		if !ok {
+			return 2
+		}
 		if target == "" {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
@@ -220,7 +232,10 @@ func run(args []string) int {
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		target := resolveHost(*host, fs.Args())
+		target, ok := hostArg(fs, *host)
+		if !ok {
+			return 2
+		}
 		if target == "" {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
@@ -246,7 +261,10 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "error: specify exactly one of --enable or --disable")
 			return 2
 		}
-		target := resolveHost(*host, fs.Args())
+		target, ok := hostArg(fs, *host)
+		if !ok {
+			return 2
+		}
 		if target == "" {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
@@ -270,7 +288,10 @@ func run(args []string) int {
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		target := resolveHost(*host, fs.Args())
+		target, ok := hostArg(fs, *host)
+		if !ok {
+			return 2
+		}
 		if target == "" || *backupPath == "" {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> and --backup <mtd0.bin> are required")
 			return 2
@@ -294,7 +315,10 @@ func run(args []string) int {
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		target := resolveHost(*host, fs.Args())
+		target, ok := hostArg(fs, *host)
+		if !ok {
+			return 2
+		}
 		if target == "" || *backupPath == "" {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> and --backup <mtd0.bin> are required")
 			return 2
@@ -315,7 +339,10 @@ func run(args []string) int {
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		target := resolveHost(*host, fs.Args())
+		target, ok := hostArg(fs, *host)
+		if !ok {
+			return 2
+		}
 		if target == "" {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
@@ -336,14 +363,37 @@ func run(args []string) int {
 	}
 }
 
-func resolveHost(flagHost string, positional []string) string {
-	if strings.TrimSpace(flagHost) != "" {
-		return strings.TrimSpace(flagHost)
+// resolveHost returns the device address from --host or a single positional
+// argument. Go's flag package stops parsing at the first non-flag argument, so
+// anything after a positional IP would otherwise be silently dropped (code
+// review H2). Reject extra positionals and any leftover flag-like argument.
+func resolveHost(flagHost string, positional []string) (string, error) {
+	for _, a := range positional {
+		if strings.HasPrefix(a, "-") {
+			return "", fmt.Errorf("flag %q must come before the positional device address", a)
+		}
 	}
-	if len(positional) > 0 {
-		return strings.TrimSpace(positional[0])
+	if len(positional) > 1 {
+		return "", fmt.Errorf("expected at most one positional device address, got %d (%s)", len(positional), strings.Join(positional, " "))
 	}
-	return ""
+	if fh := strings.TrimSpace(flagHost); fh != "" {
+		return fh, nil
+	}
+	if len(positional) == 1 {
+		return strings.TrimSpace(positional[0]), nil
+	}
+	return "", nil
+}
+
+// hostArg resolves the address for a parsed FlagSet and prints a usage error.
+// ok is false when the command must exit with status 2.
+func hostArg(fs *flag.FlagSet, flagHost string) (string, bool) {
+	target, err := resolveHost(flagHost, fs.Args())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return "", false
+	}
+	return target, true
 }
 
 func newCLIInstaller(addr string, nonInteractive bool, verbose bool) *installer.Installer {
@@ -365,6 +415,10 @@ func newCLIInstaller(addr string, nonInteractive bool, verbose bool) *installer.
 	return installer.New(cfg)
 }
 
+// stdinReader is shared by every prompt so piped answers are not swallowed by
+// a reader that is discarded after the first prompt (code review L1).
+var stdinReader = bufio.NewReader(os.Stdin)
+
 func promptConfirm(req installer.ConfirmRequest) (bool, error) {
 	fmt.Fprintf(os.Stderr, "\n=== %s ===\n%s\n", req.Title, req.Message)
 	if req.Plan != nil {
@@ -373,7 +427,7 @@ func promptConfirm(req installer.ConfirmRequest) (bool, error) {
 		fmt.Fprintf(os.Stderr, "Expected mtd0 SHA-256: %s\n", req.Plan.ExpectedMTD0SHA256)
 	}
 	fmt.Fprint(os.Stderr, "Type 'yes' to continue: ")
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	line, err := stdinReader.ReadString('\n')
 	if err != nil && len(line) == 0 {
 		return false, err
 	}

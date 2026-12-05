@@ -103,12 +103,17 @@ func TargetDir(deviceID string, now time.Time) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return TargetDirIn(base, deviceID, now), nil
+}
+
+// TargetDirIn builds `<parent>/<device_id>-<YYYYMMDD-HHMMSS>`.
+func TargetDirIn(parent, deviceID string, now time.Time) string {
 	id := sanitizeToken(deviceID)
 	if id == "" {
 		id = "tc002"
 	}
 	ts := now.UTC().Format("20060102-150405")
-	return filepath.Join(base, fmt.Sprintf("%s-%s", id, ts)), nil
+	return filepath.Join(parent, fmt.Sprintf("%s-%s", id, ts))
 }
 
 func sanitizeToken(s string) string {
