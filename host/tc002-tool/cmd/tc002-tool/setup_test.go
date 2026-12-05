@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/awtrix-weather/tc002-tool/internal/installer"
 	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
+	"github.com/awtrix-weather/tc002-tool/internal/runlog"
 )
 
 type offlineResolver struct{}
@@ -21,32 +25,35 @@ func (offlineResolver) Pinned(_ context.Context, p packages.Pinned) (packages.Ar
 	return packages.PinnedArtifact(p), nil
 }
 
-func withOfflineResolver(t *testing.T) {
-	old := setupResolver
+func withOffline(t *testing.T, terminal bool) {
+	oldR, oldT := setupResolver, setupIsTerminal
 	setupResolver = offlineResolver{}
-	t.Cleanup(func() { setupResolver = old })
+	setupIsTerminal = func() bool { return terminal }
+	t.Cleanup(func() { setupResolver, setupIsTerminal = oldR, oldT })
 }
 
-func TestSetupRequiresDryRun(t *testing.T) {
-	withOfflineResolver(t)
+func runSetupTest(args []string, stdin string) (int, string, string) {
 	var out, errb bytes.Buffer
-	if rc := setupCmd(context.Background(), []string{"--usb-app", "awtrix"}, &out, &errb); rc != 2 {
-		t.Fatalf("rc=%d, want 2", rc)
-	}
-	if !strings.Contains(errb.String(), "not implemented") {
-		t.Fatalf("stderr=%q", errb.String())
+	rc := setupCmd(context.Background(), args, strings.NewReader(stdin), &out, &errb)
+	return rc, out.String(), errb.String()
+}
+
+func TestSetupUnattendedRequiresDryRun(t *testing.T) {
+	withOffline(t, false)
+	rc, _, errs := runSetupTest([]string{"--usb-app", "awtrix"}, "")
+	if rc != 2 || !strings.Contains(errs, "not implemented") {
+		t.Fatalf("rc=%d stderr=%q", rc, errs)
 	}
 }
 
 func TestSetupDryRunJSON(t *testing.T) {
-	withOfflineResolver(t)
-	var out, errb bytes.Buffer
-	rc := setupCmd(context.Background(), []string{"--dry-run", "--json", "--usb-app", "awtrix", "--toolbox", "both"}, &out, &errb)
+	withOffline(t, false)
+	rc, out, errs := runSetupTest([]string{"--dry-run", "--json", "--usb-app", "awtrix", "--toolbox", "both"}, "")
 	if rc != 0 {
-		t.Fatalf("rc=%d stderr=%s", rc, errb.String())
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
 	var p installer.SetupPreview
-	if err := json.Unmarshal(out.Bytes(), &p); err != nil {
+	if err := json.Unmarshal([]byte(out), &p); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.Packages) != 2 || p.Selection.MCUUpdate {
@@ -55,16 +62,116 @@ func TestSetupDryRunJSON(t *testing.T) {
 }
 
 func TestSetupRejectsBadInput(t *testing.T) {
-	withOfflineResolver(t)
+	withOffline(t, false)
 	for _, args := range [][]string{
 		{"--dry-run", "--usb-app", "bogus"},
 		{"--dry-run", "--internal-app", "atomicstack"},
 		{"--dry-run", "--mcu-update"},
 		{"--dry-run", "10.0.0.2"},
 	} {
-		var out, errb bytes.Buffer
-		if rc := setupCmd(context.Background(), args, &out, &errb); rc != 2 {
+		if rc, _, _ := runSetupTest(args, ""); rc != 2 {
 			t.Fatalf("%v: rc=%d, want 2", args, rc)
 		}
 	}
+}
+
+func TestSetupGuidedDryRunThenSaveLog(t *testing.T) {
+	withOffline(t, true)
+	logPath := filepath.Join(t.TempDir(), "guided.jsonl")
+	// USB app 2 (AWTRIX), MCU default (no), internal default, toolbox default (usb), confirm default, save log path.
+	rc, out, errs := runSetupTest([]string{"--dry-run"}, "2\n\n\n\n\n"+logPath+"\n")
+	if rc != 0 {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	if !strings.Contains(errs, "microphone chip") || !strings.Contains(out, "AWTRIX NG v1.3.0") {
+		t.Fatalf("stdout=%s\nstderr=%s", out, errs)
+	}
+	recs := readJSONL(t, logPath)
+	var sawSelection, sawAwtrix bool
+	for _, r := range recs {
+		if r.Step == "selection" && r.Values["usbApp"] == "awtrix" && r.Values["mcuUpdate"] == "false" {
+			sawSelection = true
+		}
+		if r.Component == "awtrix" && r.Outcome == runlog.OutcomeOK && len(r.Artifacts) == 1 {
+			sawAwtrix = true
+		}
+	}
+	if !sawSelection || !sawAwtrix {
+		t.Fatalf("log missing selection/artifact: %+v", recs)
+	}
+}
+
+func TestSetupGuidedCancelStillOffersLog(t *testing.T) {
+	withOffline(t, true)
+	logPath := filepath.Join(t.TempDir(), "cancel.jsonl")
+	rc, _, errs := runSetupTest(nil, "q\n"+logPath+"\n")
+	if rc != 1 || !strings.Contains(errs, "Nothing was changed") {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	recs := readJSONL(t, logPath)
+	last := recs[len(recs)-1]
+	if last.Outcome != runlog.OutcomeCancelled || last.Reason != runlog.ReasonCancelled {
+		t.Fatalf("last record %+v", last)
+	}
+}
+
+func TestSetupGuidedWithoutDryRunChangesNothing(t *testing.T) {
+	withOffline(t, true)
+	rc, _, errs := runSetupTest(nil, "\n\n\n\n\n")
+	if rc != 2 || !strings.Contains(errs, "not implemented") {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+}
+
+func TestSetupDebugLogFlag(t *testing.T) {
+	withOffline(t, false)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "run.jsonl")
+	rc, _, errs := runSetupTest([]string{"--dry-run", "--usb-app", "awtrix", "--debug-log", path}, "")
+	if rc != 0 {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	recs := readJSONL(t, path)
+	if recs[0].Step != "start" || recs[0].Values["mode"] != "unattended" {
+		t.Fatalf("first record %+v", recs[0])
+	}
+	// Occupied path is refused up front without touching the file.
+	rc, _, errs = runSetupTest([]string{"--dry-run", "--debug-log", path}, "")
+	if rc != 2 || !strings.Contains(errs, "already exists") {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	if n := len(readJSONL(t, path)); n != len(recs) {
+		t.Fatal("existing debug log modified")
+	}
+	// The not-implemented apply path is still logged with a typed reason.
+	path2 := filepath.Join(dir, "apply.jsonl")
+	if rc, _, _ := runSetupTest([]string{"--usb-app", "awtrix", "--debug-log", path2}, ""); rc != 2 {
+		t.Fatal("want rc 2")
+	}
+	recs = readJSONL(t, path2)
+	if last := recs[len(recs)-1]; last.Reason != runlog.ReasonNotImplemented {
+		t.Fatalf("last %+v", last)
+	}
+}
+
+func readJSONL(t *testing.T, path string) []runlog.Record {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var out []runlog.Record
+	s := bufio.NewScanner(f)
+	for s.Scan() {
+		var r runlog.Record
+		if err := json.Unmarshal(s.Bytes(), &r); err != nil {
+			t.Fatalf("bad line %q: %v", s.Text(), err)
+		}
+		out = append(out, r)
+	}
+	if len(out) == 0 {
+		t.Fatal("empty log")
+	}
+	return out
 }

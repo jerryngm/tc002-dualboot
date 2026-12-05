@@ -1,24 +1,40 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/awtrix-weather/tc002-tool/internal/installer"
+	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
+	"github.com/awtrix-weather/tc002-tool/internal/runlog"
+	"golang.org/x/term"
 )
+
+// toolVersion is set at build time with -ldflags "-X main.toolVersion=...".
+var toolVersion = "dev"
 
 // setupResolver is replaced in tests to keep them offline.
 var setupResolver installer.Resolver = installer.GitHubResolver{}
 
+// setupIsTerminal decides whether guided prompts are possible.
+var setupIsTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+
 func runSetup(ctx context.Context, args []string) int {
-	return setupCmd(ctx, args, os.Stdout, os.Stderr)
+	return setupCmd(ctx, args, os.Stdin, os.Stdout, os.Stderr)
 }
 
-func setupCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+// setupCmd: with any selection flag (or --non-interactive) the run is
+// unattended; otherwise, on a terminal, the guided questions are asked.
+func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	def := installer.DefaultGuidedSelection()
@@ -28,6 +44,8 @@ func setupCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	toolbox := fs.String("toolbox", string(def.Toolbox), "nshbox placement: usb|stock|both|neither")
 	mcu := fs.Bool("mcu-update", false, "Explicitly opt into the persistent shared microphone MCU update (USB AWTRIX only)")
 	experimental := fs.Bool("experimental", false, "Allow gated Atomicstack choices")
+	nonInteractive := fs.Bool("non-interactive", false, "Never prompt; use flags and defaults")
+	debugLog := fs.String("debug-log", "", "Write a sanitized JSON Lines debug log to this new file")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -36,51 +54,255 @@ func setupCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "error: unexpected arguments: %v\n", fs.Args())
 		return 2
 	}
-	if !*dryRun {
-		fmt.Fprintln(stderr, "error: package installation is not implemented yet; run `setup --dry-run` to preview a selection")
-		return 2
+
+	// Start capture before release resolution or the first connection.
+	rec := runlog.New(runlog.Options{ToolVersion: toolVersion})
+	if *debugLog != "" {
+		if err := rec.StreamTo(*debugLog); err != nil {
+			fmt.Fprintf(stderr, "error: --debug-log: %v\n", err)
+			return 2
+		}
 	}
-	sel := installer.Selection{
-		USBApp:       installer.USBAppChoice(*usbApp),
-		InternalApp:  installer.InternalAppChoice(*internalApp),
-		Toolbox:      installer.ToolboxTarget(*toolbox),
-		MCUUpdate:    *mcu,
-		Experimental: *experimental,
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	selectionFlags := explicit["usb-app"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"]
+	guided := !*nonInteractive && !selectionFlags && !*asJSON && setupIsTerminal()
+	mode := "unattended"
+	if guided {
+		mode = "guided"
 	}
-	if err := sel.Validate(); err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return 2
+	rec.Add(runlog.Record{Component: "setup", Target: "host", Step: "start", Outcome: runlog.OutcomeInfo,
+		Values: map[string]string{"mode": mode, "os": runtime.GOOS, "arch": runtime.GOARCH,
+			"experimental": strconv.FormatBool(*experimental)}})
+
+	read := lineReader(stdin)
+	rc := runSetupFlow(ctx, rec, setupFlow{
+		guided: guided, dryRun: *dryRun, asJSON: *asJSON, read: read, stdout: stdout, stderr: stderr,
+		sel: installer.Selection{
+			USBApp: installer.USBAppChoice(*usbApp), InternalApp: installer.InternalAppChoice(*internalApp),
+			Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, Experimental: *experimental,
+		},
+	})
+
+	if err := rec.Close(); err != nil {
+		// Reported separately from the setup result.
+		fmt.Fprintf(stderr, "warning: debug log: %v\n", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	if guided && *debugLog == "" {
+		offerSaveDebugLog(rec, read, stderr)
+	}
+	return rc
+}
+
+type setupFlow struct {
+	guided, dryRun, asJSON bool
+	read                   func() (string, error)
+	stdout, stderr         io.Writer
+	sel                    installer.Selection
+}
+
+func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	p, err := installer.PreviewSetup(ctx, sel, setupResolver, time.Now())
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+	var (
+		p   *installer.SetupPreview
+		sel = f.sel
+		err error
+	)
+	if f.guided {
+		end := rec.Step("setup", "host", "guided")
+		sel, p, err = installer.RunGuided(ctx, &cliPrompter{in: f.read, out: f.stderr}, withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), loggingResolver{setupResolver, rec}, time.Now)
+		end(err)
+	} else {
+		end := rec.Step("setup", "host", "validate")
+		err = sel.Validate()
+		end(err)
+		if err != nil {
+			fmt.Fprintf(f.stderr, "error: %v\n", err)
+			return 2
+		}
+		if !f.dryRun {
+			// Report before contacting the network: nothing can be applied yet.
+			end := rec.Step("setup", "host", "apply")
+			end(installer.ErrNotImplemented)
+			fmt.Fprintln(f.stderr, "error: package installation is not implemented yet; run `setup --dry-run` to preview a selection")
+			return 2
+		}
+		end = rec.Step("setup", "host", "preview")
+		p, err = installer.PreviewSetup(ctx, sel, loggingResolver{setupResolver, rec}, time.Now())
+		end(err)
+	}
+	if errors.Is(err, installer.ErrGuidedCancelled) || errors.Is(err, context.Canceled) {
+		fmt.Fprintln(f.stderr, "Setup cancelled. Nothing was changed.")
 		return 1
 	}
-	if *asJSON {
-		enc := jsonEncoder(stdout)
-		_ = enc.Encode(p)
-		return 0
-	}
-	fmt.Fprintf(stdout, "Setup preview (dry run, no device writes)\n")
-	fmt.Fprintf(stdout, "  USB boot:       %s\n  Unplugged boot: %s\n", p.USBBoot, p.UnpluggedBoot)
-	for _, d := range p.Destinations {
-		fmt.Fprintf(stdout, "  [%s] %s -> %s", d.Target, d.What, d.Path)
-		if d.Note != "" {
-			fmt.Fprintf(stdout, " (%s)", d.Note)
+	if err != nil {
+		fmt.Fprintf(f.stderr, "error: %v\n", err)
+		if errors.Is(err, installer.ErrInvalidSelection) || errors.Is(err, installer.ErrInvalidAnswer) {
+			return 2
 		}
-		fmt.Fprintln(stdout)
+		return 1
 	}
-	for _, a := range p.Packages {
-		fmt.Fprintf(stdout, "  package %s %s: %s, %d bytes, sha256 %s\n", a.Repo, a.Tag, a.AssetName, a.Size, a.SHA256)
+	rec.Add(runlog.Record{Component: "setup", Target: "host", Step: "selection", Outcome: runlog.OutcomeInfo,
+		Values: map[string]string{"usbApp": string(sel.USBApp), "internalApp": string(sel.InternalApp),
+			"toolbox": string(sel.Toolbox), "mcuUpdate": strconv.FormatBool(sel.MCUUpdate),
+			"downloadBytes": strconv.FormatInt(p.DownloadBytes, 10)}})
+	if f.asJSON {
+		_ = jsonEncoder(f.stdout).Encode(p)
+	} else {
+		printPreview(f.stdout, p)
 	}
-	fmt.Fprintf(stdout, "  Download total: %d bytes\n", p.DownloadBytes)
-	for _, m := range p.Media {
-		fmt.Fprintf(stdout, "  Requires: %s\n", m)
-	}
-	for _, w := range p.Warnings {
-		fmt.Fprintf(stdout, "  Note: %s\n", w)
+	if f.guided && !f.dryRun {
+		end := rec.Step("setup", "host", "apply")
+		end(installer.ErrNotImplemented)
+		fmt.Fprintln(f.stderr, "Your selection was reviewed, but package installation is not implemented yet. Nothing was changed.")
+		return 2
 	}
 	return 0
+}
+
+func withExperimental(s installer.Selection, on bool) installer.Selection {
+	s.Experimental = on
+	return s
+}
+
+// loggingResolver records each resolution with its verified identity.
+type loggingResolver struct {
+	r   installer.Resolver
+	rec *runlog.Recorder
+}
+
+func (l loggingResolver) Awtrix(ctx context.Context) (packages.Artifact, error) {
+	end := l.rec.Step("awtrix", "usb", "resolve")
+	a, err := l.r.Awtrix(ctx)
+	endWithArtifact(end, "awtrix", a, err)
+	return a, err
+}
+
+func (l loggingResolver) Pinned(ctx context.Context, p packages.Pinned) (packages.Artifact, error) {
+	end := l.rec.Step(p.Name, "", "resolve")
+	a, err := l.r.Pinned(ctx, p)
+	endWithArtifact(end, p.Name, a, err)
+	return a, err
+}
+
+// endWithArtifact records the verified identity only on success.
+func endWithArtifact(end func(error, ...runlog.Artifact), name string, a packages.Artifact, err error) {
+	if err != nil {
+		end(err)
+		return
+	}
+	end(nil, runlog.Artifact{Name: name, Tag: a.Tag, Size: a.Size, SHA256: a.SHA256})
+}
+
+func printPreview(w io.Writer, p *installer.SetupPreview) {
+	fmt.Fprintf(w, "Setup preview (no device writes)\n")
+	fmt.Fprintf(w, "  USB boot:       %s\n  Unplugged boot: %s\n", p.USBBoot, p.UnpluggedBoot)
+	for _, d := range p.Destinations {
+		fmt.Fprintf(w, "  [%s] %s -> %s", d.Target, d.What, d.Path)
+		if d.Note != "" {
+			fmt.Fprintf(w, " (%s)", d.Note)
+		}
+		fmt.Fprintln(w)
+	}
+	for _, a := range p.Packages {
+		fmt.Fprintf(w, "  package %s %s: %s, %d bytes, sha256 %s\n", a.Repo, a.Tag, a.AssetName, a.Size, a.SHA256)
+	}
+	fmt.Fprintf(w, "  Download total: %d bytes\n", p.DownloadBytes)
+	for _, m := range p.Media {
+		fmt.Fprintf(w, "  Requires: %s\n", m)
+	}
+	for _, n := range p.Warnings {
+		fmt.Fprintf(w, "  Note: %s\n", n)
+	}
+}
+
+// cliPrompter renders installer.Question on a terminal. A GUI renders the
+// same Question as a radio-button page.
+type cliPrompter struct {
+	in  func() (string, error)
+	out io.Writer
+}
+
+func (c *cliPrompter) Ask(_ context.Context, q installer.Question) (string, error) {
+	if q.Preview != nil {
+		fmt.Fprintln(c.out)
+		printPreview(c.out, q.Preview)
+	}
+	for {
+		fmt.Fprintf(c.out, "\n%s\n", q.Title)
+		if q.Help != "" {
+			fmt.Fprintf(c.out, "  %s\n", q.Help)
+		}
+		def := 0
+		for i, o := range q.Options {
+			mark := " "
+			if o.Value == q.Default {
+				mark, def = "*", i+1
+			}
+			line := fmt.Sprintf(" %s %d) %s", mark, i+1, o.Label)
+			if o.Disabled {
+				line += " [unavailable: " + o.Reason + "]"
+			} else if o.Description != "" {
+				line += " — " + o.Description
+			}
+			fmt.Fprintln(c.out, line)
+		}
+		fmt.Fprintf(c.out, "Choose 1-%d [%d], b = back, q = quit: ", len(q.Options), def)
+		line, err := c.in()
+		if err != nil {
+			if errors.Is(err, io.EOF) && line == "" {
+				return "", installer.ErrGuidedCancelled
+			}
+			if line == "" {
+				return "", err
+			}
+		}
+		switch s := strings.ToLower(strings.TrimSpace(line)); s {
+		case "q", "quit":
+			return "", installer.ErrGuidedCancelled
+		case "b", "back":
+			return "", installer.ErrGuidedBack
+		case "":
+			if def > 0 {
+				return q.Options[def-1].Value, nil
+			}
+		default:
+			if n, err := strconv.Atoi(s); err == nil && n >= 1 && n <= len(q.Options) {
+				if o := q.Options[n-1]; !o.Disabled {
+					return o.Value, nil
+				}
+				fmt.Fprintln(c.out, "That option is unavailable.")
+				continue
+			}
+		}
+		fmt.Fprintln(c.out, "Please enter one of the listed numbers.")
+	}
+}
+
+// lineReader returns a line reader; os.Stdin shares the package reader so
+// piped answers are not swallowed by a discarded buffer (code review L1).
+func lineReader(r io.Reader) func() (string, error) {
+	if r == os.Stdin {
+		return func() (string, error) { return stdinReader.ReadString('\n') }
+	}
+	br := bufio.NewReader(r)
+	return func() (string, error) { return br.ReadString('\n') }
+}
+
+// offerSaveDebugLog backs the guided "Save debug log" choice at the end of a
+// run (completion, failure or cancellation). It needs no device connection.
+func offerSaveDebugLog(rec *runlog.Recorder, read func() (string, error), stderr io.Writer) {
+	fmt.Fprint(stderr, "\nSave debug log? It contains step names, choices, package versions and checksums only\n"+
+		"(no addresses, device IDs, Wi-Fi names, paths or passwords). Enter a new file path, or press Enter to skip: ")
+	line, _ := read()
+	path := strings.TrimSpace(line)
+	if path == "" {
+		return
+	}
+	if err := rec.SaveAs(path); err != nil {
+		fmt.Fprintf(stderr, "warning: debug log not saved: %v\n", err)
+		return
+	}
+	fmt.Fprintf(stderr, "Debug log saved to %s\n", path)
 }

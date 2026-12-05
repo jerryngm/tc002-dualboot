@@ -2,6 +2,7 @@ package installer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -67,8 +68,18 @@ func (s Selection) Normalize() Selection {
 	return s
 }
 
+// ErrInvalidSelection wraps every Selection.Validate failure.
+var ErrInvalidSelection = errors.New("invalid selection")
+
 // Validate rejects unknown values and gated or inconsistent combinations.
 func (s Selection) Validate() error {
+	if err := s.validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidSelection, err)
+	}
+	return nil
+}
+
+func (s Selection) validate() error {
 	switch s.USBApp {
 	case USBAppStock, USBAppAwtrix, USBAppAtomic:
 	default:
