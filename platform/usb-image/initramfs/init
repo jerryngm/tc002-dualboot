@@ -233,6 +233,22 @@ if [ "$P2_READY" -ne 1 ]; then
     pet_wdt
 fi
 
+# 4b. Apply a pending provisioning request (softboot only). p1 was unmounted above,
+# so reopen it rw just for this step. Never fatal: failures are logged and the boot
+# continues with the previous active state.
+if [ -x /bin/tc002-provision ] && \
+   "$BB" awk '{for (i=1; i<=NF; i++) if ($i == "softboot=1") f=1} END {exit !f}' /proc/cmdline 2>/dev/null; then
+    if "$BB" mount -t vfat -o rw,noatime "${BOOT_P1}" /mnt/usb1 2>/dev/null; then
+        TC002_PROV_DATA=/mnt/data TC002_PROV_BOOT=/mnt/usb1/tc002boot \
+            /bin/tc002-provision boot || log "WARN: tc002-provision boot returned non-zero"
+        "$BB" sync
+        "$BB" umount /mnt/usb1 2>/dev/null || log "WARN: unable to unmount ${BOOT_P1} after provisioning"
+    else
+        log "WARN: unable to remount ${BOOT_P1} rw for provisioning"
+    fi
+    pet_wdt
+fi
+
 # 5. Mount NOR mtdblock2 RO, apply runtime awk patches into /mnt/ovl, mount overlayfs
 if ! "$BB" mount -t squashfs -o ro /dev/mtdblock2 /mnt/mtd2; then
     fail_boot "MTD2_MOUNT_FAILED" "unable to mount /dev/mtdblock2 RO"

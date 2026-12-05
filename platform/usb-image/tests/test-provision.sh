@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Host test of initramfs/tc002-provision (core cases) in a Debian container with a
+# synthetic SquashFS. No device, loop mounts or privileges are needed.
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+USB_IMG_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DOCKER_IMAGE="${TC002_TEST_IMAGE:-debian:bookworm-slim}"
+
+for f in "${USB_IMG_DIR}/initramfs/tc002-provision" "${USB_IMG_DIR}/initramfs/init" \
+         "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-usb-awtrix.sh" \
+         "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-softboot-confirm.sh"; do
+    sh -n "$f"
+done
+bash -n "${USB_IMG_DIR}/build-usb-image.sh"
+
+docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail -c '
+    apt-get update -qq >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        squashfs-tools busybox-static >/dev/null
+
+    pass() { echo "  [PASS] $*"; }
+    fail() { echo "  [FAIL] $*" >&2; exit 1; }
+
+    T=/tmp/provtest
+    PROV=/src/initramfs/tc002-provision
+    rm -rf "$T"; mkdir -p "$T"
+
+    # Synthetic AWTRIX release: 3 runtime files, withheld items, root manifest.json.
+    SRC="$T/src"
+    mkdir -p "$SRC/bin" "$SRC/share/mcu" "$SRC/web"
+    printf "#!/bin/sh\nexit 0\n" > "$SRC/bin/awtrix-tc002d"; chmod 755 "$SRC/bin/awtrix-tc002d"
+    printf "flash" > "$SRC/bin/awtrix-tc002-flash"; chmod 755 "$SRC/bin/awtrix-tc002-flash"
+    printf "mcu-blob" > "$SRC/share/mcu/fw.bin"; chmod 644 "$SRC/share/mcu/fw.bin"
+    printf "<html/>" > "$SRC/web/index.html"; chmod 644 "$SRC/web/index.html"
+    printf "{}" > "$SRC/manifest.json"; chmod 644 "$SRC/manifest.json"
+    mksquashfs "$SRC" "$T/release.img" -comp xz -b 131072 -noappend -all-root >/dev/null
+    IMG_SHA="$(sha256sum "$T/release.img" | cut -d" " -f1)"
+    IMG_SIZE="$(stat -c %s "$T/release.img")"
+    ( cd "$SRC" && for f in bin/awtrix-tc002d bin/awtrix-tc002-flash share/mcu/fw.bin web/index.html; do
+        echo "$(sha256sum "$f" | cut -d" " -f1) $(stat -c %s "$f") $(stat -c %a "$f") $f"
+      done ) > "$T/files.list"
+
+    # Fresh environment: data root, FAT dir, and env overrides.
+    newenv() {
+        rm -rf "$T/data" "$T/boot"
+        mkdir -p "$T/data/awtrix-ng" "$T/boot/provision/pkg"
+        echo "softboot=1 console=ttyS0" > "$T/cmdline"
+    }
+    prov() {
+        TC002_PROV_DATA="$T/data" TC002_PROV_BOOT="$T/boot" TC002_PROV_BB=/bin/busybox \
+        TC002_PROV_PET=true TC002_PROV_UNSQUASHFS=unsquashfs TC002_PROV_CMDLINE="$T/cmdline" \
+        TC002_PROV_TMP="$T" TC002_PROV_LOGDEV=/dev/null TC002_PROV_ROOTPFX=/data \
+        sh "$PROV" "$@" >/dev/null
+    }
+    stage_req() { # id [sha]
+        local id="$1" sha="${2:-$IMG_SHA}"
+        cp "$T/release.img" "$T/boot/provision/pkg/${IMG_SHA}.img"
+        cp "$T/files.list" "$T/boot/provision/pkg/${id}.files"
+        printf "schema=tc002-provision/1\nid=%s\napp=awtrix\napp_tag=v1.3.0\napp_image=pkg/%s.img\napp_image_sha256=%s\napp_image_size=%s\napp_files=pkg/%s.files\ntoolbox=keep\n" \
+            "$id" "$IMG_SHA" "$sha" "$IMG_SIZE" "$id" > "$T/boot/provision/request.txt"
+    }
+    st() { sed -n "s/^$1=//p" "$T/data/tc002/apps/state.txt"; }
+    res() { cat "$T/boot/provision/result.txt"; }
+    ID1=aaaaaaaaaaaaaaaa; ID2=bbbbbbbbbbbbbbbb
+
+    echo "==> no softboot=1 -> no-op"
+    newenv; echo "console=ttyS0" > "$T/cmdline"; stage_req $ID1
+    prov boot
+    [ -f "$T/boot/provision/request.txt" ] || fail "request consumed without softboot=1"
+    [ ! -e "$T/data/tc002" ] || fail "data touched without softboot=1"
+    [ ! -e "$T/boot/provision/result.txt" ] || fail "result written without softboot=1"
+    pass "no softboot=1 leaves everything alone"
+
+    echo "==> legacy resolution and release left untouched"
+    newenv; mkdir -p "$T/data/awtrix-ng/release/bin"
+    printf "#!/bin/sh\n" > "$T/data/awtrix-ng/release/bin/awtrix-tc002d"; chmod 755 "$T/data/awtrix-ng/release/bin/awtrix-tc002d"
+    echo keep > "$T/data/awtrix-ng/settings.json"
+    BEFORE="$(cd "$T/data/awtrix-ng" && find . -type f -exec sha256sum {} + | sort)"
+    prov boot
+    grep -qx "gen=legacy" "$T/data/tc002/apps/boot-active" || fail "legacy gen"
+    grep -qx "app=awtrix" "$T/data/tc002/apps/boot-active" || fail "legacy app"
+    grep -qx "root=/data/awtrix-ng/release" "$T/data/tc002/apps/boot-active" || fail "legacy root"
+    rm "$T/data/awtrix-ng/release/bin/awtrix-tc002d"; prov boot
+    grep -qx "app=stock" "$T/data/tc002/apps/boot-active" || fail "legacy without daemon must be stock"
+    printf "#!/bin/sh\n" > "$T/data/awtrix-ng/release/bin/awtrix-tc002d"; chmod 755 "$T/data/awtrix-ng/release/bin/awtrix-tc002d"
+    # trial run must not modify the legacy tree either
+    stage_req $ID1; prov boot
+    AFTER="$(cd "$T/data/awtrix-ng" && find . -type f -exec sha256sum {} + | sort)"
+    [ "$BEFORE" = "$AFTER" ] || fail "awtrix-ng modified"
+    pass "legacy resolves correctly and /data/awtrix-ng is untouched"
+
+    echo "==> awtrix request -> trial staged, withheld moved"
+    newenv; stage_req $ID1
+    prov boot
+    G="$T/data/tc002/apps/gens/$ID1"
+    [ "$(st committed)" = legacy ] || fail "committed changed"
+    [ "$(st trial)" = $ID1 ] || fail "trial not set"
+    [ "$(st trial_attempted)" = 1 ] || fail "trial not marked attempted at launch"
+    [ "$(st last_request)" = $ID1 ] || fail "last_request"
+    [ "$(cat "$G/app")" = awtrix ] || fail "app marker"
+    [ -x "$G/runtime/bin/awtrix-tc002d" ] || fail "daemon missing"
+    [ -f "$G/runtime/manifest.json" ] || fail "root manifest missing"
+    [ ! -e "$G/runtime/share/mcu" ] && [ -f "$G/withheld/share/mcu/fw.bin" ] || fail "mcu not withheld"
+    [ ! -e "$G/runtime/bin/awtrix-tc002-flash" ] && [ -f "$G/withheld/bin/awtrix-tc002-flash" ] || fail "flasher not withheld"
+    grep -qx "gen=$ID1" "$T/data/tc002/apps/boot-active" || fail "boot-active gen"
+    grep -qx "root=/data/tc002/apps/gens/$ID1/runtime" "$T/data/tc002/apps/boot-active" || fail "boot-active root"
+    grep -q "status=staged reason=ok" "$T/boot/provision/result.txt" || fail "result: $(res)"
+    [ -f "$T/boot/provision/request.done" ] && [ ! -e "$T/boot/provision/request.txt" ] || fail "request not renamed"
+    [ -z "$(ls "$T/boot/provision/pkg")" ] || fail "pkg not cleaned"
+    [ ! -e "$T/data/tc002/apps/gens/$ID1.partial" ] || fail "partial left"
+    pass "trial staged, active and withheld items moved"
+
+    echo "==> duplicate id is not re-applied"
+    # request id already recorded; re-drop it after commit so no trial is pending
+    TC002_PROV_DATA="$T/data" TC002_PROV_BOOT="$T/boot" TC002_PROV_BB=/bin/busybox TC002_PROV_LOGDEV=/dev/null sh "$PROV" commit >/dev/null
+    grep -q "status=committed" "$T/boot/provision/result.txt" || fail "commit result: $(res)"
+    [ "$(st committed)" = $ID1 ] || fail "commit did not promote: $(cat "$T/data/tc002/apps/state.txt")"
+    [ "$(st trial)" = "" ] || fail "trial not cleared"
+    [ "$(st previous)" = legacy ] || fail "previous not set"
+    [ "$(st trial_attempted)" = 0 ] || fail "attempted not reset"
+    stage_req $ID1; prov boot
+    grep -q "reason=duplicate" "$T/boot/provision/result.txt" || fail "duplicate result: $(res)"
+    [ -f "$T/boot/provision/request.done" ] && [ ! -e "$T/boot/provision/request.txt" ] || fail "dup request not renamed"
+    [ -z "$(ls "$T/data/tc002/apps/gens")" ] || [ "$(ls "$T/data/tc002/apps/gens")" = "$ID1" ] || fail "dup created a generation"
+    grep -qx "gen=$ID1" "$T/data/tc002/apps/boot-active" || fail "committed not active after commit"
+    pass "commit promotes the trial and a duplicate id is not re-applied"
+
+    echo "==> unconfirmed trial -> rolled_back"
+    newenv; stage_req $ID1; prov boot          # boot 1 runs trial (attempted=1), never confirmed
+    prov boot                                  # boot 2
+    grep -q "status=rolled_back" "$T/boot/provision/result.txt" || fail "rollback result: $(res)"
+    grep -q "reason=unconfirmed" "$T/boot/provision/result.txt" || fail "rollback reason"
+    [ "$(st trial)" = "" ] && [ "$(st committed)" = legacy ] || fail "state after rollback"
+    grep -qx "gen=legacy" "$T/data/tc002/apps/boot-active" || fail "active after rollback"
+    [ -d "$T/data/tc002/apps/gens/$ID1" ] || fail "trial dir should be kept for diagnosis"
+    pass "unconfirmed trial rolled back to committed"
+
+    echo "==> digest mismatch leaves committed unchanged"
+    newenv; stage_req $ID1 "$(printf "%064d" 0 | tr 0 1)"
+    prov boot
+    grep -q "status=failed reason=digest_mismatch" "$T/boot/provision/result.txt" || fail "digest result: $(res)"
+    [ "$(st committed)" = legacy ] && [ "$(st trial)" = "" ] || fail "state changed on digest mismatch"
+    [ ! -e "$T/data/tc002/apps/gens/$ID1" ] && [ ! -e "$T/data/tc002/apps/gens/$ID1.partial" ] || fail "generation left behind"
+    pass "digest mismatch fails and committed is unchanged"
+
+    echo "ALL TC002-PROVISION TESTS PASSED"
+'

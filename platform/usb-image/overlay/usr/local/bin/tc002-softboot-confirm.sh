@@ -45,7 +45,16 @@ if [ "$ssh_ok" -ne 1 ]; then
 fi
 
 # 3. Check AWTRIX NG HTTP API if installed; else verify base UI/init is alive
-if [ -x /data/awtrix-ng/release/bin/awtrix-tc002d ]; then
+BOOT_ACTIVE_FILE="/data/tc002/apps/boot-active"
+NEED_API=0
+if [ -r "$BOOT_ACTIVE_FILE" ]; then
+    ba_app="$("$BB" awk -F= '$1=="app" {print $2; exit}' "$BOOT_ACTIVE_FILE" 2>/dev/null)"
+    [ "$ba_app" = "awtrix" ] && NEED_API=1
+elif [ -x /data/awtrix-ng/release/bin/awtrix-tc002d ]; then
+    NEED_API=1
+fi
+
+if [ "$NEED_API" -eq 1 ]; then
     api_ok=0
     i=0
     while [ "$i" -lt 15 ]; do
@@ -153,6 +162,18 @@ STATE_FILE="${STATE_DIR}/state.txt"
 STATE_TMP="${STATE_DIR}/state.txt.tmp"
 
 "$BB" mkdir -p "$STATE_DIR"
+
+# Promote a healthy trial generation (health passed and WDT disarmed). A failure here
+# is logged and never blocks last=ok.
+PROV_TOOL=""
+for cand in /usr/local/bin/tc002-provision /bin/tc002-provision; do
+    [ -x "$cand" ] && { PROV_TOOL="$cand"; break; }
+done
+if [ -n "$PROV_TOOL" ]; then
+    TC002_PROV_DATA=/data TC002_PROV_BOOT="$STATE_DIR" "$PROV_TOOL" commit || \
+        echo "SOFTBOOT_CONFIRM_WARN: tc002-provision commit failed"
+fi
+
 printf "attempts=0\nlast=ok\n" > "$STATE_TMP"
 "$BB" fsync "$STATE_TMP" 2>/dev/null || "$BB" sync
 mv "$STATE_TMP" "$STATE_FILE"

@@ -1,0 +1,643 @@
+#!/bin/sh
+# tc002-provision/1 device side (busybox ash, no bash-isms).
+#
+#   tc002-provision boot    initramfs, after TC002DATA is verified and mounted.
+#                           Applies a pending FAT request, rolls back an
+#                           unconfirmed trial, chooses the active generation and
+#                           writes boot-active. Never fails the boot: every error
+#                           is contained, logged and reported through result.txt.
+#   tc002-provision commit  userspace, from tc002-softboot-confirm.sh after the
+#                           health check passed. Promotes the trial that this
+#                           boot actually ran and garbage-collects old generations.
+#
+# Writes only to ext4 TC002DATA and to the FAT provision/ directory. It never
+# writes NOR/mtd and never touches /data/awtrix-ng.
+#
+# Path/command overrides (all optional, used by the host test):
+#   TC002_PROV_DATA        data root                (boot: /mnt/data, commit: /data)
+#   TC002_PROV_ROOTPFX     data root as seen by userspace, used in boot-active (/data)
+#   TC002_PROV_BOOT        FAT tc002boot directory  (boot: /mnt/usb1/tc002boot, commit: none)
+#   TC002_PROV_BB          busybox                  (/usr/local/bin/busybox, else /bin/busybox)
+#   TC002_PROV_PET         watchdog pet command     (/bin/tc002-ramlog-tool --pet-wdt)
+#   TC002_PROV_UNSQUASHFS  unsquashfs command       (/bin/unsquashfs)
+#   TC002_PROV_CMDLINE     kernel command line      (/proc/cmdline)
+#   TC002_PROV_TMP         scratch directory        (/tmp)
+#   TC002_PROV_LOGDEV      log device               (/dev/kmsg)
+#   TC002_PROV_UNPACK_CAP  unpack time cap seconds  (180)
+
+PATH="/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin"
+export PATH
+
+MODE="${1:-}"
+case "$MODE" in
+    boot)   D_DATA=/mnt/data; D_BOOT=/mnt/usb1/tc002boot ;;
+    commit) D_DATA=/data;     D_BOOT= ;;
+    *) echo "usage: tc002-provision boot|commit" >&2; exit 2 ;;
+esac
+
+if [ -n "${TC002_PROV_BB:-}" ]; then
+    BB="$TC002_PROV_BB"
+elif [ -x /usr/local/bin/busybox ]; then
+    BB=/usr/local/bin/busybox
+else
+    BB=/bin/busybox
+fi
+DATA="${TC002_PROV_DATA:-$D_DATA}"
+ROOTPFX="${TC002_PROV_ROOTPFX:-/data}"
+BOOT="${TC002_PROV_BOOT-$D_BOOT}"
+PET="${TC002_PROV_PET-/bin/tc002-ramlog-tool --pet-wdt}"
+UNSQ="${TC002_PROV_UNSQUASHFS:-/bin/unsquashfs}"
+CMDLINE="${TC002_PROV_CMDLINE:-/proc/cmdline}"
+TMPBASE="${TC002_PROV_TMP:-/tmp}"
+LOGDEV="${TC002_PROV_LOGDEV:-/dev/kmsg}"
+CAP="${TC002_PROV_UNPACK_CAP:-180}"
+
+APPS="$DATA/tc002/apps"
+STATE="$APPS/state.txt"
+BOOT_ACTIVE="$APPS/boot-active"
+PROV_DIR=""
+[ -n "$BOOT" ] && PROV_DIR="$BOOT/provision"
+
+CR="$(printf '\r')"
+NL='
+'
+RESULT=""
+FLUSHED=""
+WORK=""
+
+log() {
+    { echo "[tc002-provision] $*" > "$LOGDEV"; } 2>/dev/null || true
+    echo "[tc002-provision] $*"
+}
+
+pet() {
+    [ -n "$PET" ] || return 0
+    $PET >/dev/null 2>&1 || true
+}
+
+# --- validators ------------------------------------------------------------
+
+is_hex() { # value minlen maxlen
+    case "$1" in ''|*[!0123456789abcdef]*) return 1 ;; esac
+    [ "${#1}" -ge "$2" ] && [ "${#1}" -le "$3" ]
+}
+is_id() { is_hex "$1" 16 16; }
+is_gen() { [ "$1" = legacy ] || is_id "$1"; }
+is_digits() {
+    case "$1" in ''|*[!0123456789]*) return 1 ;; esac
+    [ "${#1}" -le 12 ]
+}
+is_tag() {
+    case "$1" in ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) return 1 ;; esac
+    [ "${#1}" -le 40 ]
+}
+is_pkg() { # value ext
+    case "$1" in pkg/*."$2") ;; *) return 1 ;; esac
+    pkg_n="${1#pkg/}"
+    pkg_n="${pkg_n%.$2}"
+    is_hex "$pkg_n" 16 64
+}
+
+# --- small helpers ---------------------------------------------------------
+
+kv_get() { # file key  (whitespace separated key=value tokens)
+    "$BB" awk -v k="$2" '{
+        for (i = 1; i <= NF; i++) {
+            n = index($i, "=")
+            if (n > 0 && substr($i, 1, n - 1) == k) { print substr($i, n + 1); exit }
+        }
+    }' "$1" 2>/dev/null
+}
+
+put_file() { # dest ; content on stdin. tmp + sync + rename in the same directory
+    pf_tmp="$1.tmp.$$"
+    if "$BB" cat > "$pf_tmp" 2>/dev/null && "$BB" sync && "$BB" mv -f "$pf_tmp" "$1" 2>/dev/null; then
+        "$BB" sync
+        return 0
+    fi
+    "$BB" rm -f "$pf_tmp" 2>/dev/null
+    return 1
+}
+
+add_result() { # id gen status reason toolbox
+    RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5${NL}"
+}
+
+flush_result() {
+    [ -n "$RESULT" ] || return 0
+    [ "$RESULT" = "$FLUSHED" ] && return 0
+    [ -n "$PROV_DIR" ] && [ -d "$PROV_DIR" ] || return 0
+    if printf '%s' "$RESULT" | put_file "$PROV_DIR/result.txt"; then
+        FLUSHED="$RESULT"
+    else
+        log "WARN: could not write result.txt"
+    fi
+}
+
+cmdline_has_softboot() {
+    "$BB" awk '{ for (i = 1; i <= NF; i++) if ($i == "softboot=1") f = 1 } END { exit !f }' "$CMDLINE" 2>/dev/null
+}
+
+# --- state -----------------------------------------------------------------
+
+load_state() {
+    S_COMMITTED=legacy
+    S_PREVIOUS=
+    S_TRIAL=
+    S_ATT=0
+    S_LAST=
+    [ -r "$STATE" ] || return 0
+    v="$(kv_get "$STATE" committed)"; is_gen "$v" && S_COMMITTED="$v"
+    v="$(kv_get "$STATE" previous)"; if [ -z "$v" ] || is_gen "$v"; then S_PREVIOUS="$v"; fi
+    v="$(kv_get "$STATE" trial)"; if is_id "$v"; then S_TRIAL="$v"; fi
+    v="$(kv_get "$STATE" trial_attempted)"
+    case "$v" in 0|1) S_ATT="$v" ;; esac
+    v="$(kv_get "$STATE" last_request)"; if is_id "$v"; then S_LAST="$v"; fi
+}
+
+save_state() {
+    "$BB" mkdir -p "$APPS" 2>/dev/null || return 1
+    printf 'committed=%s\nprevious=%s\ntrial=%s\ntrial_attempted=%s\nlast_request=%s\n' \
+        "$S_COMMITTED" "$S_PREVIOUS" "$S_TRIAL" "$S_ATT" "$S_LAST" | put_file "$STATE"
+}
+
+gen_ok() { # id
+    [ -f "$APPS/gens/$1/app" ] || return 1
+    [ "$("$BB" cat "$APPS/gens/$1/app" 2>/dev/null)" = awtrix ] || return 1
+    [ -x "$APPS/gens/$1/runtime/bin/awtrix-tc002d" ]
+}
+
+legacy_ok() {
+    [ -x "$DATA/awtrix-ng/release/bin/awtrix-tc002d" ]
+}
+
+# --- request parsing -------------------------------------------------------
+
+parse_request() { # file ; sets R_* ; non-zero on any violation
+    R_ID=; R_APP=; R_APP_TAG=; R_IMG=; R_IMG_SHA=; R_IMG_SIZE=; R_FILES=
+    R_TB=; R_TB_TAG=; R_TB_FILE=; R_TB_SHA=; R_TB_SIZE=
+    pr_size="$("$BB" wc -c < "$1" 2>/dev/null)" || return 1
+    [ "${pr_size:-0}" -gt 0 ] && [ "$pr_size" -le 4096 ] || return 1
+    SEEN=
+    first=1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in *"$CR"*) return 1 ;; esac
+        case "$line" in *=*) ;; *) return 1 ;; esac
+        key="${line%%=*}"
+        val="${line#*=}"
+        if [ "$first" = 1 ]; then
+            [ "$key" = schema ] || return 1
+            first=0
+        fi
+        case "$SEEN" in *" $key "*) return 1 ;; esac
+        SEEN="$SEEN $key "
+        case "$key" in
+            schema) [ "$val" = "tc002-provision/1" ] || return 1 ;;
+            id) is_id "$val" || return 1; R_ID="$val" ;;
+            app) case "$val" in keep|awtrix|atomicstack) R_APP="$val" ;; *) return 1 ;; esac ;;
+            app_tag) is_tag "$val" || return 1; R_APP_TAG="$val" ;;
+            app_image) is_pkg "$val" img || return 1; R_IMG="$val" ;;
+            app_image_sha256) is_hex "$val" 64 64 || return 1; R_IMG_SHA="$val" ;;
+            app_image_size) is_digits "$val" || return 1; R_IMG_SIZE="$val" ;;
+            app_files) is_pkg "$val" files || return 1; R_FILES="$val" ;;
+            toolbox) case "$val" in keep|install) R_TB="$val" ;; *) return 1 ;; esac ;;
+            toolbox_tag) is_tag "$val" || return 1; R_TB_TAG="$val" ;;
+            toolbox_file) is_pkg "$val" bin || return 1; R_TB_FILE="$val" ;;
+            toolbox_sha256) is_hex "$val" 64 64 || return 1; R_TB_SHA="$val" ;;
+            toolbox_size) is_digits "$val" || return 1; R_TB_SIZE="$val" ;;
+            *) return 1 ;;
+        esac
+    done < "$1"
+    [ "$first" = 0 ] || return 1
+    [ -n "$R_ID" ] && [ -n "$R_APP" ] && [ -n "$R_TB" ] || return 1
+    if [ "$R_APP" = awtrix ]; then
+        [ -n "$R_APP_TAG" ] && [ -n "$R_IMG" ] && [ -n "$R_IMG_SHA" ] && [ -n "$R_IMG_SIZE" ] && [ -n "$R_FILES" ] || return 1
+    fi
+    if [ "$R_TB" = install ]; then
+        [ -n "$R_TB_TAG" ] && [ -n "$R_TB_FILE" ] && [ -n "$R_TB_SHA" ] && [ -n "$R_TB_SIZE" ] || return 1
+    fi
+    return 0
+}
+
+verify_file() { # path size sha ; sets VF_REASON
+    VF_REASON=size_mismatch
+    [ -f "$1" ] || return 1
+    vf_s="$("$BB" stat -c %s "$1" 2>/dev/null)" || return 1
+    [ -n "$vf_s" ] && [ "$vf_s" -eq "$2" ] || return 1
+    VF_REASON=digest_mismatch
+    vf_d="$("$BB" sha256sum "$1" 2>/dev/null)" || return 1
+    [ "${vf_d%% *}" = "$3" ] || return 1
+    VF_REASON=
+    return 0
+}
+
+# --- toolbox ---------------------------------------------------------------
+
+apply_toolbox() { # sets TB_STATE=installed|failed, TB_REASON
+    TB_STATE=failed
+    TB_REASON=toolbox_failed
+    tb_src="$PROV_DIR/$R_TB_FILE"
+    if ! verify_file "$tb_src" "$R_TB_SIZE" "$R_TB_SHA"; then
+        TB_REASON="$VF_REASON"
+        return 1
+    fi
+    tb_dir="$DATA/tc002/tools/bin"
+    tb_tmp="$tb_dir/.nshbox.$R_ID"
+    "$BB" mkdir -p "$tb_dir" 2>/dev/null || return 1
+    if "$BB" cp "$tb_src" "$tb_tmp" 2>/dev/null && "$BB" sync; then
+        if verify_file "$tb_tmp" "$R_TB_SIZE" "$R_TB_SHA" \
+            && "$BB" chmod 0755 "$tb_tmp" 2>/dev/null && "$BB" sync \
+            && "$BB" mv -f "$tb_tmp" "$tb_dir/nshbox" 2>/dev/null; then
+            "$BB" sync
+            TB_STATE=installed
+            TB_REASON=ok
+            return 0
+        fi
+        [ -n "$VF_REASON" ] && TB_REASON="$VF_REASON"
+    fi
+    "$BB" rm -f "$tb_tmp" 2>/dev/null
+    return 1
+}
+
+# --- AWTRIX generation -----------------------------------------------------
+
+# Validates the .files list strictly and writes it to $WORK/list.
+check_list() {
+    cl_size="$("$BB" wc -c < "$1" 2>/dev/null)" || return 1
+    [ "${cl_size:-0}" -gt 0 ] && [ "$cl_size" -le 1048576 ] || return 1
+    "$BB" awk '
+        BEGIN { bad = 0 }
+        {
+            if ($0 !~ /^[0-9a-f]+ [0-9]+ [0-7]+ [^ \t]+$/) { bad = 1; exit }
+            if (length($1) != 64 || length($2) > 12 || length($3) < 3 || length($3) > 4) { bad = 1; exit }
+            if ($4 !~ /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/) { bad = 1; exit }
+            n = split($4, parts, "/")
+            for (i = 1; i <= n; i++) if (parts[i] == "." || parts[i] == "..") { bad = 1; exit }
+            if ($4 in seen) { bad = 1; exit }
+            seen[$4] = 1
+            cnt++
+        }
+        END { if (bad || cnt == 0 || cnt > 5000) exit 1 }
+    ' "$1" || return 1
+    "$BB" cp "$1" "$WORK/list" 2>/dev/null
+}
+
+norm_mode() {
+    nm_v="$(printf '%s' "$1" | "$BB" sed 's/^0*//')"
+    [ -n "$nm_v" ] || nm_v=0
+    printf '%s' "$nm_v"
+}
+
+# Sets TREE_REASON on failure.
+verify_tree() { # runtime-dir
+    vt_rt="$1"
+    TREE_REASON=unexpected_entry
+    vt_odd="$("$BB" find "$vt_rt" ! -type f ! -type d 2>/dev/null | "$BB" head -n 1)"
+    [ -z "$vt_odd" ] || return 1
+
+    ( cd "$vt_rt" && "$BB" find . -type f ) 2>/dev/null | "$BB" sed 's|^\./||' | "$BB" sort > "$WORK/actual" || return 1
+    { "$BB" awk '{ print $4 }' "$WORK/list"; echo manifest.json; } | "$BB" sort -u > "$WORK/expected"
+
+    "$BB" awk 'NR == FNR { e[$0] = 1; next } !($0 in e) { x = 1 } END { exit x }' \
+        "$WORK/expected" "$WORK/actual" || return 1
+
+    TREE_REASON=file_mismatch
+    "$BB" awk 'NR == FNR { a[$0] = 1; next } !($0 in a) { x = 1 } END { exit x }' \
+        "$WORK/actual" "$WORK/expected" || return 1
+
+    while read -r vt_sha vt_size vt_mode vt_path; do
+        vt_f="$vt_rt/$vt_path"
+        [ -f "$vt_f" ] && [ ! -L "$vt_f" ] || return 1
+        vt_s="$("$BB" stat -c %s "$vt_f" 2>/dev/null)" || return 1
+        [ "$vt_s" -eq "$vt_size" ] || return 1
+        vt_m="$("$BB" stat -c %a "$vt_f" 2>/dev/null)" || return 1
+        [ "$(norm_mode "$vt_m")" = "$(norm_mode "$vt_mode")" ] || return 1
+        vt_d="$("$BB" sha256sum "$vt_f" 2>/dev/null)" || return 1
+        [ "${vt_d%% *}" = "$vt_sha" ] || return 1
+    done < "$WORK/list"
+    TREE_REASON=
+    return 0
+}
+
+# Returns 0 ok, 1 failed, 2 timed out.
+run_unsquashfs() { # image dest
+    pet
+    $UNSQ -n -p 1 -d "$2" "$1" >/dev/null 2>&1 &
+    ru_pid=$!
+    ru_t=0
+    while kill -0 "$ru_pid" 2>/dev/null; do
+        if [ "$ru_t" -ge "$CAP" ]; then
+            kill -9 "$ru_pid" 2>/dev/null
+            wait "$ru_pid" 2>/dev/null
+            return 2
+        fi
+        "$BB" sleep 1
+        ru_t=$((ru_t + 1))
+        if [ $((ru_t % 5)) -eq 0 ]; then
+            pet
+        fi
+    done
+    wait "$ru_pid"
+}
+
+free_kb() {
+    "$BB" df -P -k "$1" 2>/dev/null | "$BB" awk 'NR == 2 { print $4 }'
+}
+
+# Sets APP_REASON on failure. Committed state is untouched on any failure.
+apply_app() {
+    gens="$APPS/gens"
+    part="$gens/$R_ID.partial"
+    final="$gens/$R_ID"
+    img="$PROV_DIR/$R_IMG"
+
+    "$BB" mkdir -p "$gens" 2>/dev/null || { APP_REASON=unpack_failed; return 1; }
+    for ap_p in "$gens"/*.partial; do
+        [ -e "$ap_p" ] && "$BB" rm -rf "$ap_p"
+    done
+
+    if ! check_list "$PROV_DIR/$R_FILES"; then
+        APP_REASON=bad_request
+        return 1
+    fi
+    if ! verify_file "$img" "$R_IMG_SIZE" "$R_IMG_SHA"; then
+        APP_REASON="$VF_REASON"
+        return 1
+    fi
+    ap_need=$(( (2 * R_IMG_SIZE + 8388608) / 1024 ))
+    ap_free="$(free_kb "$DATA")"
+    case "$ap_free" in ''|*[!0123456789]*) ap_free=0 ;; esac
+    if [ "$ap_free" -lt "$ap_need" ]; then
+        APP_REASON=no_space
+        return 1
+    fi
+    if [ -e "$final" ]; then
+        APP_REASON=unpack_failed
+        return 1
+    fi
+
+    "$BB" mkdir -p "$part" 2>/dev/null || { APP_REASON=unpack_failed; return 1; }
+    run_unsquashfs "$img" "$part/runtime"
+    ap_rc=$?
+    if [ "$ap_rc" -eq 2 ]; then
+        APP_REASON=unpack_timeout
+        "$BB" rm -rf "$part"
+        return 1
+    elif [ "$ap_rc" -ne 0 ] || [ ! -d "$part/runtime" ]; then
+        APP_REASON=unpack_failed
+        "$BB" rm -rf "$part"
+        return 1
+    fi
+    pet
+
+    if ! verify_tree "$part/runtime"; then
+        APP_REASON="$TREE_REASON"
+        "$BB" rm -rf "$part"
+        return 1
+    fi
+    pet
+
+    # MCU update payload and flasher stay withheld until a later, separately gated step.
+    wh="$part/withheld"
+    if ! "$BB" mkdir -p "$wh/share" "$wh/bin" 2>/dev/null; then
+        APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1
+    fi
+    if [ -e "$part/runtime/share/mcu" ]; then
+        "$BB" mv "$part/runtime/share/mcu" "$wh/share/mcu" 2>/dev/null || { APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1; }
+    fi
+    if [ -e "$part/runtime/bin/awtrix-tc002-flash" ]; then
+        "$BB" mv "$part/runtime/bin/awtrix-tc002-flash" "$wh/bin/awtrix-tc002-flash" 2>/dev/null || { APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1; }
+    fi
+
+    if ! printf 'awtrix' | put_file "$part/app"; then
+        APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1
+    fi
+    "$BB" sync
+    if ! "$BB" mv "$part" "$final" 2>/dev/null; then
+        APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1
+    fi
+    "$BB" sync
+
+    S_TRIAL="$R_ID"
+    S_ATT=0
+    if ! save_state; then
+        S_TRIAL=
+        "$BB" rm -rf "$final"
+        APP_REASON=unpack_failed
+        return 1
+    fi
+    APP_REASON=ok
+    return 0
+}
+
+# --- boot steps ------------------------------------------------------------
+
+step_rollback() {
+    [ -n "$S_TRIAL" ] && [ "$S_ATT" = 1 ] || return 0
+    rb_gen="$S_TRIAL"
+    S_TRIAL=
+    S_ATT=0
+    save_state || log "WARN: could not persist rollback"
+    add_result "$rb_gen" "$rb_gen" rolled_back unconfirmed keep
+    log "unconfirmed trial rolled back"
+}
+
+finish_request() { # rename request, drop named packages
+    "$BB" mv -f "$PROV_DIR/request.txt" "$PROV_DIR/request.done" 2>/dev/null || log "WARN: could not rename request"
+    for fr_p in "$R_IMG" "$R_FILES" "$R_TB_FILE"; do
+        [ -n "$fr_p" ] && "$BB" rm -f "$PROV_DIR/$fr_p" 2>/dev/null
+    done
+    "$BB" sync
+}
+
+step_request() {
+    [ -n "$PROV_DIR" ] && [ -d "$PROV_DIR" ] || return 0
+    req="$PROV_DIR/request.txt"
+    [ -f "$req" ] || return 0
+
+    if ! parse_request "$req"; then
+        sr_id="-"
+        is_id "$R_ID" && sr_id="$R_ID"
+        add_result "$sr_id" - failed bad_request keep
+        flush_result
+        "$BB" mv -f "$req" "$PROV_DIR/request.rejected" 2>/dev/null
+        "$BB" sync
+        log "request rejected (bad_request)"
+        return 0
+    fi
+
+    if [ "$R_ID" = "$S_LAST" ]; then
+        add_result "$R_ID" - noop duplicate keep
+        flush_result
+        "$BB" mv -f "$req" "$PROV_DIR/request.done" 2>/dev/null
+        "$BB" sync
+        return 0
+    fi
+
+    if [ -n "$S_TRIAL" ]; then
+        add_result "$R_ID" - failed trial_pending keep
+        flush_result
+        log "request left pending: untried trial present"
+        return 0
+    fi
+
+    # Durable before any other effect so a crash never re-applies the request.
+    S_LAST="$R_ID"
+    if ! save_state; then
+        add_result "$R_ID" - failed unpack_failed keep
+        flush_result
+        log "WARN: could not record request id; not applying"
+        return 0
+    fi
+
+    sr_status=staged
+    sr_reason=ok
+    sr_gen=-
+    sr_tb=keep
+    WORK="$TMPBASE/tc002-prov.$$"
+    "$BB" rm -rf "$WORK"
+    "$BB" mkdir -p "$WORK" 2>/dev/null
+
+    if [ "$R_APP" = atomicstack ]; then
+        sr_status=failed
+        sr_reason=unsupported_app
+    else
+        if [ "$R_TB" = install ]; then
+            if apply_toolbox; then sr_tb=installed; else sr_tb=failed; fi
+        fi
+        case "$R_APP" in
+            awtrix)
+                if apply_app; then
+                    sr_gen="$R_ID"
+                else
+                    sr_status=failed
+                    sr_reason="$APP_REASON"
+                fi
+                ;;
+            keep)
+                if [ "$sr_tb" = failed ]; then
+                    sr_status=failed
+                    sr_reason="$TB_REASON"
+                elif [ "$sr_tb" = keep ]; then
+                    sr_status=noop
+                fi
+                ;;
+        esac
+    fi
+    "$BB" rm -rf "$WORK"
+    WORK=""
+
+    add_result "$R_ID" "$sr_gen" "$sr_status" "$sr_reason" "$sr_tb"
+    flush_result
+    finish_request
+    log "request ${sr_status} (${sr_reason})"
+}
+
+step_choose() {
+    ACT_GEN=
+    if [ -n "$S_TRIAL" ]; then
+        if gen_ok "$S_TRIAL"; then
+            S_ATT=1
+            if save_state; then
+                ACT_GEN="$S_TRIAL"
+            else
+                S_ATT=0
+                log "WARN: could not mark trial attempted; using committed"
+            fi
+        else
+            log "WARN: trial generation unusable; dropping trial"
+            S_TRIAL=
+            S_ATT=0
+            save_state || true
+        fi
+    fi
+    if [ -z "$ACT_GEN" ]; then
+        if [ "$S_COMMITTED" = legacy ] || gen_ok "$S_COMMITTED"; then
+            ACT_GEN="$S_COMMITTED"
+        else
+            add_result - "$S_COMMITTED" failed committed_missing keep
+            ACT_GEN=legacy
+        fi
+    fi
+}
+
+write_boot_active() {
+    if [ "$ACT_GEN" = legacy ]; then
+        if legacy_ok; then
+            wb_app=awtrix
+            wb_root="$ROOTPFX/awtrix-ng/release"
+        else
+            wb_app=stock
+            wb_root=
+        fi
+    else
+        wb_app=awtrix
+        wb_root="$ROOTPFX/tc002/apps/gens/$ACT_GEN/runtime"
+    fi
+    if printf 'gen=%s\napp=%s\nroot=%s\n' "$ACT_GEN" "$wb_app" "$wb_root" | put_file "$BOOT_ACTIVE"; then
+        log "boot-active gen=${ACT_GEN} app=${wb_app}"
+    else
+        log "WARN: could not write boot-active"
+    fi
+}
+
+do_boot() {
+    if ! cmdline_has_softboot; then
+        return 0
+    fi
+    if [ ! -d "$DATA" ] || ! "$BB" mkdir -p "$APPS" 2>/dev/null; then
+        log "WARN: data root unavailable; skipping provisioning"
+        return 0
+    fi
+    pet
+    load_state
+    step_rollback
+    step_request
+    step_choose
+    flush_result
+    write_boot_active
+    pet
+    return 0
+}
+
+do_commit() {
+    [ -d "$APPS" ] || return 0
+    load_state
+    dc_gen="$(kv_get "$BOOT_ACTIVE" gen)"
+    if [ -z "$S_TRIAL" ] || [ "$dc_gen" != "$S_TRIAL" ]; then
+        return 0
+    fi
+    dc_trial="$S_TRIAL"
+    S_PREVIOUS="$S_COMMITTED"
+    S_COMMITTED="$dc_trial"
+    S_TRIAL=
+    S_ATT=0
+    if ! save_state; then
+        log "WARN: commit could not be persisted"
+        return 1
+    fi
+    for dc_d in "$APPS"/gens/* "$APPS"/gens/.[!.]*; do
+        [ -d "$dc_d" ] || continue
+        dc_n="${dc_d##*/}"
+        if [ "$dc_n" != "$S_COMMITTED" ] && [ "$dc_n" != "$S_PREVIOUS" ]; then
+            "$BB" rm -rf "$dc_d"
+        fi
+    done
+    "$BB" sync
+    add_result "$dc_trial" "$dc_trial" committed ok keep
+    flush_result
+    log "generation committed"
+    return 0
+}
+
+case "$MODE" in
+    boot)
+        do_boot
+        [ -n "$WORK" ] && "$BB" rm -rf "$WORK"
+        exit 0
+        ;;
+    commit)
+        do_commit
+        exit $?
+        ;;
+esac

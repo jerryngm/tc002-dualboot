@@ -199,6 +199,17 @@ docker run --rm \
         chmod 0755 "$WORK/initrd/bin/mke2fs"
         cp -a /opt/armv7/mke2fs-libs/. "$WORK/initrd/lib/"
 
+        # Bundle ARMv7 unsquashfs (libs share /lib with mke2fs; same musl loader)
+        cp /opt/armv7/unsquashfs "$WORK/initrd/bin/unsquashfs"
+        chmod 0755 "$WORK/initrd/bin/unsquashfs"
+        cp -a /opt/armv7/unsquashfs-libs/. "$WORK/initrd/lib/"
+
+        # Provisioning helper + capability marker read by the host stager
+        cp /src/initramfs/tc002-provision "$WORK/initrd/bin/tc002-provision"
+        chmod 0755 "$WORK/initrd/bin/tc002-provision"
+        printf "tc002-provision/1\n" > "$WORK/initrd/etc/tc002-provision"
+        chmod 0644 "$WORK/initrd/etc/tc002-provision"
+
         (
             cd "$WORK/initrd"
             find . -print0 | cpio --null -ov --format=newc --owner=0:0 2>/dev/null | gzip -9 > /out/initrd.cpio.gz
@@ -212,10 +223,11 @@ docker run --rm \
         cp /src/overlay/etc/otg_role_usb_device "$WORK/overlay/etc/otg_role_usb_device"
         cp /src/overlay/usr/local/bin/tc002-softboot-confirm.sh "$WORK/overlay/usr/local/bin/tc002-softboot-confirm.sh"
         cp /src/overlay/usr/local/bin/tc002-usb-awtrix.sh "$WORK/overlay/usr/local/bin/tc002-usb-awtrix.sh"
+        cp /src/initramfs/tc002-provision "$WORK/overlay/usr/local/bin/tc002-provision"
         cp /src/overlay/usr/local/share/tc002/rc.patch.awk "$WORK/overlay/usr/local/share/tc002/rc.patch.awk"
         chmod 0644 "$WORK/overlay/etc/usb-booted" "$WORK/overlay/usr/local/share/tc002/rc.patch.awk"
         chmod 0444 "$WORK/overlay/etc/otg_role_usb_device"
-        chmod 0755 "$WORK/overlay/usr/local/bin/tc002-softboot-confirm.sh" "$WORK/overlay/usr/local/bin/tc002-usb-awtrix.sh"
+        chmod 0755 "$WORK/overlay/usr/local/bin/tc002-softboot-confirm.sh" "$WORK/overlay/usr/local/bin/tc002-usb-awtrix.sh" "$WORK/overlay/usr/local/bin/tc002-provision"
 
         cp /out/staging/bins/tc002-stage1 "$WORK/overlay/usr/local/bin/tc002-stage1"
         cp /out/staging/bins/tc002-ramlog-tool "$WORK/overlay/usr/local/bin/tc002-ramlog-tool"
