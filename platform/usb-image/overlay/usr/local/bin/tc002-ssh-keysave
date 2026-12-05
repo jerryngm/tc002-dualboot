@@ -1,0 +1,32 @@
+#!/bin/sh
+# Copies Dropbear host keys generated on demand (-R) from the RAM directory
+# /etc/dropbear to the durable store /data/tc002/ssh, so the clock keeps the
+# same SSH identity across boots. Polls for a few minutes after Dropbear starts
+# and only ever adds keys the store does not already have.
+BB=/usr/local/bin/busybox
+SRC=/etc/dropbear
+DST=/data/tc002/ssh
+[ -d "$DST" ] || exit 0
+i=0
+while [ "$i" -lt 60 ]; do
+    pending=0
+    for f in dropbear_ed25519_host_key dropbear_ecdsa_host_key; do
+        [ -s "$DST/$f" ] && continue
+        if [ -s "$SRC/$f" ]; then
+            if ( umask 077; "$BB" cp "$SRC/$f" "$DST/.$f.tmp" ) 2>/dev/null \
+                && "$BB" chmod 0600 "$DST/.$f.tmp" && "$BB" sync \
+                && "$BB" mv -f "$DST/.$f.tmp" "$DST/$f"; then
+                "$BB" sync
+            else
+                "$BB" rm -f "$DST/.$f.tmp"
+                pending=1
+            fi
+        else
+            pending=1
+        fi
+    done
+    [ "$pending" -eq 0 ] && exit 0
+    i=$((i + 1))
+    "$BB" sleep 5
+done
+exit 0

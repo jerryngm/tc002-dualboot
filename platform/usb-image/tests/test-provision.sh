@@ -76,6 +76,15 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
         printf "wifi=set\nwifi_replace=%s\nwifi_file=pkg/%s.wifi\nwifi_sha256=%s\nwifi_size=%s\n" \
             "$1" "${wsha:0:32}" "$wsha" "$(stat -c %s "$T/wifi.rec")" >> "$T/boot/provision/request.txt"
     }
+    stage_ssh() { # id keyfile ; request with app=keep toolbox=keep ssh_key=add
+        local id="$1" ksha
+        ksha="$(sha256sum "$2" | cut -d" " -f1)"
+        cp "$2" "$T/boot/provision/pkg/${ksha:0:32}.pub"
+        printf "schema=tc002-provision/2\nid=%s\napp=keep\ntoolbox=keep\nssh_key=add\nssh_key_file=pkg/%s.pub\nssh_key_sha256=%s\nssh_key_size=%s\n" \
+            "$id" "${ksha:0:32}" "$ksha" "$(stat -c %s "$2")" > "$T/boot/provision/request.txt"
+    }
+    KEY1="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH user@host"
+    KEY2="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxwvutsr other"
     st() { sed -n "s/^$1=//p" "$T/data/tc002/apps/state.txt"; }
     res() { cat "$T/boot/provision/result.txt"; }
     ID1=aaaaaaaaaaaaaaaa; ID2=bbbbbbbbbbbbbbbb
@@ -191,6 +200,40 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
     [ "$(cat "$T/data/awtrix-ng/network/wifi.cred")" = old ] || fail "existing wifi.cred changed"
     [ -z "$(ls "$T/boot/provision/pkg")" ] || fail "staged .wifi left on FAT after skip"
     pass "wifi credential written 0600/0700, kept when present, result.txt accumulates"
+
+    echo "==> ssh key: add, present, append, malformed, missing file"
+    AK="$T/data/tc002/ssh/authorized_keys"
+    newenv; printf "%s\n" "$KEY1" > "$T/key1.pub"; stage_ssh $ID1 "$T/key1.pub"
+    prov boot
+    grep -q "status=staged reason=ok toolbox=keep wifi=keep ssh=added" "$T/boot/provision/result.txt" || fail "ssh add result: $(res)"
+    [ "$(cat "$AK")" = "$KEY1" ] || fail "authorized_keys content"
+    [ "$(stat -c %a "$AK")" = 600 ] && [ "$(stat -c %a "$T/data/tc002/ssh")" = 700 ] || fail "ssh modes"
+    [ -z "$(ls "$T/boot/provision/pkg")" ] || fail ".pub left on FAT"
+    [ -f "$T/boot/provision/request.done" ] || fail "ssh request not renamed"
+    [ -z "$(ls -A "$T/data/tc002/ssh" | grep tmp || true)" ] || fail "ssh tmp left"
+    stage_ssh $ID2 "$T/key1.pub"; prov boot
+    grep -q "ssh=present" "$T/boot/provision/result.txt" || fail "ssh present result: $(res)"
+    [ "$(wc -l < "$AK")" = 1 ] && [ "$(cat "$AK")" = "$KEY1" ] || fail "present rewrote file"
+    printf "%s\n" "$KEY2" > "$T/key2.pub"; stage_ssh cccccccccccccccc "$T/key2.pub"; prov boot
+    [ "$(wc -l < "$AK")" = 2 ] && [ "$(sed -n 1p "$AK")" = "$KEY1" ] && [ "$(sed -n 2p "$AK")" = "$KEY2" ] || fail "append: $(cat "$AK")"
+    [ "$(stat -c %a "$AK")" = 600 ] || fail "append mode"
+    # existing file without trailing newline gets one before the new key
+    newenv; mkdir -p "$T/data/tc002/ssh"; printf "%s" "$KEY1" > "$AK"
+    stage_ssh $ID1 "$T/key2.pub"; prov boot
+    [ "$(wc -l < "$AK")" = 2 ] && [ "$(sed -n 1p "$AK")" = "$KEY1" ] || fail "append without trailing newline"
+    for badkey in "-----BEGIN OPENSSH PRIVATE KEY-----" "command=\"x\" $KEY1" "$KEY1 x
+$KEY2"; do
+        newenv; printf "%s\n" "$badkey" > "$T/bad.pub"; stage_ssh $ID1 "$T/bad.pub"
+        prov boot
+        grep -q "status=failed reason=ssh_failed toolbox=keep wifi=keep ssh=failed" "$T/boot/provision/result.txt" || fail "bad key result: $(res)"
+        [ ! -e "$AK" ] || fail "bad key written"
+        [ -f "$T/boot/provision/request.done" ] && [ -z "$(ls "$T/boot/provision/pkg")" ] || fail "bad key cleanup"
+    done
+    newenv; printf "%s\n" "$KEY1" > "$T/key1.pub"; stage_ssh $ID1 "$T/key1.pub"
+    grep -v "^ssh_key_file=" "$T/boot/provision/request.txt" > "$T/req.tmp"; cp "$T/req.tmp" "$T/boot/provision/request.txt"
+    prov boot
+    grep -q "reason=bad_request" "$T/boot/provision/result.txt" && [ -f "$T/boot/provision/request.rejected" ] || fail "missing ssh_key_file: $(res)"
+    pass "ssh key added, deduplicated, appended; malformed rejected; missing file is bad_request"
 
     echo "ALL TC002-PROVISION TESTS PASSED"
 '

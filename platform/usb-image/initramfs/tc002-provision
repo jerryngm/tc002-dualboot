@@ -12,7 +12,8 @@
 #
 # Writes only to ext4 TC002DATA and to the FAT provision/ directory. It never
 # writes NOR/mtd and never touches /data/awtrix-ng/release (the only other
-# write there is the optional network/wifi.cred credential).
+# writes are the optional network/wifi.cred credential and the optional
+# <data>/tc002/ssh/authorized_keys public key).
 #
 # Path/command overrides (all optional, used by the host test):
 #   TC002_PROV_DATA        data root                (boot: /mnt/data, commit: /data)
@@ -117,10 +118,10 @@ put_file() { # dest ; content on stdin. tmp + sync + rename in the same director
     return 1
 }
 
-add_result() { # id gen status reason toolbox wifi [unpack_rc]
+add_result() { # id gen status reason toolbox wifi ssh [unpack_rc]
     ar_rc=""
-    [ -n "${7:-}" ] && ar_rc=" unpack_rc=$7"
-    RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5 wifi=$6${ar_rc}${NL}"
+    [ -n "${8:-}" ] && ar_rc=" unpack_rc=$8"
+    RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5 wifi=$6 ssh=$7${ar_rc}${NL}"
 }
 
 # Appends the pending lines to result.txt and keeps the last 20 lines.
@@ -181,6 +182,7 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
     R_ID=; R_APP=; R_APP_TAG=; R_ARC=; R_ARC_SHA=; R_ARC_SIZE=; R_FILES=
     R_TB=; R_TB_TAG=; R_TB_FILE=; R_TB_SHA=; R_TB_SIZE=
     R_WIFI=keep; R_WIFI_REPLACE=0; R_WIFI_FILE=; R_WIFI_SHA=; R_WIFI_SIZE=
+    R_SSH=keep; R_SSH_FILE=; R_SSH_SHA=; R_SSH_SIZE=
     pr_size="$("$BB" wc -c < "$1" 2>/dev/null)" || return 1
     [ "${pr_size:-0}" -gt 0 ] && [ "$pr_size" -le 4096 ] || return 1
     SEEN=
@@ -215,6 +217,10 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
             wifi_file) is_pkg "$val" wifi || return 1; R_WIFI_FILE="$val" ;;
             wifi_sha256) is_hex "$val" 64 64 || return 1; R_WIFI_SHA="$val" ;;
             wifi_size) is_digits "$val" && [ "$val" -ge 37 ] && [ "$val" -le 120 ] || return 1; R_WIFI_SIZE="$val" ;;
+            ssh_key) case "$val" in keep|add) R_SSH="$val" ;; *) return 1 ;; esac ;;
+            ssh_key_file) is_pkg "$val" pub || return 1; R_SSH_FILE="$val" ;;
+            ssh_key_sha256) is_hex "$val" 64 64 || return 1; R_SSH_SHA="$val" ;;
+            ssh_key_size) is_digits "$val" && [ "$val" -ge 20 ] && [ "$val" -le 8192 ] || return 1; R_SSH_SIZE="$val" ;;
             *) return 1 ;;
         esac
     done < "$1"
@@ -229,6 +235,9 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
     if [ "$R_WIFI" = set ]; then
         [ "$R_APP" = awtrix ] || return 1
         [ -n "$R_WIFI_FILE" ] && [ -n "$R_WIFI_SHA" ] && [ -n "$R_WIFI_SIZE" ] || return 1
+    fi
+    if [ "$R_SSH" = add ]; then
+        [ -n "$R_SSH_FILE" ] && [ -n "$R_SSH_SHA" ] && [ -n "$R_SSH_SIZE" ] || return 1
     fi
     return 0
 }
@@ -308,6 +317,67 @@ apply_wifi() {
         return 0
     fi
     "$BB" rm -f "$wf_tmp" 2>/dev/null
+    return 1
+}
+
+# --- SSH authorized key ----------------------------------------------------
+
+# Sets SSH_STATE=added|present|failed. Only ever writes <data>/tc002/ssh; the
+# initramfs copies that directory to /etc/dropbear on every boot.
+# The key file must hold exactly one public key line of a known type with no
+# options prefix; anything else (private keys included) is rejected.
+apply_ssh_key() {
+    SSH_STATE=failed
+    sk_src="$PROV_DIR/$R_SSH_FILE"
+    sk_dir="$DATA/tc002/ssh"
+    sk_file="$sk_dir/authorized_keys"
+    sk_tmp="$sk_dir/.authorized_keys.tmp"
+    verify_file "$sk_src" "$R_SSH_SIZE" "$R_SSH_SHA" || return 1
+    sk_nonul="$("$BB" tr -d '\000' < "$sk_src" 2>/dev/null | "$BB" wc -c)" || return 1
+    [ "$sk_nonul" -eq "$R_SSH_SIZE" ] || return 1
+    "$BB" awk '
+        NR == 1 && $0 ~ /^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa) [A-Za-z0-9+\/]+={0,3}( [ -~]*)?$/ { ok = 1; next }
+        { bad = 1 }
+        END { exit !(ok && !bad) }
+    ' "$sk_src" || return 1
+    sk_line="$("$BB" awk 'NR == 1 { print; exit }' "$sk_src" 2>/dev/null)" || return 1
+    [ -n "$sk_line" ] || return 1
+    sk_id="$(printf '%s\n' "$sk_line" | "$BB" awk '{ print $1 " " $2 }')" || return 1
+
+    if [ -d "$sk_dir" ]; then
+        "$BB" chmod 0700 "$sk_dir" 2>/dev/null || return 1
+    else
+        ( umask 077; "$BB" mkdir -p "$sk_dir" ) 2>/dev/null || return 1
+        "$BB" chmod 0700 "$sk_dir" 2>/dev/null || return 1
+    fi
+    "$BB" chown 0:0 "$sk_dir" 2>/dev/null || true
+    if [ -e "$sk_file" ] || [ -L "$sk_file" ]; then
+        [ -f "$sk_file" ] && [ ! -L "$sk_file" ] || return 1
+        if "$BB" awk -v want="$sk_id" '($1 " " $2) == want { f = 1 } END { exit !f }' "$sk_file" 2>/dev/null; then
+            SSH_STATE=present
+            return 0
+        fi
+    fi
+    "$BB" rm -f "$sk_tmp" 2>/dev/null
+    if (
+        umask 077
+        {
+            if [ -s "$sk_file" ]; then
+                "$BB" cat "$sk_file" || exit 1
+                [ "$("$BB" tail -c 1 "$sk_file" | "$BB" wc -l)" -ge 1 ] || printf '\n'
+            fi
+            printf '%s\n' "$sk_line"
+        } > "$sk_tmp"
+    ) 2>/dev/null \
+        && "$BB" chmod 0600 "$sk_tmp" 2>/dev/null \
+        && { "$BB" chown 0:0 "$sk_tmp" 2>/dev/null || true; } \
+        && "$BB" sync \
+        && "$BB" mv -f "$sk_tmp" "$sk_file" 2>/dev/null; then
+        "$BB" sync
+        SSH_STATE=added
+        return 0
+    fi
+    "$BB" rm -f "$sk_tmp" 2>/dev/null
     return 1
 }
 
@@ -523,7 +593,7 @@ step_rollback() {
     S_TRIAL=
     S_ATT=0
     save_state || log "WARN: could not persist rollback"
-    add_result "$rb_gen" "$rb_gen" rolled_back unconfirmed keep keep
+    add_result "$rb_gen" "$rb_gen" rolled_back unconfirmed keep keep keep
     log "unconfirmed trial rolled back"
 }
 
@@ -534,7 +604,7 @@ finish_request() { # rename request, drop named packages
 
 # Removes the named packages, the secret Wi-Fi record above all, and syncs.
 drop_packages() {
-    for fr_p in "$R_ARC" "$R_FILES" "$R_TB_FILE" "$R_WIFI_FILE"; do
+    for fr_p in "$R_ARC" "$R_FILES" "$R_TB_FILE" "$R_WIFI_FILE" "$R_SSH_FILE"; do
         [ -n "$fr_p" ] && "$BB" rm -f "$PROV_DIR/$fr_p" 2>/dev/null
     done
     "$BB" sync
@@ -548,7 +618,7 @@ step_request() {
     if ! parse_request "$req"; then
         sr_id="-"
         is_id "$R_ID" && sr_id="$R_ID"
-        add_result "$sr_id" - failed bad_request keep keep
+        add_result "$sr_id" - failed bad_request keep keep keep
         flush_result
         "$BB" mv -f "$req" "$PROV_DIR/request.rejected" 2>/dev/null
         drop_packages
@@ -557,7 +627,7 @@ step_request() {
     fi
 
     if [ "$R_ID" = "$S_LAST" ]; then
-        add_result "$R_ID" - noop duplicate keep keep
+        add_result "$R_ID" - noop duplicate keep keep keep
         flush_result
         "$BB" mv -f "$req" "$PROV_DIR/request.done" 2>/dev/null
         drop_packages
@@ -565,7 +635,7 @@ step_request() {
     fi
 
     if [ -n "$S_TRIAL" ]; then
-        add_result "$R_ID" - failed trial_pending keep keep
+        add_result "$R_ID" - failed trial_pending keep keep keep
         flush_result
         log "request left pending: untried trial present"
         return 0
@@ -574,7 +644,7 @@ step_request() {
     # Durable before any other effect so a crash never re-applies the request.
     S_LAST="$R_ID"
     if ! save_state; then
-        add_result "$R_ID" - failed unpack_failed keep keep
+        add_result "$R_ID" - failed unpack_failed keep keep keep
         flush_result
         log "WARN: could not record request id; not applying"
         return 0
@@ -585,6 +655,7 @@ step_request() {
     sr_gen=-
     sr_tb=keep
     sr_wifi=keep
+    sr_ssh=keep
     sr_rc=
     WORK="$TMPBASE/tc002-prov.$$"
     "$BB" rm -rf "$WORK"
@@ -611,7 +682,7 @@ step_request() {
                 if [ "$sr_tb" = failed ]; then
                     sr_status=failed
                     sr_reason="$TB_REASON"
-                elif [ "$sr_tb" = keep ]; then
+                elif [ "$sr_tb" = keep ] && [ "$R_SSH" = keep ]; then
                     sr_status=noop
                 fi
                 ;;
@@ -620,10 +691,17 @@ step_request() {
     if [ "$R_WIFI" = set ]; then
         if apply_wifi; then sr_wifi="$WIFI_STATE"; else sr_wifi=failed; fi
     fi
+    if [ "$R_SSH" = add ]; then
+        if apply_ssh_key; then sr_ssh="$SSH_STATE"; else sr_ssh=failed; fi
+        if [ "$sr_ssh" = failed ] && [ "$R_APP" = keep ] && [ "$sr_tb" != failed ]; then
+            sr_status=failed
+            sr_reason=ssh_failed
+        fi
+    fi
     "$BB" rm -rf "$WORK"
     WORK=""
 
-    add_result "$R_ID" "$sr_gen" "$sr_status" "$sr_reason" "$sr_tb" "$sr_wifi" "$sr_rc"
+    add_result "$R_ID" "$sr_gen" "$sr_status" "$sr_reason" "$sr_tb" "$sr_wifi" "$sr_ssh" "$sr_rc"
     flush_result
     finish_request
     log "request ${sr_status} (${sr_reason})"
@@ -651,7 +729,7 @@ step_choose() {
         if [ "$S_COMMITTED" = legacy ] || gen_ok "$S_COMMITTED"; then
             ACT_GEN="$S_COMMITTED"
         else
-            add_result - "$S_COMMITTED" failed committed_missing keep keep
+            add_result - "$S_COMMITTED" failed committed_missing keep keep keep
             ACT_GEN=legacy
         fi
     fi
@@ -720,7 +798,7 @@ do_commit() {
         fi
     done
     "$BB" sync
-    add_result "$dc_trial" "$dc_trial" committed ok keep keep
+    add_result "$dc_trial" "$dc_trial" committed ok keep keep keep
     flush_result
     log "generation committed"
     return 0

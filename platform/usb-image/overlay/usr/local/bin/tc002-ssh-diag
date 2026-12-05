@@ -1,0 +1,74 @@
+#!/bin/sh
+# Writes an SSH diagnostics snapshot to TC002BOOT tc002boot/logs/ssh-diag.txt
+# at about 2 and 6 minutes after boot, so login problems can be read from any
+# computer. Records modes, owners, sizes, key types and fingerprints only, never
+# key material or file contents beyond public key types.
+BB=/usr/local/bin/busybox
+OUT=/tmp/log/ssh-diag.txt
+
+snapshot() {
+    {
+        echo "uptime: $("$BB" cut -d' ' -f1 /proc/uptime)"
+        echo "dropbear pid: $("$BB" cat /tmp/dropbear.pid 2>/dev/null) alive=$(kill -0 "$("$BB" cat /tmp/dropbear.pid 2>/dev/null)" 2>/dev/null && echo yes || echo no)"
+        echo "processes:"; ps | "$BB" grep -E 'dropbear|keysave' | "$BB" grep -v grep
+        echo "modes:"
+        for p in / /etc /etc/dropbear /etc/dropbear/authorized_keys /root /root/.ssh /data /data/tc002 /data/tc002/ssh /data/tc002/ssh/authorized_keys /data/etc /data/etc/dropbear /data/etc/dropbear/authorized_keys /etc/passwd /etc/shells /bin/sh; do
+            "$BB" stat -c '%a %u:%g %s %F %n' "$p" 2>/dev/null || echo "missing $p"
+        done
+        echo "etc/dropbear:"; "$BB" ls -ln /etc/dropbear 2>&1
+        echo "store:"; "$BB" ls -ln /data/tc002/ssh 2>&1
+        echo "authorized_keys types (etc): $("$BB" awk '{print $1}' /etc/dropbear/authorized_keys 2>/dev/null | "$BB" tr '\n' ' ')"
+        echo "authorized_keys types (store): $("$BB" awk '{print $1}' /data/tc002/ssh/authorized_keys 2>/dev/null | "$BB" tr '\n' ' ')"
+        echo "passwd root: $("$BB" awk -F: '$1=="root"{print $1":"$2":"$3":"$4":"$6":"$7}' /etc/passwd 2>/dev/null)"
+        echo "shadow present: $([ -e /etc/shadow ] && echo yes || echo no)"
+        echo "shells: $("$BB" tr '\n' ' ' < /etc/shells 2>/dev/null)"
+        echo "mounts:"; "$BB" awk '$2=="/" || $2=="/etc" || $2 ~ /^\/etc\// || $2=="/root" || $2=="/data" || $2 ~ /^\/data\//' /proc/mounts
+        echo "dropbear log:"; "$BB" tail -n 40 /tmp/log/dropbear.log 2>/dev/null
+    } > "$OUT.tmp" 2>&1
+    "$BB" mv -f "$OUT.tmp" "$OUT"
+}
+
+copy_to_fat() {
+    dev=""
+    for sdir in /sys/block/sd*; do
+        [ -d "$sdir" ] || continue
+        d="${sdir##*/}"
+        for pdir in "$sdir/$d"[1-4]; do
+            [ -d "$pdir" ] || continue
+            pn="${pdir##*/}"
+            for c in "/dev/block/$pn" "/dev/$pn"; do
+                if [ -b "$c" ] && "$BB" blkid "$c" 2>/dev/null | "$BB" grep -q 'LABEL="TC002BOOT"'; then
+                    dev="$c"; break 3
+                fi
+            done
+        done
+    done
+    [ -n "$dev" ] || return 1
+    mnt="$("$BB" awk -v d="$dev" '$1==d && $3=="vfat" {print $2; exit}' /proc/mounts)"
+    priv=""
+    ro=0
+    if [ -z "$mnt" ]; then
+        priv=/tmp/tc002boot-diag
+        "$BB" mkdir -p "$priv"
+        "$BB" mount -t vfat -o rw "$dev" "$priv" 2>/dev/null || return 1
+        mnt="$priv"
+    elif "$BB" awk -v m="$mnt" '$2==m && $4 ~ /(^|,)ro(,|$)/ {f=1} END {exit !f}' /proc/mounts; then
+        "$BB" mount -o remount,rw "$mnt" 2>/dev/null || return 1
+        ro=1
+    fi
+    "$BB" mkdir -p "$mnt/tc002boot/logs"
+    "$BB" cp "$OUT" "$mnt/tc002boot/logs/ssh-diag.txt"
+    "$BB" sync
+    if [ -n "$priv" ]; then
+        "$BB" umount "$priv" 2>/dev/null; "$BB" rmdir "$priv" 2>/dev/null
+    elif [ "$ro" -eq 1 ]; then
+        "$BB" mount -o remount,ro "$mnt" 2>/dev/null
+    fi
+    return 0
+}
+
+"$BB" sleep 120
+snapshot; copy_to_fat
+"$BB" sleep 240
+snapshot; copy_to_fat
+exit 0
