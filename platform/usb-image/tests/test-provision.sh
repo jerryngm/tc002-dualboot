@@ -69,6 +69,13 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
         printf "schema=tc002-provision/2\nid=%s\napp=awtrix\napp_tag=v1.3.0\napp_archive=pkg/%s.tar\napp_archive_sha256=%s\napp_archive_size=%s\napp_files=pkg/%s.files\ntoolbox=keep\n" \
             "$id" "$asha" "$sha" "$asize" "$id" > "$T/boot/provision/request.txt"
     }
+    stage_wifi() { # replace ; appends a Wi-Fi record to the staged request
+        { printf "AWNGWIFI\001"; head -c 31 /dev/zero | tr "\0" "x"; } > "$T/wifi.rec"
+        local wsha; wsha="$(sha256sum "$T/wifi.rec" | cut -d" " -f1)"
+        cp "$T/wifi.rec" "$T/boot/provision/pkg/${wsha:0:32}.wifi"
+        printf "wifi=set\nwifi_replace=%s\nwifi_file=pkg/%s.wifi\nwifi_sha256=%s\nwifi_size=%s\n" \
+            "$1" "${wsha:0:32}" "$wsha" "$(stat -c %s "$T/wifi.rec")" >> "$T/boot/provision/request.txt"
+    }
     st() { sed -n "s/^$1=//p" "$T/data/tc002/apps/state.txt"; }
     res() { cat "$T/boot/provision/result.txt"; }
     ID1=aaaaaaaaaaaaaaaa; ID2=bbbbbbbbbbbbbbbb
@@ -163,6 +170,27 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
     done
     use_archive "$T/release.tar"
     pass "traversal and unlisted entries fail with committed unchanged"
+
+    echo "==> wifi=set on fresh data, then skipped when a credential exists"
+    newenv; stage_req $ID1; stage_wifi 0
+    prov boot
+    W="$T/data/awtrix-ng/network"
+    grep -q "status=staged reason=ok toolbox=keep wifi=set" "$T/boot/provision/result.txt" || fail "wifi set result: $(res)"
+    cmp "$T/wifi.rec" "$W/wifi.cred" || fail "wifi.cred differs from the record"
+    [ "$(stat -c %a "$W/wifi.cred")" = 600 ] && [ "$(stat -c %a "$W")" = 700 ] || fail "wifi modes"
+    [ ! -e "$W/wifi.cred.tmp" ] || fail "wifi tmp left"
+    [ -z "$(ls "$T/boot/provision/pkg")" ] || fail "staged .wifi left on FAT"
+    # accumulate: commit appends and keeps the staging line
+    TC002_PROV_DATA="$T/data" TC002_PROV_BOOT="$T/boot" TC002_PROV_BB=/bin/busybox TC002_PROV_LOGDEV=/dev/null sh "$PROV" commit >/dev/null
+    grep -q "status=staged reason=ok toolbox=keep wifi=set" "$T/boot/provision/result.txt" || fail "staging line lost: $(res)"
+    grep -q "status=committed reason=ok toolbox=keep wifi=keep" "$T/boot/provision/result.txt" || fail "commit line: $(res)"
+    newenv; mkdir -p "$T/data/awtrix-ng/network"; printf "old" > "$T/data/awtrix-ng/network/wifi.cred"
+    stage_req $ID2; stage_wifi 0
+    prov boot
+    grep -q "wifi=skipped" "$T/boot/provision/result.txt" || fail "wifi skipped result: $(res)"
+    [ "$(cat "$T/data/awtrix-ng/network/wifi.cred")" = old ] || fail "existing wifi.cred changed"
+    [ -z "$(ls "$T/boot/provision/pkg")" ] || fail "staged .wifi left on FAT after skip"
+    pass "wifi credential written 0600/0700, kept when present, result.txt accumulates"
 
     echo "ALL TC002-PROVISION TESTS PASSED"
 '

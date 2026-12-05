@@ -11,7 +11,8 @@
 #                           boot actually ran and garbage-collects old generations.
 #
 # Writes only to ext4 TC002DATA and to the FAT provision/ directory. It never
-# writes NOR/mtd and never touches /data/awtrix-ng.
+# writes NOR/mtd and never touches /data/awtrix-ng/release (the only other
+# write there is the optional network/wifi.cred credential).
 #
 # Path/command overrides (all optional, used by the host test):
 #   TC002_PROV_DATA        data root                (boot: /mnt/data, commit: /data)
@@ -60,7 +61,6 @@ CR="$(printf '\r')"
 NL='
 '
 RESULT=""
-FLUSHED=""
 WORK=""
 
 log() {
@@ -117,18 +117,22 @@ put_file() { # dest ; content on stdin. tmp + sync + rename in the same director
     return 1
 }
 
-add_result() { # id gen status reason toolbox [unpack_rc]
+add_result() { # id gen status reason toolbox wifi [unpack_rc]
     ar_rc=""
-    [ -n "${6:-}" ] && ar_rc=" unpack_rc=$6"
-    RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5${ar_rc}${NL}"
+    [ -n "${7:-}" ] && ar_rc=" unpack_rc=$7"
+    RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5 wifi=$6${ar_rc}${NL}"
 }
 
+# Appends the pending lines to result.txt and keeps the last 20 lines.
 flush_result() {
     [ -n "$RESULT" ] || return 0
-    [ "$RESULT" = "$FLUSHED" ] && return 0
     [ -n "$PROV_DIR" ] && [ -d "$PROV_DIR" ] || return 0
-    if printf '%s' "$RESULT" | put_file "$PROV_DIR/result.txt"; then
-        FLUSHED="$RESULT"
+    fr_f="$PROV_DIR/result.txt"
+    if {
+        [ -f "$fr_f" ] && "$BB" cat "$fr_f" 2>/dev/null
+        printf '%s' "$RESULT"
+    } | "$BB" tail -n 20 | put_file "$fr_f"; then
+        RESULT=""
     else
         log "WARN: could not write result.txt"
     fi
@@ -176,6 +180,7 @@ legacy_ok() {
 parse_request() { # file ; sets R_* ; non-zero on any violation
     R_ID=; R_APP=; R_APP_TAG=; R_ARC=; R_ARC_SHA=; R_ARC_SIZE=; R_FILES=
     R_TB=; R_TB_TAG=; R_TB_FILE=; R_TB_SHA=; R_TB_SIZE=
+    R_WIFI=keep; R_WIFI_REPLACE=0; R_WIFI_FILE=; R_WIFI_SHA=; R_WIFI_SIZE=
     pr_size="$("$BB" wc -c < "$1" 2>/dev/null)" || return 1
     [ "${pr_size:-0}" -gt 0 ] && [ "$pr_size" -le 4096 ] || return 1
     SEEN=
@@ -205,6 +210,11 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
             toolbox_file) is_pkg "$val" bin || return 1; R_TB_FILE="$val" ;;
             toolbox_sha256) is_hex "$val" 64 64 || return 1; R_TB_SHA="$val" ;;
             toolbox_size) is_digits "$val" || return 1; R_TB_SIZE="$val" ;;
+            wifi) case "$val" in keep|set) R_WIFI="$val" ;; *) return 1 ;; esac ;;
+            wifi_replace) case "$val" in 0|1) R_WIFI_REPLACE="$val" ;; *) return 1 ;; esac ;;
+            wifi_file) is_pkg "$val" wifi || return 1; R_WIFI_FILE="$val" ;;
+            wifi_sha256) is_hex "$val" 64 64 || return 1; R_WIFI_SHA="$val" ;;
+            wifi_size) is_digits "$val" && [ "$val" -ge 37 ] && [ "$val" -le 120 ] || return 1; R_WIFI_SIZE="$val" ;;
             *) return 1 ;;
         esac
     done < "$1"
@@ -215,6 +225,10 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
     fi
     if [ "$R_TB" = install ]; then
         [ -n "$R_TB_TAG" ] && [ -n "$R_TB_FILE" ] && [ -n "$R_TB_SHA" ] && [ -n "$R_TB_SIZE" ] || return 1
+    fi
+    if [ "$R_WIFI" = set ]; then
+        [ "$R_APP" = awtrix ] || return 1
+        [ -n "$R_WIFI_FILE" ] && [ -n "$R_WIFI_SHA" ] && [ -n "$R_WIFI_SIZE" ] || return 1
     fi
     return 0
 }
@@ -256,6 +270,44 @@ apply_toolbox() { # sets TB_STATE=installed|failed, TB_REASON
         [ -n "$VF_REASON" ] && TB_REASON="$VF_REASON"
     fi
     "$BB" rm -f "$tb_tmp" 2>/dev/null
+    return 1
+}
+
+# --- AWTRIX Wi-Fi credential -----------------------------------------------
+
+# Sets WIFI_STATE=set|skipped|failed. Only ever writes <data>/awtrix-ng/network.
+apply_wifi() {
+    WIFI_STATE=failed
+    wf_src="$PROV_DIR/$R_WIFI_FILE"
+    wf_dir="$DATA/awtrix-ng/network"
+    wf_tmp="$wf_dir/wifi.cred.tmp"
+    verify_file "$wf_src" "$R_WIFI_SIZE" "$R_WIFI_SHA" || return 1
+    printf '\101\127\116\107\127\111\106\111\001' > "$WORK/wifi-magic" 2>/dev/null || return 1
+    "$BB" head -c 9 "$wf_src" > "$WORK/wifi-head" 2>/dev/null || return 1
+    "$BB" cmp -s "$WORK/wifi-magic" "$WORK/wifi-head" || return 1
+    if [ -e "$wf_dir/wifi.cred" ] && [ "$R_WIFI_REPLACE" = 0 ]; then
+        WIFI_STATE=skipped
+        return 0
+    fi
+    if [ -d "$wf_dir" ]; then
+        "$BB" chmod 0700 "$wf_dir" 2>/dev/null || return 1
+    else
+        ( umask 077; "$BB" mkdir -p "$wf_dir" ) 2>/dev/null || return 1
+        "$BB" chmod 0700 "$wf_dir" 2>/dev/null || return 1
+    fi
+    "$BB" chown 0:0 "$wf_dir" 2>/dev/null || true
+    "$BB" rm -f "$wf_tmp" 2>/dev/null
+    if ( umask 077; "$BB" cp "$wf_src" "$wf_tmp" ) 2>/dev/null \
+        && "$BB" chmod 0600 "$wf_tmp" 2>/dev/null \
+        && { "$BB" chown 0:0 "$wf_tmp" 2>/dev/null || true; } \
+        && verify_file "$wf_tmp" "$R_WIFI_SIZE" "$R_WIFI_SHA" \
+        && "$BB" sync \
+        && "$BB" mv -f "$wf_tmp" "$wf_dir/wifi.cred" 2>/dev/null; then
+        "$BB" sync
+        WIFI_STATE=set
+        return 0
+    fi
+    "$BB" rm -f "$wf_tmp" 2>/dev/null
     return 1
 }
 
@@ -471,13 +523,18 @@ step_rollback() {
     S_TRIAL=
     S_ATT=0
     save_state || log "WARN: could not persist rollback"
-    add_result "$rb_gen" "$rb_gen" rolled_back unconfirmed keep
+    add_result "$rb_gen" "$rb_gen" rolled_back unconfirmed keep keep
     log "unconfirmed trial rolled back"
 }
 
 finish_request() { # rename request, drop named packages
     "$BB" mv -f "$PROV_DIR/request.txt" "$PROV_DIR/request.done" 2>/dev/null || log "WARN: could not rename request"
-    for fr_p in "$R_ARC" "$R_FILES" "$R_TB_FILE"; do
+    drop_packages
+}
+
+# Removes the named packages, the secret Wi-Fi record above all, and syncs.
+drop_packages() {
+    for fr_p in "$R_ARC" "$R_FILES" "$R_TB_FILE" "$R_WIFI_FILE"; do
         [ -n "$fr_p" ] && "$BB" rm -f "$PROV_DIR/$fr_p" 2>/dev/null
     done
     "$BB" sync
@@ -491,24 +548,24 @@ step_request() {
     if ! parse_request "$req"; then
         sr_id="-"
         is_id "$R_ID" && sr_id="$R_ID"
-        add_result "$sr_id" - failed bad_request keep
+        add_result "$sr_id" - failed bad_request keep keep
         flush_result
         "$BB" mv -f "$req" "$PROV_DIR/request.rejected" 2>/dev/null
-        "$BB" sync
+        drop_packages
         log "request rejected (bad_request)"
         return 0
     fi
 
     if [ "$R_ID" = "$S_LAST" ]; then
-        add_result "$R_ID" - noop duplicate keep
+        add_result "$R_ID" - noop duplicate keep keep
         flush_result
         "$BB" mv -f "$req" "$PROV_DIR/request.done" 2>/dev/null
-        "$BB" sync
+        drop_packages
         return 0
     fi
 
     if [ -n "$S_TRIAL" ]; then
-        add_result "$R_ID" - failed trial_pending keep
+        add_result "$R_ID" - failed trial_pending keep keep
         flush_result
         log "request left pending: untried trial present"
         return 0
@@ -517,7 +574,7 @@ step_request() {
     # Durable before any other effect so a crash never re-applies the request.
     S_LAST="$R_ID"
     if ! save_state; then
-        add_result "$R_ID" - failed unpack_failed keep
+        add_result "$R_ID" - failed unpack_failed keep keep
         flush_result
         log "WARN: could not record request id; not applying"
         return 0
@@ -527,6 +584,7 @@ step_request() {
     sr_reason=ok
     sr_gen=-
     sr_tb=keep
+    sr_wifi=keep
     sr_rc=
     WORK="$TMPBASE/tc002-prov.$$"
     "$BB" rm -rf "$WORK"
@@ -559,10 +617,13 @@ step_request() {
                 ;;
         esac
     fi
+    if [ "$R_WIFI" = set ]; then
+        if apply_wifi; then sr_wifi="$WIFI_STATE"; else sr_wifi=failed; fi
+    fi
     "$BB" rm -rf "$WORK"
     WORK=""
 
-    add_result "$R_ID" "$sr_gen" "$sr_status" "$sr_reason" "$sr_tb" "$sr_rc"
+    add_result "$R_ID" "$sr_gen" "$sr_status" "$sr_reason" "$sr_tb" "$sr_wifi" "$sr_rc"
     flush_result
     finish_request
     log "request ${sr_status} (${sr_reason})"
@@ -590,7 +651,7 @@ step_choose() {
         if [ "$S_COMMITTED" = legacy ] || gen_ok "$S_COMMITTED"; then
             ACT_GEN="$S_COMMITTED"
         else
-            add_result - "$S_COMMITTED" failed committed_missing keep
+            add_result - "$S_COMMITTED" failed committed_missing keep keep
             ACT_GEN=legacy
         fi
     fi
@@ -659,7 +720,7 @@ do_commit() {
         fi
     done
     "$BB" sync
-    add_result "$dc_trial" "$dc_trial" committed ok keep
+    add_result "$dc_trial" "$dc_trial" committed ok keep keep
     flush_result
     log "generation committed"
     return 0
