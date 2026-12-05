@@ -199,15 +199,16 @@ docker run --rm \
         chmod 0755 "$WORK/initrd/bin/mke2fs"
         cp -a /opt/armv7/mke2fs-libs/. "$WORK/initrd/lib/"
 
-        # Bundle ARMv7 unsquashfs (libs share /lib with mke2fs; same musl loader)
-        cp /opt/armv7/unsquashfs "$WORK/initrd/bin/unsquashfs"
-        chmod 0755 "$WORK/initrd/bin/unsquashfs"
-        cp -a /opt/armv7/unsquashfs-libs/. "$WORK/initrd/lib/"
+        # The provisioner extracts a ustar archive with the initrd busybox tar applet
+        if ! grep -qx tar /opt/armv7/busybox-applets.txt; then
+            echo "ERROR: initrd busybox lacks the tar applet" >&2
+            exit 1
+        fi
 
         # Provisioning helper + capability marker read by the host stager
         cp /src/initramfs/tc002-provision "$WORK/initrd/bin/tc002-provision"
         chmod 0755 "$WORK/initrd/bin/tc002-provision"
-        printf "tc002-provision/1\n" > "$WORK/initrd/etc/tc002-provision"
+        printf "tc002-provision/2\n" > "$WORK/initrd/etc/tc002-provision"
         chmod 0644 "$WORK/initrd/etc/tc002-provision"
 
         (

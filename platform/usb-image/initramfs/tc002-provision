@@ -1,5 +1,5 @@
 #!/bin/sh
-# tc002-provision/1 device side (busybox ash, no bash-isms).
+# tc002-provision/2 device side (busybox ash, no bash-isms).
 #
 #   tc002-provision boot    initramfs, after TC002DATA is verified and mounted.
 #                           Applies a pending FAT request, rolls back an
@@ -19,7 +19,6 @@
 #   TC002_PROV_BOOT        FAT tc002boot directory  (boot: /mnt/usb1/tc002boot, commit: none)
 #   TC002_PROV_BB          busybox                  (/usr/local/bin/busybox, else /bin/busybox)
 #   TC002_PROV_PET         watchdog pet command     (/bin/tc002-ramlog-tool --pet-wdt)
-#   TC002_PROV_UNSQUASHFS  unsquashfs command       (/bin/unsquashfs)
 #   TC002_PROV_CMDLINE     kernel command line      (/proc/cmdline)
 #   TC002_PROV_TMP         scratch directory        (/tmp)
 #   TC002_PROV_LOGDEV      log device               (/dev/kmsg)
@@ -46,7 +45,6 @@ DATA="${TC002_PROV_DATA:-$D_DATA}"
 ROOTPFX="${TC002_PROV_ROOTPFX:-/data}"
 BOOT="${TC002_PROV_BOOT-$D_BOOT}"
 PET="${TC002_PROV_PET-/bin/tc002-ramlog-tool --pet-wdt}"
-UNSQ="${TC002_PROV_UNSQUASHFS:-/bin/unsquashfs}"
 CMDLINE="${TC002_PROV_CMDLINE:-/proc/cmdline}"
 TMPBASE="${TC002_PROV_TMP:-/tmp}"
 LOGDEV="${TC002_PROV_LOGDEV:-/dev/kmsg}"
@@ -119,8 +117,10 @@ put_file() { # dest ; content on stdin. tmp + sync + rename in the same director
     return 1
 }
 
-add_result() { # id gen status reason toolbox
-    RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5${NL}"
+add_result() { # id gen status reason toolbox [unpack_rc]
+    ar_rc=""
+    [ -n "${6:-}" ] && ar_rc=" unpack_rc=$6"
+    RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5${ar_rc}${NL}"
 }
 
 flush_result() {
@@ -174,7 +174,7 @@ legacy_ok() {
 # --- request parsing -------------------------------------------------------
 
 parse_request() { # file ; sets R_* ; non-zero on any violation
-    R_ID=; R_APP=; R_APP_TAG=; R_IMG=; R_IMG_SHA=; R_IMG_SIZE=; R_FILES=
+    R_ID=; R_APP=; R_APP_TAG=; R_ARC=; R_ARC_SHA=; R_ARC_SIZE=; R_FILES=
     R_TB=; R_TB_TAG=; R_TB_FILE=; R_TB_SHA=; R_TB_SIZE=
     pr_size="$("$BB" wc -c < "$1" 2>/dev/null)" || return 1
     [ "${pr_size:-0}" -gt 0 ] && [ "$pr_size" -le 4096 ] || return 1
@@ -192,13 +192,13 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
         case "$SEEN" in *" $key "*) return 1 ;; esac
         SEEN="$SEEN $key "
         case "$key" in
-            schema) [ "$val" = "tc002-provision/1" ] || return 1 ;;
+            schema) [ "$val" = "tc002-provision/2" ] || return 1 ;;
             id) is_id "$val" || return 1; R_ID="$val" ;;
             app) case "$val" in keep|awtrix|atomicstack) R_APP="$val" ;; *) return 1 ;; esac ;;
             app_tag) is_tag "$val" || return 1; R_APP_TAG="$val" ;;
-            app_image) is_pkg "$val" img || return 1; R_IMG="$val" ;;
-            app_image_sha256) is_hex "$val" 64 64 || return 1; R_IMG_SHA="$val" ;;
-            app_image_size) is_digits "$val" || return 1; R_IMG_SIZE="$val" ;;
+            app_archive) is_pkg "$val" tar || return 1; R_ARC="$val" ;;
+            app_archive_sha256) is_hex "$val" 64 64 || return 1; R_ARC_SHA="$val" ;;
+            app_archive_size) is_digits "$val" || return 1; R_ARC_SIZE="$val" ;;
             app_files) is_pkg "$val" files || return 1; R_FILES="$val" ;;
             toolbox) case "$val" in keep|install) R_TB="$val" ;; *) return 1 ;; esac ;;
             toolbox_tag) is_tag "$val" || return 1; R_TB_TAG="$val" ;;
@@ -211,7 +211,7 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
     [ "$first" = 0 ] || return 1
     [ -n "$R_ID" ] && [ -n "$R_APP" ] && [ -n "$R_TB" ] || return 1
     if [ "$R_APP" = awtrix ]; then
-        [ -n "$R_APP_TAG" ] && [ -n "$R_IMG" ] && [ -n "$R_IMG_SHA" ] && [ -n "$R_IMG_SIZE" ] && [ -n "$R_FILES" ] || return 1
+        [ -n "$R_APP_TAG" ] && [ -n "$R_ARC" ] && [ -n "$R_ARC_SHA" ] && [ -n "$R_ARC_SIZE" ] && [ -n "$R_FILES" ] || return 1
     fi
     if [ "$R_TB" = install ]; then
         [ -n "$R_TB_TAG" ] && [ -n "$R_TB_FILE" ] && [ -n "$R_TB_SHA" ] && [ -n "$R_TB_SIZE" ] || return 1
@@ -296,7 +296,7 @@ verify_tree() { # runtime-dir
     [ -z "$vt_odd" ] || return 1
 
     ( cd "$vt_rt" && "$BB" find . -type f ) 2>/dev/null | "$BB" sed 's|^\./||' | "$BB" sort > "$WORK/actual" || return 1
-    { "$BB" awk '{ print $4 }' "$WORK/list"; echo manifest.json; } | "$BB" sort -u > "$WORK/expected"
+    "$BB" awk '{ print $4 }' "$WORK/list" | "$BB" sort -u > "$WORK/expected"
 
     "$BB" awk 'NR == FNR { e[$0] = 1; next } !($0 in e) { x = 1 } END { exit x }' \
         "$WORK/expected" "$WORK/actual" || return 1
@@ -319,10 +319,34 @@ verify_tree() { # runtime-dir
     return 0
 }
 
-# Returns 0 ok, 1 failed, 2 timed out.
-run_unsquashfs() { # image dest
+# Rejects archives whose member names are not exactly listed files or their
+# parent directories (absolute paths, "..", extras). Runs before extraction.
+check_members() { # archive
+    "$BB" tar -t -f "$1" 2>/dev/null > "$WORK/members" || return 1
+    "$BB" awk '
+        NR == FNR {
+            n = split($4, p, "/")
+            path = ""
+            for (i = 1; i <= n; i++) {
+                path = (i == 1) ? p[i] : path "/" p[i]
+                ok[path] = 1
+            }
+            next
+        }
+        {
+            m = $0
+            if (m ~ /\/$/) m = substr(m, 1, length(m) - 1)
+            if (!(m in ok)) { bad = 1; exit }
+        }
+        END { exit bad }
+    ' "$WORK/list" "$WORK/members"
+}
+
+# Returns 0 ok, 1 failed, 2 timed out. Sets RUN_RC to the extractor exit status.
+run_unpack() { # archive dest
+    RUN_RC=
     pet
-    $UNSQ -n -p 1 -d "$2" "$1" >/dev/null 2>&1 &
+    "$BB" tar -x -f "$1" -C "$2" >/dev/null 2>&1 &
     ru_pid=$!
     ru_t=0
     while kill -0 "$ru_pid" 2>/dev/null; do
@@ -338,6 +362,8 @@ run_unsquashfs() { # image dest
         fi
     done
     wait "$ru_pid"
+    RUN_RC=$?
+    return "$RUN_RC"
 }
 
 free_kb() {
@@ -349,7 +375,8 @@ apply_app() {
     gens="$APPS/gens"
     part="$gens/$R_ID.partial"
     final="$gens/$R_ID"
-    img="$PROV_DIR/$R_IMG"
+    archive="$PROV_DIR/$R_ARC"
+    APP_RC=
 
     "$BB" mkdir -p "$gens" 2>/dev/null || { APP_REASON=unpack_failed; return 1; }
     for ap_p in "$gens"/*.partial; do
@@ -360,11 +387,11 @@ apply_app() {
         APP_REASON=bad_request
         return 1
     fi
-    if ! verify_file "$img" "$R_IMG_SIZE" "$R_IMG_SHA"; then
+    if ! verify_file "$archive" "$R_ARC_SIZE" "$R_ARC_SHA"; then
         APP_REASON="$VF_REASON"
         return 1
     fi
-    ap_need=$(( (2 * R_IMG_SIZE + 8388608) / 1024 ))
+    ap_need=$(( (R_ARC_SIZE + 8388608 + 1023) / 1024 ))
     ap_free="$(free_kb "$DATA")"
     case "$ap_free" in ''|*[!0123456789]*) ap_free=0 ;; esac
     if [ "$ap_free" -lt "$ap_need" ]; then
@@ -376,8 +403,13 @@ apply_app() {
         return 1
     fi
 
-    "$BB" mkdir -p "$part" 2>/dev/null || { APP_REASON=unpack_failed; return 1; }
-    run_unsquashfs "$img" "$part/runtime"
+    if ! check_members "$archive"; then
+        APP_REASON=unexpected_entry
+        return 1
+    fi
+
+    "$BB" mkdir -p "$part/runtime" 2>/dev/null || { APP_REASON=unpack_failed; return 1; }
+    run_unpack "$archive" "$part/runtime"
     ap_rc=$?
     if [ "$ap_rc" -eq 2 ]; then
         APP_REASON=unpack_timeout
@@ -385,6 +417,7 @@ apply_app() {
         return 1
     elif [ "$ap_rc" -ne 0 ] || [ ! -d "$part/runtime" ]; then
         APP_REASON=unpack_failed
+        APP_RC="$ap_rc"
         "$BB" rm -rf "$part"
         return 1
     fi
@@ -444,7 +477,7 @@ step_rollback() {
 
 finish_request() { # rename request, drop named packages
     "$BB" mv -f "$PROV_DIR/request.txt" "$PROV_DIR/request.done" 2>/dev/null || log "WARN: could not rename request"
-    for fr_p in "$R_IMG" "$R_FILES" "$R_TB_FILE"; do
+    for fr_p in "$R_ARC" "$R_FILES" "$R_TB_FILE"; do
         [ -n "$fr_p" ] && "$BB" rm -f "$PROV_DIR/$fr_p" 2>/dev/null
     done
     "$BB" sync
@@ -494,6 +527,7 @@ step_request() {
     sr_reason=ok
     sr_gen=-
     sr_tb=keep
+    sr_rc=
     WORK="$TMPBASE/tc002-prov.$$"
     "$BB" rm -rf "$WORK"
     "$BB" mkdir -p "$WORK" 2>/dev/null
@@ -512,6 +546,7 @@ step_request() {
                 else
                     sr_status=failed
                     sr_reason="$APP_REASON"
+                    [ "$APP_REASON" = unpack_failed ] && sr_rc="$APP_RC"
                 fi
                 ;;
             keep)
@@ -527,7 +562,7 @@ step_request() {
     "$BB" rm -rf "$WORK"
     WORK=""
 
-    add_result "$R_ID" "$sr_gen" "$sr_status" "$sr_reason" "$sr_tb"
+    add_result "$R_ID" "$sr_gen" "$sr_status" "$sr_reason" "$sr_tb" "$sr_rc"
     flush_result
     finish_request
     log "request ${sr_status} (${sr_reason})"

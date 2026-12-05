@@ -2,8 +2,8 @@
 # Stage 1: ARMv7 musl runtime tools (busybox-static, mke2fs + libs, dropbear + libs)
 FROM --platform=linux/arm/v7 alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS armv7-tools
 
-RUN apk add --no-cache busybox-static e2fsprogs dropbear squashfs-tools \
-    && mkdir -p /opt/armv7/mke2fs-libs /opt/armv7/dropbear /opt/armv7/unsquashfs-libs \
+RUN apk add --no-cache busybox-static e2fsprogs dropbear \
+    && mkdir -p /opt/armv7/mke2fs-libs /opt/armv7/dropbear \
     && cp /bin/busybox.static /opt/armv7/busybox \
     && chmod 0755 /opt/armv7/busybox \
     && /bin/busybox.static --list | grep -v '^nandwrite$' > /opt/armv7/busybox-applets.txt \
@@ -11,11 +11,6 @@ RUN apk add --no-cache busybox-static e2fsprogs dropbear squashfs-tools \
     && cp -L /lib/ld-musl-armhf.so.1 /opt/armv7/mke2fs-libs/ld-musl-armhf.so.1 \
     && for lib in $(ldd /sbin/mke2fs | awk '/=>/ {print $3}'); do \
          cp -L "$lib" /opt/armv7/mke2fs-libs/; \
-       done \
-    && cp /usr/bin/unsquashfs /opt/armv7/unsquashfs \
-    && cp -L /lib/ld-musl-armhf.so.1 /opt/armv7/unsquashfs-libs/ld-musl-armhf.so.1 \
-    && for lib in $(ldd /usr/bin/unsquashfs | awk '/=>/ {print $3}'); do \
-         cp -L "$lib" /opt/armv7/unsquashfs-libs/; \
        done \
     && cp /usr/sbin/dropbear /opt/armv7/dropbear/dropbear.bin \
     && cp -L /lib/ld-musl-armhf.so.1 /opt/armv7/dropbear/ld-musl-armhf.so.1 \

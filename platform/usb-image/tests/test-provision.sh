@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Host test of initramfs/tc002-provision (core cases) in a Debian container with a
-# synthetic SquashFS. No device, loop mounts or privileges are needed.
+# synthetic ustar archive. No device, loop mounts or privileges are needed.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 USB_IMG_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -18,7 +18,7 @@ bash -n "${USB_IMG_DIR}/build-usb-image.sh"
 docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail -c '
     apt-get update -qq >/dev/null
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-        squashfs-tools busybox-static >/dev/null
+        busybox-static tar >/dev/null
 
     pass() { echo "  [PASS] $*"; }
     fail() { echo "  [FAIL] $*" >&2; exit 1; }
@@ -27,20 +27,26 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
     PROV=/src/initramfs/tc002-provision
     rm -rf "$T"; mkdir -p "$T"
 
-    # Synthetic AWTRIX release: 3 runtime files, withheld items, root manifest.json.
+    # Synthetic AWTRIX release as a ustar archive plus its file list.
     SRC="$T/src"
     mkdir -p "$SRC/bin" "$SRC/share/mcu" "$SRC/web"
     printf "#!/bin/sh\nexit 0\n" > "$SRC/bin/awtrix-tc002d"; chmod 755 "$SRC/bin/awtrix-tc002d"
     printf "flash" > "$SRC/bin/awtrix-tc002-flash"; chmod 755 "$SRC/bin/awtrix-tc002-flash"
     printf "mcu-blob" > "$SRC/share/mcu/fw.bin"; chmod 644 "$SRC/share/mcu/fw.bin"
     printf "<html/>" > "$SRC/web/index.html"; chmod 644 "$SRC/web/index.html"
-    printf "{}" > "$SRC/manifest.json"; chmod 644 "$SRC/manifest.json"
-    mksquashfs "$SRC" "$T/release.img" -comp xz -b 131072 -noappend -all-root >/dev/null
-    IMG_SHA="$(sha256sum "$T/release.img" | cut -d" " -f1)"
-    IMG_SIZE="$(stat -c %s "$T/release.img")"
+    ( cd "$SRC" && find . -mindepth 1 | sed "s|^\./||" | sort | tar --format=ustar --owner=0 --group=0 --numeric-owner --no-recursion -cf "$T/release.tar" -T - )
     ( cd "$SRC" && for f in bin/awtrix-tc002d bin/awtrix-tc002-flash share/mcu/fw.bin web/index.html; do
         echo "$(sha256sum "$f" | cut -d" " -f1) $(stat -c %s "$f") $(stat -c %a "$f") $f"
       done ) > "$T/files.list"
+    # Hostile archives: path traversal and an unlisted extra file.
+    mkdir -p "$T/evil/sub"
+    printf x > "$T/evil/evil"
+    ( cd "$SRC" && tar --format=ustar --owner=0 --group=0 -cf "$T/traversal.tar" bin web share \
+        --transform="s|^web/index.html|../evil|" )
+    cp "$T/release.tar" "$T/extra.tar"
+    ( cd "$T/evil" && tar --format=ustar --owner=0 --group=0 -rf "$T/extra.tar" evil )
+    ARC="$T/release.tar"
+    use_archive() { ARC="$1"; }
 
     # Fresh environment: data root, FAT dir, and env overrides.
     newenv() {
@@ -50,16 +56,18 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
     }
     prov() {
         TC002_PROV_DATA="$T/data" TC002_PROV_BOOT="$T/boot" TC002_PROV_BB=/bin/busybox \
-        TC002_PROV_PET=true TC002_PROV_UNSQUASHFS=unsquashfs TC002_PROV_CMDLINE="$T/cmdline" \
+        TC002_PROV_PET=true TC002_PROV_CMDLINE="$T/cmdline" \
         TC002_PROV_TMP="$T" TC002_PROV_LOGDEV=/dev/null TC002_PROV_ROOTPFX=/data \
         sh "$PROV" "$@" >/dev/null
     }
     stage_req() { # id [sha]
-        local id="$1" sha="${2:-$IMG_SHA}"
-        cp "$T/release.img" "$T/boot/provision/pkg/${IMG_SHA}.img"
+        local id="$1" asha asize sha
+        asha="$(sha256sum "$ARC" | cut -d" " -f1)"; asize="$(stat -c %s "$ARC")"
+        sha="${2:-$asha}"
+        cp "$ARC" "$T/boot/provision/pkg/${asha}.tar"
         cp "$T/files.list" "$T/boot/provision/pkg/${id}.files"
-        printf "schema=tc002-provision/1\nid=%s\napp=awtrix\napp_tag=v1.3.0\napp_image=pkg/%s.img\napp_image_sha256=%s\napp_image_size=%s\napp_files=pkg/%s.files\ntoolbox=keep\n" \
-            "$id" "$IMG_SHA" "$sha" "$IMG_SIZE" "$id" > "$T/boot/provision/request.txt"
+        printf "schema=tc002-provision/2\nid=%s\napp=awtrix\napp_tag=v1.3.0\napp_archive=pkg/%s.tar\napp_archive_sha256=%s\napp_archive_size=%s\napp_files=pkg/%s.files\ntoolbox=keep\n" \
+            "$id" "$asha" "$sha" "$asize" "$id" > "$T/boot/provision/request.txt"
     }
     st() { sed -n "s/^$1=//p" "$T/data/tc002/apps/state.txt"; }
     res() { cat "$T/boot/provision/result.txt"; }
@@ -101,7 +109,6 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
     [ "$(st last_request)" = $ID1 ] || fail "last_request"
     [ "$(cat "$G/app")" = awtrix ] || fail "app marker"
     [ -x "$G/runtime/bin/awtrix-tc002d" ] || fail "daemon missing"
-    [ -f "$G/runtime/manifest.json" ] || fail "root manifest missing"
     [ ! -e "$G/runtime/share/mcu" ] && [ -f "$G/withheld/share/mcu/fw.bin" ] || fail "mcu not withheld"
     [ ! -e "$G/runtime/bin/awtrix-tc002-flash" ] && [ -f "$G/withheld/bin/awtrix-tc002-flash" ] || fail "flasher not withheld"
     grep -qx "gen=$ID1" "$T/data/tc002/apps/boot-active" || fail "boot-active gen"
@@ -144,6 +151,18 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
     [ "$(st committed)" = legacy ] && [ "$(st trial)" = "" ] || fail "state changed on digest mismatch"
     [ ! -e "$T/data/tc002/apps/gens/$ID1" ] && [ ! -e "$T/data/tc002/apps/gens/$ID1.partial" ] || fail "generation left behind"
     pass "digest mismatch fails and committed is unchanged"
+
+    echo "==> hostile archives are rejected before extraction"
+    for bad in traversal.tar extra.tar; do
+        newenv; use_archive "$T/$bad"; stage_req $ID1
+        prov boot
+        grep -q "status=failed reason=unexpected_entry" "$T/boot/provision/result.txt" || fail "$bad result: $(res)"
+        [ "$(st committed)" = legacy ] && [ "$(st trial)" = "" ] || fail "$bad changed state"
+        [ ! -e "$T/data/tc002/apps/gens/$ID1" ] && [ ! -e "$T/data/tc002/apps/gens/$ID1.partial" ] || fail "$bad left a generation"
+        [ ! -e "$T/data/tc002/evil" ] && [ ! -e "$T/data/tc002/apps/evil" ] && [ ! -e "$T/data/tc002/apps/gens/evil" ] || fail "$bad extracted outside"
+    done
+    use_archive "$T/release.tar"
+    pass "traversal and unlisted entries fail with committed unchanged"
 
     echo "ALL TC002-PROVISION TESTS PASSED"
 '
