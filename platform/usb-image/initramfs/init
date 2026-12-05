@@ -293,6 +293,11 @@ done
 "$BB" chown 0:0 "$SSH_STORE"/* 2>/dev/null || true
 "$BB" chmod 0600 "$SSH_STORE"/* 2>/dev/null || true
 "$BB" chmod 0755 /mnt/ovl /mnt/ovl/etc 2>/dev/null || true
+# Dropbear needs a root account entry; the stock rootfs ships no passwd/group
+# and stock services can leave an empty /etc/passwd behind.
+printf 'root:x:0:0:root:/root:/bin/sh\n' > /mnt/ovl/etc/passwd
+printf 'root:x:0:\n' > /mnt/ovl/etc/group
+"$BB" chmod 0644 /mnt/ovl/etc/passwd /mnt/ovl/etc/group 2>/dev/null || true
 "$BB" rm -rf /mnt/ovl/etc/dropbear
 ( umask 077; "$BB" mkdir -p /mnt/ovl/etc/dropbear ) 2>/dev/null || true
 "$BB" chmod 0700 /mnt/ovl/etc/dropbear 2>/dev/null || true
