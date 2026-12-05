@@ -1,12 +1,13 @@
 // Package packages resolves and verifies optional runtime packages that the
-// guided installer can stage onto the USB drive.
+// guided installer can stage onto the USB drive or the stock data partition.
 //
 // awtrix.go handles the AWTRIX NG TC002 USB ZIP. The ZIP is treated as data:
 // member count and expansion are bounded, escaping paths and special files are
-// rejected, the nested SquashFS image is verified against bundle/manifest.json,
-// and the host-side ZIP members are verified against their manifest entries.
-// Runtime files listed in manifest "files" live inside release.img; their
-// hashes are verified by the image digest, not extracted here.
+// rejected, every ZIP member must be listed in browser-manifest.json with a
+// matching size, SHA-256 and mode, and the nested SquashFS image is verified
+// against bundle/manifest.json. Runtime files listed in bundle/manifest.json
+// "files" live inside release.img and are covered by the image digest here;
+// they are verified individually when the image is unpacked (phase 2).
 package packages
 
 import (
@@ -19,69 +20,59 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"path"
 	"strings"
 	"time"
 )
 
 var (
-	// ErrUnsupportedFormat: the release has no unique TC002 USB ZIP asset.
-	ErrUnsupportedFormat = errors.New("awtrix: release does not contain a unique TC002 USB ZIP")
+	// ErrUnsupportedFormat: the release has no unique TC002 USB ZIP asset or
+	// its manifests use an unknown schema or target.
+	ErrUnsupportedFormat = errors.New("release does not contain a supported TC002 USB package")
 	// ErrDraftOrPrerelease: the resolved release is a draft or prerelease.
-	ErrDraftOrPrerelease = errors.New("awtrix: release is a draft or prerelease")
-	// ErrDigestMismatch: downloaded asset size or SHA-256 differs from the pin.
-	ErrDigestMismatch = errors.New("awtrix: asset digest mismatch")
-	// ErrPathEscape: a ZIP member path is absolute or contains "..".
-	ErrPathEscape = errors.New("awtrix: ZIP member path escapes target directory")
-	// ErrSpecialFile: a ZIP member is neither a regular file nor a directory.
-	ErrSpecialFile = errors.New("awtrix: ZIP member is not a regular file or directory")
-	// ErrManifestMismatch: a member's size, hash or mode differs from the manifest.
-	ErrManifestMismatch = errors.New("awtrix: member does not match manifest")
-	// ErrBoundExceeded: the ZIP exceeds size, member-count or expansion bounds.
-	ErrBoundExceeded = errors.New("awtrix: expansion bound exceeded")
+	ErrDraftOrPrerelease = errors.New("release is a draft or prerelease")
+	// ErrDigestMismatch: downloaded data differs from the published or reviewed digest.
+	ErrDigestMismatch = errors.New("asset digest mismatch")
+	// ErrPathEscape: an archive member path is absolute or escapes its root.
+	ErrPathEscape = errors.New("archive member path escapes target directory")
+	// ErrSpecialFile: an archive member is neither a regular file nor a directory.
+	ErrSpecialFile = errors.New("archive member is not a regular file or directory")
+	// ErrManifestMismatch: a member's size, hash or mode differs from the manifest,
+	// or the package identity does not match the release.
+	ErrManifestMismatch = errors.New("package does not match its manifest")
+	// ErrBoundExceeded: size, member-count or expansion bounds were exceeded.
+	ErrBoundExceeded = errors.New("archive bound exceeded")
 )
 
-// Pinned v1.3.0 identity, verified offline against the published asset.
 const (
-	AwtrixTag          = "v1.3.0"
-	AwtrixCommit       = "8137cee22bc1"
-	AwtrixAssetName    = "usb-awtrix-ng-tc002.zip"
-	AwtrixAssetSize    = 4276279
-	AwtrixAssetSHA256  = "8c61d839fc88135aceff51ef13b8f47bbfa068173598524dca4dc2d965a0c420"
-	awtrixReleaseAPI   = "https://api.github.com/repos/Blueforcer/awtrix-ng/releases/tags/" + AwtrixTag
-	maxReleaseJSON     = 1 << 20
-	MaxZipSize         = 8 << 20
-	MaxMembers         = 64
-	MaxTotalExpansion  = 64 << 20
-	manifestMemberName = "bundle/manifest.json"
-	imageMemberName    = "bundle/release.img"
+	AwtrixRepo          = "Blueforcer/awtrix-ng"
+	AwtrixTarget        = "awtrix-ng:tc002"
+	MaxZipSize          = 32 << 20
+	MaxMembers          = 64
+	MaxTotalExpansion   = 64 << 20
+	maxManifestSize     = 256 << 10
+	browserManifestName = "browser-manifest.json"
+	manifestMemberName  = "bundle/manifest.json"
+	imageMemberName     = "bundle/release.img"
 )
 
-type githubRelease struct {
-	TagName    string        `json:"tag_name"`
-	Draft      bool          `json:"draft"`
-	Prerelease bool          `json:"prerelease"`
-	Assets     []githubAsset `json:"assets"`
-}
-
-type githubAsset struct {
-	ID          int64  `json:"id"`
-	Name        string `json:"name"`
-	Size        int64  `json:"size"`
-	DownloadURL string `json:"browser_download_url"`
+// reviewedAwtrix lists releases whose USB profile was qualified by this
+// project. Other releases resolve and verify, but are reported unreviewed so
+// the plan can require requalification (phase 2: OTG role access, MCU update).
+var reviewedAwtrix = map[string]string{
+	"1.3.0": "8c61d839fc88135aceff51ef13b8f47bbfa068173598524dca4dc2d965a0c420",
 }
 
 // AwtrixPackage is a resolved, verified AWTRIX NG USB release.
 type AwtrixPackage struct {
-	Tag          string
-	AssetID      int64
-	AssetName    string
-	Size         int64
-	SHA256       string
-	Manifest     AwtrixManifest
-	Data         []byte `json:"-"`
-	DownloadedAt time.Time
+	Artifact     Artifact       `json:"artifact"`
+	Version      string         `json:"version"`
+	Commit       string         `json:"commit"`
+	Release      string         `json:"release"`
+	Reviewed     bool           `json:"reviewed"`
+	Manifest     AwtrixManifest `json:"-"`
+	Data         []byte         `json:"-"`
+	DownloadedAt time.Time      `json:"downloadedAt"`
 }
 
 // AwtrixManifest is bundle/manifest.json (schema 3).
@@ -94,6 +85,19 @@ type AwtrixManifest struct {
 	Image         ImageRef  `json:"image"`
 	Files         []FileRef `json:"files"`
 	HostOnly      []FileRef `json:"hostOnly"`
+}
+
+// browserManifest is the top-level browser-manifest.json (schema 2). Its
+// "files" list covers every ZIP member.
+type browserManifest struct {
+	SchemaVersion int       `json:"schemaVersion"`
+	Target        string    `json:"target"`
+	Version       string    `json:"version"`
+	Release       string    `json:"release"`
+	Commit        string    `json:"commit"`
+	Dirty         bool      `json:"dirty"`
+	Image         FileRef   `json:"image"`
+	Files         []FileRef `json:"files"`
 }
 
 // ImageRef describes the nested SquashFS image.
@@ -110,99 +114,189 @@ type FileRef struct {
 	Mode   string `json:"mode"`
 }
 
-// Doer is the HTTP client surface used for resolution; tests inject fakes.
-type Doer interface {
-	Do(req *http.Request) (*http.Response, error)
-}
-
-// DefaultDoer is used when ResolveAwtrix is given a nil client.
-var DefaultDoer Doer = &http.Client{Timeout: 2 * time.Minute}
-
-// ResolveAwtrix fetches the pinned release metadata, requires a non-draft,
-// non-prerelease release with exactly one TC002 USB ZIP, downloads it with a
-// size bound, checks size and SHA-256 against the pin, then verifies contents.
-// It performs no device writes.
-func ResolveAwtrix(ctx context.Context, client Doer) (*AwtrixPackage, error) {
-	if client == nil {
-		client = DefaultDoer
-	}
-	body, err := httpGet(ctx, client, awtrixReleaseAPI, maxReleaseJSON)
+// ResolveAwtrixRelease reads release metadata and selects the unique TC002 USB
+// ZIP without downloading it. tag "" selects the latest stable release.
+func ResolveAwtrixRelease(ctx context.Context, client Doer, tag string) (Artifact, error) {
+	rel, err := fetchRelease(ctx, client, AwtrixRepo, tag)
 	if err != nil {
-		return nil, fmt.Errorf("fetch release metadata: %w", err)
-	}
-	var rel githubRelease
-	if err := json.Unmarshal(body, &rel); err != nil {
-		return nil, fmt.Errorf("parse release metadata: %w", err)
-	}
-	if rel.Draft || rel.Prerelease {
-		return nil, ErrDraftOrPrerelease
-	}
-	if normalizeTag(rel.TagName) != normalizeTag(AwtrixTag) {
-		return nil, fmt.Errorf("awtrix: release tag %q does not match %q", rel.TagName, AwtrixTag)
+		return Artifact{}, err
 	}
 	var matches []githubAsset
 	for _, a := range rel.Assets {
-		lower := strings.ToLower(a.Name)
-		if strings.HasSuffix(lower, ".zip") && strings.Contains(lower, "tc002") {
+		n := strings.ToLower(a.Name)
+		if strings.HasPrefix(n, "usb-") && strings.HasSuffix(n, ".zip") && strings.Contains(n, "tc002") {
 			matches = append(matches, a)
 		}
 	}
-	if len(matches) != 1 || matches[0].Name != AwtrixAssetName {
-		return nil, ErrUnsupportedFormat
+	if len(matches) != 1 {
+		return Artifact{}, fmt.Errorf("%w: %s has %d TC002 USB ZIP assets", ErrUnsupportedFormat, rel.TagName, len(matches))
 	}
-	asset := matches[0]
-	if asset.Size != AwtrixAssetSize {
-		return nil, fmt.Errorf("%w: listed size %d, pinned %d", ErrDigestMismatch, asset.Size, AwtrixAssetSize)
-	}
-	if !strings.HasPrefix(asset.DownloadURL, "https://github.com/Blueforcer/awtrix-ng/releases/download/") {
-		return nil, fmt.Errorf("awtrix: unexpected download URL %q", asset.DownloadURL)
-	}
-	data, err := httpGet(ctx, client, asset.DownloadURL, MaxZipSize)
+	art, err := assetArtifact(AwtrixRepo, rel, matches[0], MaxZipSize)
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", asset.Name, err)
+		return Artifact{}, err
 	}
-	pkg, err := VerifyAwtrixZip(data)
-	if err != nil {
-		return nil, err
+	if want, ok := reviewedAwtrix[normalizeTag(rel.TagName)]; ok && want != art.SHA256 {
+		return Artifact{}, fmt.Errorf("%w: %s published digest %s differs from reviewed %s", ErrDigestMismatch, rel.TagName, art.SHA256, want)
 	}
-	pkg.AssetID = asset.ID
-	pkg.DownloadedAt = time.Now().UTC()
-	return pkg, nil
+	return art, nil
 }
 
-// VerifyAwtrixZip checks a downloaded ZIP against the pinned size and SHA-256,
-// then verifies its structure and manifest. Use it for offline/cached ZIPs.
-func VerifyAwtrixZip(data []byte) (*AwtrixPackage, error) {
-	if int64(len(data)) != AwtrixAssetSize {
-		return nil, fmt.Errorf("%w: size %d, pinned %d", ErrDigestMismatch, len(data), AwtrixAssetSize)
-	}
-	digest := sha256Hex(data)
-	if digest != AwtrixAssetSHA256 {
-		return nil, fmt.Errorf("%w: sha256 %s, pinned %s", ErrDigestMismatch, digest, AwtrixAssetSHA256)
-	}
-	m, err := verifyAwtrixContents(data)
+// FetchAwtrix downloads a resolved artifact and verifies it. It performs no
+// device writes.
+func FetchAwtrix(ctx context.Context, client Doer, art Artifact) (*AwtrixPackage, error) {
+	data, err := download(ctx, client, art)
 	if err != nil {
 		return nil, err
 	}
+	return VerifyAwtrixZip(art, data)
+}
+
+// VerifyAwtrixZip checks data against the artifact and verifies structure,
+// both manifests and release identity. Use it for cached ZIPs as well.
+func VerifyAwtrixZip(art Artifact, data []byte) (*AwtrixPackage, error) {
+	if err := art.Check(data); err != nil {
+		return nil, err
+	}
+	if want, ok := reviewedAwtrix[normalizeTag(art.Tag)]; ok && want != art.SHA256 {
+		return nil, fmt.Errorf("%w: %s differs from reviewed digest", ErrDigestMismatch, art.Tag)
+	}
+	m, err := verifyAwtrixContents(art.Tag, data)
+	if err != nil {
+		return nil, err
+	}
+	_, reviewed := reviewedAwtrix[normalizeTag(art.Tag)]
 	return &AwtrixPackage{
-		Tag:       AwtrixTag,
-		AssetName: AwtrixAssetName,
-		Size:      int64(len(data)),
-		SHA256:    digest,
-		Manifest:  *m,
-		Data:      data,
+		Artifact:     art,
+		Version:      m.Version,
+		Commit:       m.Commit,
+		Release:      m.Release,
+		Reviewed:     reviewed,
+		Manifest:     *m,
+		Data:         data,
+		DownloadedAt: time.Now().UTC(),
 	}, nil
 }
 
-// verifyAwtrixContents validates ZIP structure and manifest without the pin,
-// so tampering tests can exercise each rule independently.
-func verifyAwtrixContents(data []byte) (*AwtrixManifest, error) {
+// verifyAwtrixContents validates the ZIP independently of the asset digest so
+// tamper tests can exercise each rule.
+func verifyAwtrixContents(tag string, data []byte) (*AwtrixManifest, error) {
+	members, err := openBoundedZip(data)
+	if err != nil {
+		return nil, err
+	}
+
+	// browser-manifest.json lists every member of the ZIP.
+	bf, ok := members[browserManifestName]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s missing", ErrUnsupportedFormat, browserManifestName)
+	}
+	raw, err := readMember(bf, maxManifestSize)
+	if err != nil {
+		return nil, err
+	}
+	var bm browserManifest
+	if err := json.Unmarshal(raw, &bm); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", browserManifestName, err)
+	}
+	if bm.SchemaVersion != 2 || bm.Target != AwtrixTarget {
+		return nil, fmt.Errorf("%w: browser manifest schema %d target %q", ErrUnsupportedFormat, bm.SchemaVersion, bm.Target)
+	}
+	listed := map[string]bool{browserManifestName: true}
+	for _, ref := range bm.Files {
+		f, ok := members[ref.Path]
+		if !ok {
+			return nil, fmt.Errorf("%w: listed member %s missing", ErrManifestMismatch, ref.Path)
+		}
+		if err := checkMember(f, ref); err != nil {
+			return nil, err
+		}
+		listed[ref.Path] = true
+	}
+	for name, f := range members {
+		if !f.Mode().IsDir() && !listed[name] {
+			return nil, fmt.Errorf("%w: unlisted member %s", ErrManifestMismatch, name)
+		}
+	}
+
+	// bundle/manifest.json describes the image and its runtime files.
+	mf, ok := members[manifestMemberName]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s missing", ErrUnsupportedFormat, manifestMemberName)
+	}
+	raw, err = readMember(mf, maxManifestSize)
+	if err != nil {
+		return nil, err
+	}
+	var m AwtrixManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", manifestMemberName, err)
+	}
+	if m.SchemaVersion != 3 {
+		return nil, fmt.Errorf("%w: bundle manifest schema_version %d", ErrUnsupportedFormat, m.SchemaVersion)
+	}
+	if err := checkIdentity(tag, m, bm); err != nil {
+		return nil, err
+	}
+	img, ok := members[imageMemberName]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s missing", ErrUnsupportedFormat, imageMemberName)
+	}
+	if bm.Image.SHA256 != m.Image.SHA256 || bm.Image.Size != m.Image.Size {
+		return nil, fmt.Errorf("%w: manifests disagree on the image", ErrManifestMismatch)
+	}
+	if err := checkMember(img, FileRef{Path: imageMemberName, Size: m.Image.Size, SHA256: m.Image.SHA256}); err != nil {
+		return nil, err
+	}
+	for _, ref := range m.HostOnly {
+		f, ok := members["bundle/"+ref.Path]
+		if !ok {
+			return nil, fmt.Errorf("%w: host member %s missing", ErrManifestMismatch, ref.Path)
+		}
+		if err := checkMember(f, ref); err != nil {
+			return nil, err
+		}
+	}
+	if len(m.Files) == 0 {
+		return nil, fmt.Errorf("%w: bundle manifest lists no runtime files", ErrUnsupportedFormat)
+	}
+	for _, ref := range m.Files {
+		if err := checkRelPath(ref.Path); err != nil {
+			return nil, err
+		}
+		if ref.Size <= 0 || !isHexDigest(ref.SHA256) {
+			return nil, fmt.Errorf("%w: runtime entry %s lacks size/digest", ErrManifestMismatch, ref.Path)
+		}
+		if _, err := parseOctal(ref.Mode); ref.Mode != "" && err != nil {
+			return nil, fmt.Errorf("%w: runtime entry %s: %v", ErrManifestMismatch, ref.Path, err)
+		}
+	}
+	return &m, nil
+}
+
+// checkIdentity binds the package to the release tag: version is
+// "<tag without v>-g<commit>", the commit is hex, and the build is clean.
+func checkIdentity(tag string, m AwtrixManifest, bm browserManifest) error {
+	want := normalizeTag(tag) + "-g" + m.Commit
+	switch {
+	case len(m.Commit) < 7 || strings.Trim(strings.ToLower(m.Commit), "0123456789abcdef") != "":
+		return fmt.Errorf("%w: commit %q is not a hex id", ErrManifestMismatch, m.Commit)
+	case m.Dirty || bm.Dirty:
+		return fmt.Errorf("%w: package was built from a dirty tree", ErrManifestMismatch)
+	case m.Version != want:
+		return fmt.Errorf("%w: package version %q does not match release %s (want %q)", ErrManifestMismatch, m.Version, tag, want)
+	case bm.Version != m.Version || bm.Commit != m.Commit || bm.Release != m.Release:
+		return fmt.Errorf("%w: manifests disagree on identity", ErrManifestMismatch)
+	}
+	return nil
+}
+
+func openBoundedZip(data []byte) (map[string]*zip.File, error) {
 	if len(data) > MaxZipSize {
 		return nil, ErrBoundExceeded
 	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil, fmt.Errorf("open zip: %w", err)
+		return nil, fmt.Errorf("%w: open zip: %v", ErrUnsupportedFormat, err)
 	}
 	if len(zr.File) > MaxMembers {
 		return nil, fmt.Errorf("%w: %d members", ErrBoundExceeded, len(zr.File))
@@ -214,72 +308,31 @@ func verifyAwtrixContents(data []byte) (*AwtrixManifest, error) {
 		if total > MaxTotalExpansion {
 			return nil, fmt.Errorf("%w: expansion > %d", ErrBoundExceeded, MaxTotalExpansion)
 		}
-		name := f.Name
-		if name == "" || strings.HasPrefix(name, "/") || strings.Contains(name, "\\") ||
-			path.Clean(name) != strings.TrimSuffix(name, "/") || strings.HasPrefix(path.Clean(name), "..") {
-			return nil, fmt.Errorf("%w: %q", ErrPathEscape, name)
+		if err := checkRelPath(strings.TrimSuffix(f.Name, "/")); err != nil {
+			return nil, err
 		}
 		mode := f.Mode()
 		if !mode.IsRegular() && !mode.IsDir() {
-			return nil, fmt.Errorf("%w: %q (%v)", ErrSpecialFile, name, mode)
+			return nil, fmt.Errorf("%w: %q (%v)", ErrSpecialFile, f.Name, mode)
 		}
-		if _, dup := members[name]; dup {
-			return nil, fmt.Errorf("%w: duplicate member %q", ErrManifestMismatch, name)
+		if _, dup := members[f.Name]; dup {
+			return nil, fmt.Errorf("%w: duplicate member %q", ErrManifestMismatch, f.Name)
 		}
-		members[name] = f
+		members[f.Name] = f
 	}
+	return members, nil
+}
 
-	mf, ok := members[manifestMemberName]
-	if !ok {
-		return nil, fmt.Errorf("%w: %s missing", ErrManifestMismatch, manifestMemberName)
+func checkRelPath(name string) error {
+	if name == "" || strings.HasPrefix(name, "/") || strings.Contains(name, "\\") ||
+		strings.Contains(name, ":") || path.Clean(name) != name || name == ".." || strings.HasPrefix(name, "../") {
+		return fmt.Errorf("%w: %q", ErrPathEscape, name)
 	}
-	raw, err := readMember(mf, 64<<10)
-	if err != nil {
-		return nil, err
-	}
-	var m AwtrixManifest
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", manifestMemberName, err)
-	}
-	if m.SchemaVersion != 3 {
-		return nil, fmt.Errorf("awtrix: unsupported manifest schema_version %d", m.SchemaVersion)
-	}
-	if m.Commit != AwtrixCommit || m.Dirty ||
-		!strings.HasPrefix(m.Version, "1.3.0-g"+AwtrixCommit) {
-		return nil, fmt.Errorf("awtrix: manifest identity %q/%q does not match 1.3.0 commit %s", m.Version, m.Commit, AwtrixCommit)
-	}
-
-	img, ok := members[imageMemberName]
-	if !ok {
-		return nil, fmt.Errorf("%w: %s missing", ErrManifestMismatch, imageMemberName)
-	}
-	if err := checkMember(img, FileRef{Path: imageMemberName, Size: m.Image.Size, SHA256: m.Image.SHA256}); err != nil {
-		return nil, err
-	}
-
-	// Host-side members shipped beside the image under bundle/: every hostOnly
-	// entry, plus any "files" entry that is also present outside the image.
-	for _, ref := range m.HostOnly {
-		f, ok := members["bundle/"+ref.Path]
-		if !ok {
-			return nil, fmt.Errorf("%w: host member %s missing", ErrManifestMismatch, ref.Path)
-		}
-		if err := checkMember(f, ref); err != nil {
-			return nil, err
-		}
-	}
-	for _, ref := range m.Files {
-		if f, ok := members["bundle/"+ref.Path]; ok {
-			if err := checkMember(f, ref); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return &m, nil
+	return nil
 }
 
 func checkMember(f *zip.File, ref FileRef) error {
-	if ref.Size <= 0 || len(ref.SHA256) != 64 {
+	if ref.Size <= 0 || !isHexDigest(ref.SHA256) {
 		return fmt.Errorf("%w: manifest entry %s lacks size/digest", ErrManifestMismatch, ref.Path)
 	}
 	if f.UncompressedSize64 != uint64(ref.Size) {
@@ -320,32 +373,13 @@ func readMember(f *zip.File, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func httpGet(ctx context.Context, client Doer, url string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrBoundExceeded, limit)
-	}
-	return data, nil
-}
-
 func sha256Hex(b []byte) string {
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
+}
+
+func isHexDigest(s string) bool {
+	return len(s) == 64 && strings.Trim(strings.ToLower(s), "0123456789abcdef") == ""
 }
 
 func parseOctal(s string) (uint32, error) {
@@ -361,8 +395,4 @@ func parseOctal(s string) (uint32, error) {
 		n = n*8 + uint32(c-'0')
 	}
 	return n, nil
-}
-
-func normalizeTag(tag string) string {
-	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(tag)), "v")
 }
