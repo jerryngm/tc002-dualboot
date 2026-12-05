@@ -196,8 +196,25 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 	if err := writeAtomic(filepath.Join(provDir, requestFileName), []byte(req.String())); err != nil {
 		return fmt.Errorf("write request: %w", err)
 	}
+	removeAppleDouble(provDir)
+	removeAppleDouble(pkgDir)
 	s.progress("complete", "Staging complete; request written", 4, 4)
 	return nil
+}
+
+// removeAppleDouble deletes the "._name" metadata files macOS creates on FAT
+// volumes in dir. They are harmless to the device, which only reads files a
+// request names, but they clutter the drive. Best effort.
+func removeAppleDouble(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "._") && e.Type().IsRegular() {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 // specFor refuses out-of-scope selections and picks the artifacts to stage.

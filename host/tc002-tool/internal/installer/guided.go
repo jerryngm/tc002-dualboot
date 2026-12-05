@@ -146,8 +146,8 @@ func (g GitHubResolver) Pinned(ctx context.Context, p packages.Pinned) (packages
 }
 
 const (
-	usbAwtrixRelease = "TC002DATA:/awtrix-ng/release (mounted as /data/awtrix-ng/release)"
-	usbToolboxPath   = "TC002DATA:/bin/nshbox (mounted as /data/bin/nshbox)"
+	usbAwtrixRelease = "TC002DATA:/tc002/apps/gens/<id>/runtime (tried once, kept if healthy)"
+	usbToolboxPath   = "TC002DATA:/tc002/tools/bin/nshbox (mounted as /data/tc002/tools/bin/nshbox)"
 	stockToolboxPath = "internal /data/bin/nshbox (JFFS2 data partition)"
 	usbAtomicPath    = "TC002DATA:/atomicstack"
 	internalResPath  = "internal mtd3 res"
@@ -177,7 +177,7 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 		}
 		a := add(art)
 		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbAwtrixRelease, What: "AWTRIX NG " + art.Tag, Package: a})
-		p.USBBoot = "AWTRIX NG " + art.Tag + " (falls back to the Ulanzi UI if the release is missing)"
+		p.USBBoot = "AWTRIX NG " + art.Tag + " (the previous app returns if the first boot is unhealthy)"
 		p.Warnings = append(p.Warnings, "AWTRIX microphone: the existing MCU is reused when capable.")
 		if sel.MCUUpdate {
 			p.Destinations = append(p.Destinations, Destination{Target: "mcu", Path: "shared microphone MCU",
@@ -229,7 +229,10 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 			p.Warnings = append(p.Warnings, "Stock toolbox placement writes to the internal /data partition.")
 		}
 	}
-	p.Warnings = append(p.Warnings, "Package staging is not implemented yet; this run is a preview only.")
+	if sel.USBApp == USBAppAtomic || sel.InternalApp == InternalAppAtomic || sel.MCUUpdate ||
+		sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth {
+		p.Warnings = append(p.Warnings, "Staging this selection is not available yet: only USB AWTRIX and USB nshbox can be written.")
+	}
 	return p, nil
 }
 
