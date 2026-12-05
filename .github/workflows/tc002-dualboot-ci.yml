@@ -24,7 +24,7 @@ permissions:
 
 env:
   ZIG_VERSION: '0.13.0'
-  GOLANG_IMAGE: 'golang:1.23-bookworm@sha256:167053a2bb901972bf2c1611f8f52c44d5fe7e762e5cab213708d82c421614db'
+  GOLANG_IMAGE: 'golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34'
   ARMV7_IMAGE: 'debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
 
 jobs:

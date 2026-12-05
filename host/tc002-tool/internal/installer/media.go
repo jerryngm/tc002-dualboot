@@ -16,7 +16,7 @@ import (
 
 const (
 	provisionMarkerPath = "etc/tc002-provision"
-	provisionMarkerBody = "tc002-provision/1\n"
+	provisionMarkerBody = "tc002-provision/2\n"
 	maxInitrdSize       = 64 << 20
 	maxInitrdExpanded   = 128 << 20
 	maxBootManifestSize = 64 << 10

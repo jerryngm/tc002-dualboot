@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
@@ -111,8 +112,8 @@ func TestDetectProvisioningSupport(t *testing.T) {
 			newcEntry("etc/other", 0o100644, []byte("abc")),
 			newcEntry("etc/tc002-provision", 0o100644, []byte(provisionMarkerBody))), true},
 		{"missing", cpioArchive(newcEntry("etc/other", 0o100644, []byte("x"))), false},
-		{"wrong content", cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/2\n"))), false},
-		{"no newline", cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/1"))), false},
+		{"wrong content", cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/1\n"))), false},
+		{"no newline", cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/2"))), false},
 		{"symlink", cpioArchive(newcEntry("etc/tc002-provision", 0o120777, []byte(provisionMarkerBody))), false},
 		{"after trailer only", append(cpioArchive(), newcEntry("etc/tc002-provision", 0o100644, []byte(provisionMarkerBody))...), false},
 		{"not cpio", []byte("garbage garbage garbage garbage garbage garbage garbage garbage garbage garbage garbage garbage"), false},
@@ -223,9 +224,15 @@ type fixture struct {
 
 // newFixture builds a synthetic AWTRIX ZIP that passes VerifyAwtrixZip and a
 // synthetic nshbox binary.
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T) *fixture { return newFixtureWithImage(t, "release.sqsh") }
+
+// newFixtureWithImage is newFixture with another SquashFS fixture as release.img.
+func newFixtureWithImage(t *testing.T, imageName string) *fixture {
 	t.Helper()
-	img := []byte("squashfs-image-bytes")
+	img, err := os.ReadFile(filepath.Join("..", "squashfs", "testdata", imageName))
+	if err != nil {
+		t.Fatal(err)
+	}
 	loader := []byte("loader")
 	runtime := []byte("daemon-binary")
 	cfg := []byte("config")
@@ -328,9 +335,9 @@ func TestStageRefusesOutOfScopeBeforeAnyWrite(t *testing.T) {
 func TestStageRefusesUnsupportedMediaWithoutWriting(t *testing.T) {
 	f := newFixture(t)
 	badMedia := map[string]string{
-		"no marker":    makeMedia(t, cpioArchive(newcEntry("etc/other", 0o100644, []byte("x"))), ""),
-		"wrong marker": makeMedia(t, cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/9\n"))), ""),
-		"bad digest":   makeMedia(t, goodArchive(), strings.Repeat("1", 64)),
+		"no marker":  makeMedia(t, cpioArchive(newcEntry("etc/other", 0o100644, []byte("x"))), ""),
+		"/1 marker":  makeMedia(t, cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/1\n"))), ""),
+		"bad digest": makeMedia(t, goodArchive(), strings.Repeat("1", 64)),
 	}
 	for name, root := range badMedia {
 		before := snapshot(t, root)
@@ -347,6 +354,24 @@ func TestStageRefusesUnsupportedMediaWithoutWriting(t *testing.T) {
 	}
 	if len(f.doer.calls) != 0 {
 		t.Fatalf("network used: %v", f.doer.calls)
+	}
+}
+
+func TestStageRefusesImageThatDiffersFromManifest(t *testing.T) {
+	for _, image := range []string{"tree.sqsh", "symlink.sqsh"} {
+		f := newFixtureWithImage(t, image)
+		root := supportedMedia(t)
+		err := f.stager(root, Selection{USBApp: USBAppAwtrix, InternalApp: InternalAppStock, Toolbox: ToolboxNeither}).Stage(context.Background())
+		if err == nil {
+			t.Fatalf("%s: image that differs from the manifest was staged", image)
+		}
+		if _, err := os.Lstat(filepath.Join(root, "tc002boot", "provision", "request.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: request written", image)
+		}
+		entries, _ := os.ReadDir(filepath.Join(root, "tc002boot", "provision", "pkg"))
+		if len(entries) != 0 {
+			t.Fatalf("%s: packages left behind: %v", image, entries)
+		}
 	}
 }
 
@@ -382,7 +407,7 @@ func TestStageRefusesPendingRequest(t *testing.T) {
 
 var (
 	reqID    = regexp.MustCompile(`^[0-9a-f]{16}$`)
-	pkgValue = regexp.MustCompile(`^pkg/[a-f0-9]{16,64}\.(img|bin|files)$`)
+	pkgValue = regexp.MustCompile(`^pkg/[a-f0-9]{16,64}\.(tar|bin|files)$`)
 )
 
 func TestStageHappyPath(t *testing.T) {
@@ -416,34 +441,61 @@ func TestStageHappyPath(t *testing.T) {
 		keys = append(keys, k)
 		kv[k] = v
 	}
-	wantKeys := "schema id app app_tag app_image app_image_sha256 app_image_size app_files toolbox toolbox_tag toolbox_file toolbox_sha256 toolbox_size"
+	wantKeys := "schema id app app_tag app_archive app_archive_sha256 app_archive_size app_files toolbox toolbox_tag toolbox_file toolbox_sha256 toolbox_size"
 	if strings.Join(keys, " ") != wantKeys {
 		t.Fatalf("keys = %v", keys)
 	}
-	if kv["schema"] != "tc002-provision/1" || !reqID.MatchString(kv["id"]) || kv["app"] != "awtrix" || kv["toolbox"] != "install" {
+	if kv["schema"] != "tc002-provision/2" || !reqID.MatchString(kv["id"]) || kv["app"] != "awtrix" || kv["toolbox"] != "install" {
 		t.Fatalf("request = %v", kv)
 	}
-	imgSum := shaHex(f.image)
-	if kv["app_tag"] != fixtureTag || kv["app_image"] != "pkg/"+imgSum+".img" || kv["app_image_sha256"] != imgSum ||
-		kv["app_image_size"] != fmt.Sprint(len(f.image)) || kv["app_files"] != "pkg/"+kv["id"]+".files" {
+	archiveRaw, err := os.ReadFile(filepath.Join(prov, filepath.FromSlash(kv["app_archive"])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archSum := shaHex(archiveRaw)
+	if kv["app_tag"] != fixtureTag || kv["app_archive"] != "pkg/"+archSum+".tar" || kv["app_archive_sha256"] != archSum ||
+		kv["app_archive_size"] != fmt.Sprint(len(archiveRaw)) || kv["app_files"] != "pkg/"+kv["id"]+".files" {
 		t.Fatalf("app fields = %v", kv)
+	}
+	// The archive is plain ustar: directories first, then the listed files.
+	var got []string
+	tr := tar.NewReader(bytes.NewReader(archiveRaw))
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Format != tar.FormatUSTAR || h.Uid != 0 || h.Gid != 0 || len(h.PAXRecords) != 0 {
+			t.Fatalf("%s: format %v uid %d gid %d pax %v", h.Name, h.Format, h.Uid, h.Gid, h.PAXRecords)
+		}
+		body, _ := io.ReadAll(tr)
+		got = append(got, fmt.Sprintf("%c %s %o %s", h.Typeflag, h.Name, h.Mode, shaHex(body)))
+	}
+	wantEntries := []string{
+		fmt.Sprintf("5 bin/ 755 %s", shaHex(nil)),
+		fmt.Sprintf("5 share/ 755 %s", shaHex(nil)),
+		fmt.Sprintf("0 bin/awtrix-tc002d 755 %s", f.files[0].SHA256),
+		fmt.Sprintf("0 share/app.cfg 644 %s", f.files[1].SHA256),
+	}
+	if strings.Join(got, "\n") != strings.Join(wantEntries, "\n") {
+		t.Fatalf("archive entries:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantEntries, "\n"))
 	}
 	nshSum := shaHex(f.nshbox)
 	if kv["toolbox_file"] != "pkg/"+nshSum+".bin" || kv["toolbox_sha256"] != nshSum ||
 		kv["toolbox_size"] != fmt.Sprint(len(f.nshbox)) || kv["toolbox_tag"] != packages.NshboxPinned.Tag {
 		t.Fatalf("toolbox fields = %v", kv)
 	}
-	for _, k := range []string{"app_image", "app_files", "toolbox_file"} {
+	for _, k := range []string{"app_archive", "app_files", "toolbox_file"} {
 		if !pkgValue.MatchString(kv[k]) {
 			t.Errorf("%s=%q violates the pkg path rule", k, kv[k])
 		}
 	}
-	// Package digests.
-	for rel, want := range map[string][]byte{kv["app_image"]: f.image, kv["toolbox_file"]: f.nshbox} {
-		got, err := os.ReadFile(filepath.Join(prov, filepath.FromSlash(rel)))
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatalf("%s: %v", rel, err)
-		}
+	nshGot, err := os.ReadFile(filepath.Join(prov, filepath.FromSlash(kv["toolbox_file"])))
+	if err != nil || !bytes.Equal(nshGot, f.nshbox) {
+		t.Fatalf("toolbox package: %v", err)
 	}
 	// File list format.
 	list, err := os.ReadFile(filepath.Join(prov, filepath.FromSlash(kv["app_files"])))
@@ -475,7 +527,7 @@ func TestStageKeepsStockAppAndToolboxOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(filepath.Join(root, "tc002boot", "provision", "request.txt"))
-	if !strings.Contains(string(raw), "\napp=keep\ntoolbox=install\n") || strings.Contains(string(raw), "app_image") {
+	if !strings.Contains(string(raw), "\napp=keep\ntoolbox=install\n") || strings.Contains(string(raw), "app_archive") {
 		t.Fatalf("request:\n%s", raw)
 	}
 	for _, c := range f.doer.calls {

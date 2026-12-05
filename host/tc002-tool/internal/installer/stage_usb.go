@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"context"
@@ -10,18 +11,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
+	"github.com/awtrix-weather/tc002-tool/internal/squashfs"
 	"github.com/awtrix-weather/tc002-tool/internal/switcher"
 )
 
 // USBStager writes verified packages and a provisioning request onto the
 // TC002BOOT FAT32 partition. The USB image applies the request on the next
-// boot; see the tc002-provision/1 contract. Everything it writes lives under
+// boot; see the tc002-provision/2 contract. Everything it writes lives under
 // <volume>/tc002boot/provision/.
 type USBStager struct {
 	VolumeRoot  string // e.g. "/Volumes/TC002BOOT"
@@ -38,9 +45,13 @@ const (
 	provisionDirName = "provision"
 	pkgDirName       = "pkg"
 	requestFileName  = "request.txt"
-	provisionSchema  = "tc002-provision/1"
+	provisionSchema  = "tc002-provision/2"
 	stageHeadroom    = 8 << 20
 	releaseImgMember = "bundle/release.img"
+	// imageManifestName is the image's own root manifest: allowed inside
+	// release.img, never part of the staged archive.
+	imageManifestName = "manifest.json"
+	maxArchiveSize    = 64 << 20
 )
 
 var tagPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,40}$`)
@@ -146,13 +157,24 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 		if err != nil {
 			return err
 		}
+		archive, err := buildArchive(img, pkg.Manifest.Files)
+		if err != nil {
+			return err
+		}
 		files, err := fileList(pkg.Manifest.Files)
 		if err != nil {
 			return err
 		}
+		// The archive size is only known now; re-check the space it needs.
+		need := int64(len(archive)) + spec.nshboxSize() + stageHeadroom
+		if free, ferr := freeSpace(s.VolumeRoot); ferr != nil {
+			return fmt.Errorf("free space check: %w", ferr)
+		} else if free < need {
+			return fmt.Errorf("insufficient space on TC002BOOT: need %d bytes, have %d", need, free)
+		}
 		s.progress("write", "Writing AWTRIX NG to the USB drive", 3, 4)
-		imgSum := strings.ToLower(pkg.Manifest.Image.SHA256)
-		imgName, err := put(imgSum+".img", img)
+		archiveSum := sha256Hex(archive)
+		archiveName, err := put(archiveSum+".tar", archive)
 		if err != nil {
 			return err
 		}
@@ -162,9 +184,9 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 		}
 		line("app", "awtrix")
 		line("app_tag", art.Tag)
-		line("app_image", pkgDirName+"/"+imgName)
-		line("app_image_sha256", imgSum)
-		line("app_image_size", fmt.Sprint(len(img)))
+		line("app_archive", pkgDirName+"/"+archiveName)
+		line("app_archive_sha256", archiveSum)
+		line("app_archive_size", fmt.Sprint(len(archive)))
 		line("app_files", pkgDirName+"/"+filesName)
 	}
 
@@ -257,7 +279,9 @@ func (s *USBStager) specFor(sel Selection) (*stageSpec, error) {
 		if !tagPattern.MatchString(a.Tag) {
 			return nil, fmt.Errorf("%w: release tag %q is not a safe token", packages.ErrManifestMismatch, a.Tag)
 		}
-		spec.maxSize += a.Size
+		if a == spec.nshbox {
+			spec.maxSize += a.Size
+		}
 	}
 	spec.maxSize += 1 << 20 // file list and request
 	return spec, nil
@@ -290,6 +314,132 @@ func extractReleaseImage(pkg *packages.AwtrixPackage) ([]byte, error) {
 		return img, nil
 	}
 	return nil, fmt.Errorf("%w: %s missing", packages.ErrUnsupportedFormat, releaseImgMember)
+}
+
+func (s *stageSpec) nshboxSize() int64 {
+	if s.nshbox == nil {
+		return 0
+	}
+	return s.nshbox.Size
+}
+
+// buildArchive unpacks release.img and returns a deterministic ustar archive of
+// the runtime files. The image's regular files must equal the manifest's file
+// set (plus its root manifest.json) and match each entry's size, SHA-256 and
+// mode; any other entry type is refused.
+func buildArchive(img []byte, refs []packages.FileRef) ([]byte, error) {
+	mismatch := func(format string, args ...any) error {
+		return fmt.Errorf("%w: "+format, append([]any{packages.ErrManifestMismatch}, args...)...)
+	}
+	sq, err := squashfs.Open(img)
+	if err != nil {
+		return nil, fmt.Errorf("read release image: %w", err)
+	}
+	want := make(map[string]packages.FileRef, len(refs))
+	for _, r := range refs {
+		if _, dup := want[r.Path]; dup || !isSafeRelPath(r.Path) {
+			return nil, mismatch("runtime entry %q is duplicated or unsafe", r.Path)
+		}
+		want[r.Path] = r
+	}
+	dirs := map[string]bool{}
+	have := map[string]bool{}
+	modes := map[string]fs.FileMode{}
+	err = sq.Walk(func(p string, mode fs.FileMode, _ int64) error {
+		switch {
+		case mode.IsDir():
+			if !isSafeRelPath(p) {
+				return mismatch("image directory %q is unsafe", p)
+			}
+			dirs[p] = true
+		case mode.IsRegular():
+			have[p], modes[p] = true, mode.Perm()
+		default:
+			return fmt.Errorf("%w: image entry %q is not a regular file or directory", packages.ErrSpecialFile, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read release image: %w", err)
+	}
+	if !have[imageManifestName] {
+		return nil, mismatch("image has no root %s", imageManifestName)
+	}
+	delete(have, imageManifestName)
+	for p := range have {
+		if _, ok := want[p]; !ok {
+			return nil, mismatch("image holds %q, which the manifest does not list", p)
+		}
+	}
+	paths := make([]string, 0, len(want))
+	for p := range want {
+		if !have[p] {
+			return nil, mismatch("image lacks %q", p)
+		}
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+
+	// Directories first (parents before children), then files, both sorted.
+	need := map[string]bool{}
+	for _, p := range paths {
+		for d := path.Dir(p); d != "."; d = path.Dir(d) {
+			need[d] = true
+		}
+	}
+	dirList := make([]string, 0, len(need))
+	for d := range need {
+		dirList = append(dirList, d)
+	}
+	sort.Strings(dirList)
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	epoch := time.Unix(0, 0).UTC()
+	for _, d := range dirList {
+		if !dirs[d] {
+			return nil, mismatch("image lacks directory %q", d)
+		}
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: d + "/", Mode: 0o755,
+			ModTime: epoch, Format: tar.FormatUSTAR}); err != nil {
+			return nil, err
+		}
+	}
+	var total int64
+	for _, p := range paths {
+		r := want[p]
+		mode, err := strconv.ParseUint(r.Mode, 8, 32)
+		if err != nil || !octalMode.MatchString(r.Mode) {
+			return nil, mismatch("%s has an invalid mode %q", p, r.Mode)
+		}
+		data, err := sq.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read %s from release image: %w", p, err)
+		}
+		if int64(len(data)) != r.Size || sha256Hex(data) != strings.ToLower(r.SHA256) {
+			return nil, mismatch("%s differs from the manifest in size or sha256", p)
+		}
+		if got := modes[p]; got != fs.FileMode(mode) {
+			return nil, mismatch("%s mode %04o, manifest says %04o", p, got, mode)
+		}
+		if total += r.Size; total > maxArchiveSize {
+			return nil, fmt.Errorf("%w: runtime files exceed %d bytes", packages.ErrBoundExceeded, maxArchiveSize)
+		}
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: p, Mode: int64(mode), Size: r.Size,
+			ModTime: epoch, Format: tar.FormatUSTAR}); err != nil {
+			return nil, err
+		}
+		if _, err := tw.Write(data); err != nil {
+			return nil, err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if buf.Len() > maxArchiveSize {
+		return nil, fmt.Errorf("%w: archive exceeds %d bytes", packages.ErrBoundExceeded, maxArchiveSize)
+	}
+	return buf.Bytes(), nil
 }
 
 var octalMode = regexp.MustCompile(`^[0-7]{3,4}$`)
@@ -346,4 +496,9 @@ func writeAtomic(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(tmpPath, path)
+}
+
+func sha256Hex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
 }

@@ -1,4 +1,4 @@
-GOLANG_IMAGE := golang:1.23-bookworm@sha256:167053a2bb901972bf2c1611f8f52c44d5fe7e762e5cab213708d82c421614db
+GOLANG_IMAGE := golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
 DIST_DIR := dist
 ASSETS_DIR := internal/assets/bins
 
