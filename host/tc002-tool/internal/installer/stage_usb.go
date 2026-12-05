@@ -1,188 +1,301 @@
 package installer
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
-	"time"
 
 	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
 	"github.com/awtrix-weather/tc002-tool/internal/switcher"
 )
 
-// USBStager stages verified packages onto a TC002BOOT USB drive.
+// USBStager writes verified packages and a provisioning request onto the
+// TC002BOOT FAT32 partition. The USB image applies the request on the next
+// boot; see the tc002-provision/1 contract. Everything it writes lives under
+// <volume>/tc002boot/provision/.
 type USBStager struct {
 	VolumeRoot  string // e.g. "/Volumes/TC002BOOT"
 	ToolVersion string
 	Preview     *SetupPreview
 	Progress    func(step, msg string, current, total int64)
-}
-
-// USBRequest is written to tc002boot/request.json on the FAT32 partition.
-// The USB initramfs/early userspace reads this and performs the installation.
-type USBRequest struct {
-	SchemaVersion int          `json:"schema_version"`
-	GeneratedAt   string       `json:"generated_at"`
-	ToolVersion   string       `json:"tool_version"`
-	Selection     Selection    `json:"selection"`
-	Packages      []USBPackage `json:"packages"`
-	// Activation is the generation ID to activate after successful install.
-	Activation string `json:"activation"`
-}
-
-// USBPackage describes one package staged on FAT32 for USB installation.
-type USBPackage struct {
-	Artifact    packages.Artifact `json:"artifact"`
-	Dest        string            `json:"dest"`                   // "usb" | "internal" | "mcu"
-	StagedPath  string            `json:"staged_path"`            // relative to tc002boot/staging/
-	TargetPath  string            `json:"target_path"`            // where to extract on ext4
-	Extract     bool              `json:"extract"`                // whether to extract (vs copy as-is)
-	VerifyFiles []FileVerify      `json:"verify_files,omitempty"` // for AWTRIX: verify 23 files inside release.img
-}
-
-// FileVerify describes one file to verify inside an extracted archive.
-type FileVerify struct {
-	Path   string `json:"path"`
-	Size   int64  `json:"size"`
-	SHA256 string `json:"sha256"`
-	Mode   string `json:"mode"`
+	// Client downloads artifacts; nil selects packages.DefaultDoer.
+	Client packages.Doer
+	// VerifyVolume checks the volume identity; nil selects switcher.PreflightVolume.
+	VerifyVolume func(root string) error
 }
 
 const (
-	stagingDirName   = "staging"
-	requestFileName  = "request.json"
-	awtrixReleaseImg = "bundle/release.img"
+	provisionDirName = "provision"
+	pkgDirName       = "pkg"
+	requestFileName  = "request.txt"
+	provisionSchema  = "tc002-provision/1"
+	stageHeadroom    = 8 << 20
+	releaseImgMember = "bundle/release.img"
 )
 
-// Stage downloads, verifies and writes packages to the USB drive.
-// It writes the request file last, atomically.
-func (s *USBStager) Stage(ctx context.Context) error {
+var tagPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,40}$`)
+
+// stageSpec is the validated set of things to stage.
+type stageSpec struct {
+	awtrix  *packages.Artifact // nil: app=keep
+	nshbox  *packages.Artifact // nil: toolbox=keep
+	maxSize int64              // upper bound of bytes written to FAT
+}
+
+// Stage downloads, verifies and writes packages to the USB drive, then writes
+// request.txt last and atomically. Nothing is written when the selection is
+// out of scope, the volume is not eligible, or the media cannot apply it.
+func (s *USBStager) Stage(ctx context.Context) (err error) {
 	if s.VolumeRoot == "" {
 		return errors.New("volume root not set")
 	}
 	if s.Preview == nil {
 		return errors.New("preview not set")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	sel := s.Preview.Selection.Normalize()
+	if err := sel.Validate(); err != nil {
+		return err
+	}
+	spec, err := s.specFor(sel)
+	if err != nil {
+		return err
+	}
+
+	s.progress("check", "Checking the USB drive", 1, 4)
+	verify := s.VerifyVolume
+	if verify == nil {
+		verify = func(root string) error { return switcher.PreflightVolume(root, false) }
+	}
+	if err := verify(s.VolumeRoot); err != nil {
+		return fmt.Errorf("%w: %v", ErrBadVolume, err)
+	}
+	if err := DetectProvisioningSupport(s.VolumeRoot); err != nil {
+		return err
+	}
+	provDir := filepath.Join(s.VolumeRoot, "tc002boot", provisionDirName)
+	if _, err := os.Lstat(filepath.Join(provDir, requestFileName)); err == nil {
+		return ErrRequestPending
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect provisioning request: %w", err)
+	}
+	free, err := freeSpace(s.VolumeRoot)
+	if err != nil {
+		return fmt.Errorf("free space check: %w", err)
+	}
+	if need := spec.maxSize + stageHeadroom; free < need {
+		return fmt.Errorf("insufficient space on TC002BOOT: need %d bytes, have %d", need, free)
+	}
+
+	id, err := newRequestID()
+	if err != nil {
+		return err
+	}
+	pkgDir := filepath.Join(provDir, pkgDirName)
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		return fmt.Errorf("create provisioning directory: %w", err)
+	}
+
+	var created []string
+	defer func() {
+		if err != nil {
+			for _, p := range created {
+				_ = os.Remove(p)
+			}
+		}
+	}()
+	put := func(name string, data []byte) (string, error) {
+		path := filepath.Join(pkgDir, name)
+		if existing, rerr := os.ReadFile(path); rerr == nil && string(existing) == string(data) {
+			return name, nil // identical file from an earlier run; not ours to remove
+		}
+		if err := writeAtomic(path, data); err != nil {
+			return "", fmt.Errorf("write %s: %w", name, err)
+		}
+		created = append(created, path)
+		return name, nil
+	}
+
+	var req strings.Builder
+	line := func(k, v string) { req.WriteString(k + "=" + v + "\n") }
+	line("schema", provisionSchema)
+	line("id", id)
+
+	if spec.awtrix == nil {
+		line("app", "keep")
+	} else {
+		art := *spec.awtrix
+		s.progress("download", "Downloading AWTRIX NG "+art.Tag, 2, 4)
+		pkg, err := packages.FetchAwtrix(ctx, s.Client, art)
+		if err != nil {
+			return fmt.Errorf("download %s: %w", art.AssetName, err)
+		}
+		img, err := extractReleaseImage(pkg)
+		if err != nil {
+			return err
+		}
+		files, err := fileList(pkg.Manifest.Files)
+		if err != nil {
+			return err
+		}
+		s.progress("write", "Writing AWTRIX NG to the USB drive", 3, 4)
+		imgSum := strings.ToLower(pkg.Manifest.Image.SHA256)
+		imgName, err := put(imgSum+".img", img)
+		if err != nil {
+			return err
+		}
+		filesName, err := put(id+".files", files)
+		if err != nil {
+			return err
+		}
+		line("app", "awtrix")
+		line("app_tag", art.Tag)
+		line("app_image", pkgDirName+"/"+imgName)
+		line("app_image_sha256", imgSum)
+		line("app_image_size", fmt.Sprint(len(img)))
+		line("app_files", pkgDirName+"/"+filesName)
+	}
+
+	if spec.nshbox == nil {
+		line("toolbox", "keep")
+	} else {
+		art := *spec.nshbox
+		s.progress("download", "Downloading nshbox "+art.Tag, 2, 4)
+		data, err := packages.Fetch(ctx, s.Client, art)
+		if err != nil {
+			return fmt.Errorf("download %s: %w", art.AssetName, err)
+		}
+		s.progress("write", "Writing nshbox to the USB drive", 3, 4)
+		name, err := put(art.SHA256+".bin", data)
+		if err != nil {
+			return err
+		}
+		line("toolbox", "install")
+		line("toolbox_tag", art.Tag)
+		line("toolbox_file", pkgDirName+"/"+name)
+		line("toolbox_sha256", art.SHA256)
+		line("toolbox_size", fmt.Sprint(len(data)))
+	}
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.Preview.Selection.Validate(); err != nil {
-		return err
-	}
-	// Fail closed until the USB-side activation and rollback protocol is available.
-	if err := checkProvisioningSupport(s.VolumeRoot); err != nil {
-		return err
-	}
-
-	// Verify the volume is a TC002BOOT drive
-	if err := switcher.PreflightVolume(s.VolumeRoot, false); err != nil {
-		return fmt.Errorf("volume check failed: %w", err)
-	}
-
-	// Check free space
-	freeBytes, err := freeSpace(s.VolumeRoot)
-	if err != nil {
-		return fmt.Errorf("free space check: %w", err)
-	}
-	needBytes := s.Preview.DownloadBytes + 10<<20 // packages + 10 MiB headroom
-	if freeBytes < needBytes {
-		return fmt.Errorf("insufficient space on TC002BOOT: need %d bytes, have %d", needBytes, freeBytes)
-	}
-
-	stagingDir := filepath.Join(s.VolumeRoot, "tc002boot", stagingDirName)
-	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
-		return fmt.Errorf("create staging dir: %w", err)
-	}
-
-	var req USBRequest
-	req.SchemaVersion = 1
-	req.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
-	req.ToolVersion = s.ToolVersion
-	req.Selection = s.Preview.Selection
-	req.Activation = fmt.Sprintf("gen-%d", time.Now().Unix())
-
-	// Download and stage each package
-	for i, art := range s.Preview.Packages {
-		s.progress("download", fmt.Sprintf("Downloading %s %s", art.Repo, art.Tag), int64(i+1), int64(len(s.Preview.Packages)))
-
-		data, err := packages.Fetch(ctx, packages.DefaultDoer, art)
-		if err != nil {
-			return fmt.Errorf("download %s: %w", art.AssetName, err)
-		}
-
-		// Verify artifact
-		if err := art.Check(data); err != nil {
-			return fmt.Errorf("verify %s: %w", art.AssetName, err)
-		}
-
-		// Determine staging path and target
-		stagedName := sanitizeStagedName(art.AssetName)
-		stagedPath := filepath.Join(stagingDirName, stagedName)
-		fullStagedPath := filepath.Join(s.VolumeRoot, "tc002boot", stagedPath)
-
-		s.progress("write", fmt.Sprintf("Writing %s to USB", art.AssetName), int64(i+1), int64(len(s.Preview.Packages)))
-
-		// Write to staging (atomic via temp + rename)
-		if err := writeAtomic(fullStagedPath, data); err != nil {
-			return fmt.Errorf("stage %s: %w", art.AssetName, err)
-		}
-
-		// Build package entry
-		pkg := USBPackage{
-			Artifact:   art,
-			StagedPath: stagedPath,
-		}
-
-		// Map to destination and target path
-		for _, d := range s.Preview.Destinations {
-			if d.Package != nil && *d.Package == art {
-				pkg.Dest = d.Target
-				pkg.TargetPath = targetPathForDestination(d.Target, art)
-				break
-			}
-		}
-
-		// Special handling for AWTRIX: extract release.img and verify 23 files
-		if art.Repo == "Blueforcer/awtrix-ng" && strings.HasSuffix(art.AssetName, ".zip") {
-			pkg.Extract = true
-			pkg.TargetPath = "/data/awtrix-ng/release"
-			verifyFiles, err := extractAwtrixVerifyList(art, data)
-			if err != nil {
-				return fmt.Errorf("awtrix verify list: %w", err)
-			}
-			pkg.VerifyFiles = verifyFiles
-		}
-
-		// nshbox: copy as executable to /data/bin/nshbox
-		if art.Repo == "Daniel-Nashed/tc002-tools" {
-			pkg.Extract = false
-			if pkg.Dest == "usb" {
-				pkg.TargetPath = "/data/bin/nshbox"
-			} else {
-				pkg.TargetPath = "/data/bin/nshbox"
-			}
-		}
-
-		req.Packages = append(req.Packages, pkg)
-	}
-
-	// Write request.json atomically
-	reqPath := filepath.Join(s.VolumeRoot, "tc002boot", requestFileName)
-	reqData, err := json.MarshalIndent(req, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal request: %w", err)
-	}
-	if err := writeAtomic(reqPath, reqData); err != nil {
+	// The request goes last: its presence is what makes the USB OS act.
+	if err := writeAtomic(filepath.Join(provDir, requestFileName), []byte(req.String())); err != nil {
 		return fmt.Errorf("write request: %w", err)
 	}
-
-	s.progress("complete", "Staging complete; request written", 1, 1)
+	s.progress("complete", "Staging complete; request written", 4, 4)
 	return nil
+}
+
+// specFor refuses out-of-scope selections and picks the artifacts to stage.
+func (s *USBStager) specFor(sel Selection) (*stageSpec, error) {
+	switch {
+	case sel.USBApp == USBAppAtomic || sel.InternalApp == InternalAppAtomic:
+		return nil, fmt.Errorf("%w: Atomicstack staging is not available", ErrNotImplemented)
+	case sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth:
+		return nil, fmt.Errorf("%w: placing nshbox on the stock system is not available", ErrNotImplemented)
+	case sel.MCUUpdate:
+		return nil, fmt.Errorf("%w: the microphone MCU update is not available", ErrNotImplemented)
+	}
+	spec := &stageSpec{}
+	find := func(repo string) *packages.Artifact {
+		for i := range s.Preview.Packages {
+			if s.Preview.Packages[i].Repo == repo {
+				a := s.Preview.Packages[i]
+				return &a
+			}
+		}
+		return nil
+	}
+	if sel.USBApp == USBAppAwtrix {
+		if spec.awtrix = find(packages.AwtrixRepo); spec.awtrix == nil {
+			return nil, fmt.Errorf("%w: preview has no AWTRIX package", ErrInvalidSelection)
+		}
+	}
+	if sel.Toolbox == ToolboxUSB {
+		if spec.nshbox = find(packages.NshboxPinned.Repo); spec.nshbox == nil {
+			return nil, fmt.Errorf("%w: preview has no nshbox package", ErrInvalidSelection)
+		}
+	}
+	if spec.awtrix == nil && spec.nshbox == nil {
+		return nil, fmt.Errorf("%w: nothing to stage (the USB app and toolbox are both unchanged)", ErrInvalidSelection)
+	}
+	for _, a := range []*packages.Artifact{spec.awtrix, spec.nshbox} {
+		if a == nil {
+			continue
+		}
+		if !tagPattern.MatchString(a.Tag) {
+			return nil, fmt.Errorf("%w: release tag %q is not a safe token", packages.ErrManifestMismatch, a.Tag)
+		}
+		spec.maxSize += a.Size
+	}
+	spec.maxSize += 1 << 20 // file list and request
+	return spec, nil
+}
+
+// extractReleaseImage returns bundle/release.img from the verified ZIP.
+func extractReleaseImage(pkg *packages.AwtrixPackage) ([]byte, error) {
+	zr, err := zip.NewReader(bytes.NewReader(pkg.Data), int64(len(pkg.Data)))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", packages.ErrUnsupportedFormat, err)
+	}
+	for _, f := range zr.File {
+		if f.Name != releaseImgMember {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer rc.Close()
+		limit := pkg.Manifest.Image.Size
+		img, err := io.ReadAll(io.LimitReader(rc, limit+1))
+		if err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(img)
+		if int64(len(img)) != limit || hex.EncodeToString(sum[:]) != strings.ToLower(pkg.Manifest.Image.SHA256) {
+			return nil, fmt.Errorf("%w: release image differs from its manifest", packages.ErrManifestMismatch)
+		}
+		return img, nil
+	}
+	return nil, fmt.Errorf("%w: %s missing", packages.ErrUnsupportedFormat, releaseImgMember)
+}
+
+var octalMode = regexp.MustCompile(`^[0-7]{3,4}$`)
+
+// fileList renders "<sha256> <size> <mode> <path>" lines for the device to
+// verify after unpacking.
+func fileList(refs []packages.FileRef) ([]byte, error) {
+	var b strings.Builder
+	for _, r := range refs {
+		if !isSafeRelPath(r.Path) || !octalMode.MatchString(r.Mode) || r.Size <= 0 || len(r.SHA256) != 64 {
+			return nil, fmt.Errorf("%w: runtime entry is not representable in the file list", packages.ErrManifestMismatch)
+		}
+		fmt.Fprintf(&b, "%s %d %s %s\n", strings.ToLower(r.SHA256), r.Size, r.Mode, r.Path)
+	}
+	return []byte(b.String()), nil
+}
+
+func newRequestID() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate request id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 func (s *USBStager) progress(step, msg string, current, total int64) {
@@ -195,30 +308,14 @@ func freeSpace(path string) (int64, error) {
 	return availableUSBBytes(path)
 }
 
-// checkProvisioningSupport verifies the USB drive has the provisioning-aware
-// layout (manifest.txt, payload dirs) needed for staged installs.
-func checkProvisioningSupport(volumeRoot string) error {
-	// A manifest and payload directory identify a bootable image, not a
-	// provisioning consumer. No released image implements this draft protocol.
-	// Do not accept a user-created marker as evidence of activation support.
-	return fmt.Errorf("%w: USB generation activation and rollback are unavailable", ErrNotImplemented)
-}
-
-func sanitizeStagedName(name string) string {
-	// Replace problematic chars
-	name = strings.ReplaceAll(name, " ", "_")
-	name = strings.ReplaceAll(name, "/", "_")
-	return name
-}
-
+// writeAtomic writes data to path through a temp file in the same directory.
 func writeAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".staging-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	defer os.Remove(tmpPath) // no-op after a successful rename
 
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
@@ -232,71 +329,4 @@ func writeAtomic(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(tmpPath, path)
-}
-
-func targetPathForDestination(dest string, art packages.Artifact) string {
-	switch dest {
-	case "usb":
-		if art.Repo == "Blueforcer/awtrix-ng" {
-			return "/data/awtrix-ng/release"
-		}
-		if art.Repo == "Daniel-Nashed/tc002-tools" {
-			return "/data/bin/nshbox"
-		}
-		if art.Repo == "atomicstack/tc002-customisation" {
-			return "/data/atomicstack"
-		}
-	case "internal":
-		if art.Repo == "Daniel-Nashed/tc002-tools" {
-			return "/data/bin/nshbox"
-		}
-		if art.Repo == "atomicstack/tc002-customisation" {
-			return "mtd3:res"
-		}
-	case "mcu":
-		return "/data/awtrix-ng/release/share/mcu/extension.bin"
-	}
-	return ""
-}
-
-// extractAwtrixVerifyList reads the AWTRIX ZIP and returns the runtime files
-// from bundle/manifest.json that need on-device verification.
-func extractAwtrixVerifyList(art packages.Artifact, zipData []byte) ([]FileVerify, error) {
-	pkg, err := packages.VerifyAwtrixZip(art, zipData)
-	if err != nil {
-		return nil, err
-	}
-	var files []FileVerify
-	for _, ref := range pkg.Manifest.Files {
-		files = append(files, FileVerify{
-			Path:   ref.Path,
-			Size:   ref.Size,
-			SHA256: ref.SHA256,
-			Mode:   ref.Mode,
-		})
-	}
-	return files, nil
-}
-
-// VerifyUSBDrive checks that the volume is a valid TC002BOOT drive with
-// sufficient free space and the expected layout.
-func VerifyUSBDrive(volumeRoot string) error {
-	if err := switcher.PreflightVolume(volumeRoot, false); err != nil {
-		return err
-	}
-	// Check for tc002boot directory
-	bootDir := filepath.Join(volumeRoot, "tc002boot")
-	info, err := os.Stat(bootDir)
-	if err != nil {
-		return fmt.Errorf("tc002boot directory not found: %w", err)
-	}
-	if !info.IsDir() {
-		return errors.New("tc002boot is not a directory")
-	}
-	// Check manifest.txt exists
-	manifestPath := filepath.Join(bootDir, "manifest.txt")
-	if _, err := os.Stat(manifestPath); err != nil {
-		return fmt.Errorf("manifest.txt not found: %w", err)
-	}
-	return nil
 }

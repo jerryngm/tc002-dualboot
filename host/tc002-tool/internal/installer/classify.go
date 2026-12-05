@@ -33,6 +33,10 @@ func classifyError(err error) (runlog.Reason, bool) {
 		return runlog.ReasonDeviceState, true
 	case errors.Is(err, ErrNotImplemented):
 		return runlog.ReasonNotImplemented, true
+	case errors.Is(err, ErrUnsupportedMedia), errors.Is(err, ErrBadVolume):
+		return runlog.ReasonVolume, true
+	case errors.Is(err, ErrRequestPending):
+		return runlog.ReasonDeviceState, true
 	case errors.As(err, &netErr):
 		return runlog.ReasonNetwork, true
 	}
@@ -41,5 +45,14 @@ func classifyError(err error) (runlog.Reason, bool) {
 
 // ErrNotImplemented: the requested setup stage is not available yet.
 var ErrNotImplemented = errors.New("package installation is not implemented yet")
+
+// ErrUnsupportedMedia: the USB image on the drive cannot apply staged packages.
+var ErrUnsupportedMedia = errors.New("this USB drive cannot apply staged packages; write the current tc002-usb-boot.img.xz")
+
+// ErrRequestPending: an earlier provisioning request has not been consumed yet.
+var ErrRequestPending = errors.New("a provisioning request is already pending on this drive; boot the clock from the USB drive first so it can be applied")
+
+// ErrBadVolume: the path is not an eligible TC002BOOT volume.
+var ErrBadVolume = errors.New("not an eligible TC002BOOT volume")
 
 func init() { runlog.RegisterClassifier(classifyError) }

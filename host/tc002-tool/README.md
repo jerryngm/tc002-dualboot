@@ -38,6 +38,7 @@ tc002-tool ram-unlock --host 192.168.1.50 (--enable | --disable) [--i-accept-ubo
 tc002-tool uninstall --host 192.168.1.50 --backup /path/to/mtd0-BOOT0.bin [--i-accept-uboot-erase-window] [--yes]
 tc002-tool restore-block4 --host 192.168.1.50 --backup /path/to/mtd0-BOOT0.bin [--i-accept-uboot-erase-window] [--yes]
 tc002-tool ramlog-dump --host 192.168.1.50
+tc002-tool setup [--dry-run] [--usb-app stock|awtrix] [--toolbox usb|neither] [--usb-volume /Volumes/TC002BOOT] [--debug-log FILE] [--json]
 ```
 
 The device IP may also be given as a positional argument instead of `--host`.
@@ -55,6 +56,7 @@ The device IP may also be given as a positional argument instead of `--host`.
 | `upgrade-stage1` | `--host` only (no mtd0 writes) |
 | `uninstall`, `restore-block4` | `--host`, `--backup` (required), `--i-accept-uboot-erase-window`, `--yes` |
 | `ramlog-dump` | `--host` |
+| `setup` | `--dry-run` previews the plan without writing. Without it, `--usb-volume` (mounted TC002BOOT root) is required: the tool verifies the volume and that the drive's USB image can apply staged packages (otherwise it asks you to write the current `tc002-usb-boot.img.xz`), downloads and verifies the packages, then writes them and finally `tc002boot/provision/request.txt`, all under `tc002boot/provision/`. It refuses while an earlier request is still pending. Eject the drive and boot the clock from USB; the new app is tried once and kept only if healthy. Stock-internal toolbox, Atomicstack and the MCU update are not available yet and are refused before any write. |
 
 Notes:
 

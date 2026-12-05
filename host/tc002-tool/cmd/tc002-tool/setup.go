@@ -25,6 +25,13 @@ var toolVersion = "dev"
 // setupResolver is replaced in tests to keep them offline.
 var setupResolver installer.Resolver = installer.GitHubResolver{}
 
+// setupStageClient and setupVerifyVolume are replaced in tests to keep staging
+// offline and independent of OS volume identity checks. Nil selects defaults.
+var (
+	setupStageClient  packages.Doer
+	setupVerifyVolume func(root string) error
+)
+
 // setupIsTerminal decides whether guided prompts are possible.
 var setupIsTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
 
@@ -45,6 +52,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	mcu := fs.Bool("mcu-update", false, "Explicitly opt into the persistent shared microphone MCU update (USB AWTRIX only)")
 	experimental := fs.Bool("experimental", false, "Allow gated Atomicstack choices")
 	nonInteractive := fs.Bool("non-interactive", false, "Never prompt; use flags and defaults")
+	usbVolume := fs.String("usb-volume", "", "Mounted TC002BOOT drive to stage packages on (required unless --dry-run)")
 	debugLog := fs.String("debug-log", "", "Write a sanitized JSON Lines debug log to this new file")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -77,7 +85,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 
 	read := lineReader(stdin)
 	rc := runSetupFlow(ctx, rec, setupFlow{
-		guided: guided, dryRun: *dryRun, asJSON: *asJSON, read: read, stdout: stdout, stderr: stderr,
+		guided: guided, dryRun: *dryRun, volume: *usbVolume, asJSON: *asJSON, read: read, stdout: stdout, stderr: stderr,
 		sel: installer.Selection{
 			USBApp: installer.USBAppChoice(*usbApp), InternalApp: installer.InternalAppChoice(*internalApp),
 			Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, Experimental: *experimental,
@@ -99,6 +107,7 @@ type setupFlow struct {
 	read                   func() (string, error)
 	stdout, stderr         io.Writer
 	sel                    installer.Selection
+	volume                 string
 }
 
 func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
@@ -121,11 +130,11 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 			fmt.Fprintf(f.stderr, "error: %v\n", err)
 			return 2
 		}
-		if !f.dryRun {
-			// Report before contacting the network: nothing can be applied yet.
-			end := rec.Step("setup", "host", "apply")
-			end(installer.ErrNotImplemented)
-			fmt.Fprintln(f.stderr, "error: package installation is not implemented yet; run `setup --dry-run` to preview a selection")
+		if !f.dryRun && f.volume == "" {
+			// Report before contacting the network: nothing can be staged.
+			end := rec.Step("setup", "host", "stage")
+			end(fmt.Errorf("%w: --usb-volume is required", installer.ErrInvalidSelection))
+			fmt.Fprintln(f.stderr, "error: --usb-volume PATH (the mounted TC002BOOT drive) is required unless --dry-run is given")
 			return 2
 		}
 		end = rec.Step("setup", "host", "preview")
@@ -152,12 +161,46 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 	} else {
 		printPreview(f.stdout, p)
 	}
-	if f.guided && !f.dryRun {
-		end := rec.Step("setup", "host", "apply")
-		end(installer.ErrNotImplemented)
-		fmt.Fprintln(f.stderr, "Your selection was reviewed, but package installation is not implemented yet. Nothing was changed.")
-		return 2
+	if f.dryRun {
+		return 0
 	}
+	if f.guided {
+		if f.volume == "" {
+			end := rec.Step("setup", "host", "stage")
+			end(fmt.Errorf("%w: --usb-volume was not given", installer.ErrInvalidSelection))
+			fmt.Fprintln(f.stderr, "Your selection was reviewed. To write it to the USB drive, run again with --usb-volume PATH (the mounted TC002BOOT drive). Nothing was changed.")
+			return 2
+		}
+		fmt.Fprintf(f.stderr, "\nWrite these packages to %s? [y/N] ", f.volume)
+		line, _ := f.read()
+		if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {
+			end := rec.Step("setup", "host", "confirm")
+			end(installer.ErrConfirmationDeclined)
+			fmt.Fprintln(f.stderr, "Nothing was written.")
+			return 1
+		}
+	}
+	return stageToVolume(ctx, rec, f, p)
+}
+
+// stageToVolume writes the verified packages and the provisioning request.
+func stageToVolume(ctx context.Context, rec *runlog.Recorder, f setupFlow, p *installer.SetupPreview) int {
+	st := &installer.USBStager{
+		VolumeRoot: f.volume, ToolVersion: toolVersion, Preview: p,
+		Client: setupStageClient, VerifyVolume: setupVerifyVolume,
+		Progress: func(_, msg string, _, _ int64) { fmt.Fprintln(f.stderr, msg) },
+	}
+	end := rec.Step("usb", "usb", "stage")
+	err := st.Stage(ctx)
+	end(err)
+	if err != nil {
+		fmt.Fprintf(f.stderr, "error: %v\n", err)
+		if errors.Is(err, installer.ErrInvalidSelection) {
+			return 2
+		}
+		return 1
+	}
+	fmt.Fprintln(f.stderr, "Eject the drive, boot the clock from USB; the new app is tried once and kept only if healthy.")
 	return 0
 }
 

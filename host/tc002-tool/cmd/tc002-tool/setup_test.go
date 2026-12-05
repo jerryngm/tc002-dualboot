@@ -38,10 +38,10 @@ func runSetupTest(args []string, stdin string) (int, string, string) {
 	return rc, out.String(), errb.String()
 }
 
-func TestSetupUnattendedRequiresDryRun(t *testing.T) {
+func TestSetupUnattendedRequiresUSBVolume(t *testing.T) {
 	withOffline(t, false)
 	rc, _, errs := runSetupTest([]string{"--usb-app", "awtrix"}, "")
-	if rc != 2 || !strings.Contains(errs, "not implemented") {
+	if rc != 2 || !strings.Contains(errs, "--usb-volume") {
 		t.Fatalf("rc=%d stderr=%q", rc, errs)
 	}
 }
@@ -115,11 +115,71 @@ func TestSetupGuidedCancelStillOffersLog(t *testing.T) {
 	}
 }
 
-func TestSetupGuidedWithoutDryRunChangesNothing(t *testing.T) {
+func TestSetupGuidedWithoutVolumeChangesNothing(t *testing.T) {
 	withOffline(t, true)
 	rc, _, errs := runSetupTest(nil, "\n\n\n\n\n")
-	if rc != 2 || !strings.Contains(errs, "not implemented") {
+	if rc != 2 || !strings.Contains(errs, "--usb-volume") || !strings.Contains(errs, "Nothing was changed") {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+}
+
+func withVolumeCheck(t *testing.T, fn func(string) error) {
+	old := setupVerifyVolume
+	setupVerifyVolume = fn
+	t.Cleanup(func() { setupVerifyVolume = old })
+}
+
+// A drive whose image lacks the provisioning marker is refused with the remedy
+// and left untouched.
+func TestSetupUnattendedStageRefusesUnsupportedMedia(t *testing.T) {
+	withOffline(t, false)
+	withVolumeCheck(t, func(string) error { return nil })
+	vol := t.TempDir()
+	rc, _, errs := runSetupTest([]string{"--usb-volume", vol, "--toolbox", "usb"}, "")
+	if rc != 1 || !strings.Contains(errs, "tc002-usb-boot.img.xz") {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	if entries, _ := os.ReadDir(vol); len(entries) != 0 {
+		t.Fatalf("volume modified: %v", entries)
+	}
+}
+
+func TestSetupStageOutOfScopeSelection(t *testing.T) {
+	withOffline(t, false)
+	withVolumeCheck(t, func(string) error { return nil })
+	vol := t.TempDir()
+	rc, _, errs := runSetupTest([]string{"--usb-volume", vol, "--toolbox", "stock"}, "")
+	if rc != 1 || !strings.Contains(errs, "not implemented") {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	if entries, _ := os.ReadDir(vol); len(entries) != 0 {
+		t.Fatalf("volume modified: %v", entries)
+	}
+}
+
+func TestSetupGuidedDeclineWritesNothing(t *testing.T) {
+	withOffline(t, true)
+	vol := t.TempDir()
+	// Defaults through the questions, decline the write prompt (empty = No),
+	// then skip "Save debug log" so nothing is written into the working dir.
+	rc, _, errs := runSetupTest([]string{"--usb-volume", vol}, "\n\n\n\n\n\n")
+	if rc != 1 || !strings.Contains(errs, "Write these packages to") || !strings.Contains(errs, "Nothing was written") {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	if entries, _ := os.ReadDir(vol); len(entries) != 0 {
+		t.Fatalf("volume modified: %v", entries)
+	}
+}
+
+func TestSetupDryRunIgnoresUSBVolume(t *testing.T) {
+	withOffline(t, false)
+	vol := t.TempDir()
+	rc, _, errs := runSetupTest([]string{"--dry-run", "--usb-volume", vol, "--toolbox", "usb"}, "")
+	if rc != 0 {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	if entries, _ := os.ReadDir(vol); len(entries) != 0 {
+		t.Fatalf("dry run modified the volume: %v", entries)
 	}
 }
 
@@ -143,13 +203,13 @@ func TestSetupDebugLogFlag(t *testing.T) {
 	if n := len(readJSONL(t, path)); n != len(recs) {
 		t.Fatal("existing debug log modified")
 	}
-	// The not-implemented apply path is still logged with a typed reason.
+	// The missing-volume stage path is logged with a typed reason.
 	path2 := filepath.Join(dir, "apply.jsonl")
 	if rc, _, _ := runSetupTest([]string{"--usb-app", "awtrix", "--debug-log", path2}, ""); rc != 2 {
 		t.Fatal("want rc 2")
 	}
 	recs = readJSONL(t, path2)
-	if last := recs[len(recs)-1]; last.Reason != runlog.ReasonNotImplemented {
+	if last := recs[len(recs)-1]; last.Step != "stage" || last.Reason != runlog.ReasonInvalidSelection {
 		t.Fatalf("last %+v", last)
 	}
 }
