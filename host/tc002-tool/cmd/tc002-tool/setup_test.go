@@ -26,10 +26,13 @@ func (offlineResolver) Pinned(_ context.Context, p packages.Pinned) (packages.Ar
 }
 
 func withOffline(t *testing.T, terminal bool) {
-	oldR, oldT := setupResolver, setupIsTerminal
+	oldR, oldT, oldH := setupResolver, setupIsTerminal, setupHomeDir
 	setupResolver = offlineResolver{}
 	setupIsTerminal = func() bool { return terminal }
-	t.Cleanup(func() { setupResolver, setupIsTerminal = oldR, oldT })
+	// An empty home keeps guided runs independent of the developer's ~/.ssh.
+	home := t.TempDir()
+	setupHomeDir = func() (string, error) { return home, nil }
+	t.Cleanup(func() { setupResolver, setupIsTerminal, setupHomeDir = oldR, oldT, oldH })
 }
 
 func runSetupTest(args []string, stdin string) (int, string, string) {
@@ -78,8 +81,9 @@ func TestSetupRejectsBadInput(t *testing.T) {
 func TestSetupGuidedDryRunThenSaveLog(t *testing.T) {
 	withOffline(t, true)
 	logPath := filepath.Join(t.TempDir(), "guided.jsonl")
-	// USB app 2 (AWTRIX), Wi-Fi default (no), MCU default (no), internal default, toolbox default (usb), confirm default, save log path.
-	rc, out, errs := runSetupTest([]string{"--dry-run"}, "2\n\n\n\n\n\n"+logPath+"\n")
+	// USB app 2 (AWTRIX), Wi-Fi default (no), MCU default (no), internal default, toolbox default (usb),
+	// SSH key default (none found), confirm default, save log path.
+	rc, out, errs := runSetupTest([]string{"--dry-run"}, "2\n\n\n\n\n\n\n"+logPath+"\n")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}

@@ -60,6 +60,7 @@ var tagPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,40}$`)
 type stageSpec struct {
 	awtrix  *packages.Artifact // nil: app=keep
 	nshbox  *packages.Artifact // nil: toolbox=keep
+	sshKey  []byte             // nil: no key; else the authorized_keys file
 	maxSize int64              // upper bound of bytes written to FAT
 }
 
@@ -174,7 +175,7 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 			return err
 		}
 		// The archive size is only known now; re-check the space it needs.
-		need := int64(len(archive)) + spec.nshboxSize() + stageHeadroom
+		need := int64(len(archive)) + spec.nshboxSize() + int64(len(spec.sshKey)) + stageHeadroom
 		if free, ferr := freeSpace(s.VolumeRoot); ferr != nil {
 			return fmt.Errorf("free space check: %w", ferr)
 		} else if free < need {
@@ -231,6 +232,18 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 		line("toolbox_file", pkgDirName+"/"+name)
 		line("toolbox_sha256", art.SHA256)
 		line("toolbox_size", fmt.Sprint(len(data)))
+	}
+
+	if spec.sshKey != nil {
+		keySum := sha256Hex(spec.sshKey)
+		keyName, err := put(keySum+".pub", spec.sshKey)
+		if err != nil {
+			return err
+		}
+		line("ssh_key", "add")
+		line("ssh_key_file", pkgDirName+"/"+keyName)
+		line("ssh_key_sha256", keySum)
+		line("ssh_key_size", fmt.Sprint(len(spec.sshKey)))
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -295,8 +308,16 @@ func (s *USBStager) specFor(sel Selection) (*stageSpec, error) {
 			return nil, fmt.Errorf("%w: preview has no nshbox package", ErrInvalidSelection)
 		}
 	}
-	if spec.awtrix == nil && spec.nshbox == nil {
-		return nil, fmt.Errorf("%w: nothing to stage (the USB app and toolbox are both unchanged)", ErrInvalidSelection)
+	if sel.SSHKey != "" {
+		k, err := ParseSSHPublicKey([]byte(sel.SSHKey))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidSelection, err)
+		}
+		spec.sshKey = []byte(k.Line + "\n")
+		spec.maxSize += int64(len(spec.sshKey))
+	}
+	if spec.awtrix == nil && spec.nshbox == nil && spec.sshKey == nil {
+		return nil, fmt.Errorf("%w: nothing to stage (the USB app and toolbox are both unchanged and no SSH key was given)", ErrInvalidSelection)
 	}
 	for _, a := range []*packages.Artifact{spec.awtrix, spec.nshbox} {
 		if a == nil {

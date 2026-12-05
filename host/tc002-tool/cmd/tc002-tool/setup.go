@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -33,6 +34,9 @@ var (
 	setupVerifyVolume func(root string) error
 )
 
+// setupHomeDir locates ~/.ssh for guided key discovery; tests replace it.
+var setupHomeDir = os.UserHomeDir
+
 // setupIsTerminal decides whether guided prompts are possible.
 var setupIsTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
 
@@ -56,6 +60,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	wifiReplace := fs.Bool("wifi-replace", false, "Replace a Wi-Fi network the clock already has (default keeps it)")
 	wifiPwFile := fs.String("wifi-password-file", "", "Read the Wi-Fi password from the first line of this file (unattended use)")
 	wifiOpen := fs.Bool("wifi-open", false, "The Wi-Fi network is open (no password)")
+	sshKey := fs.String("ssh-key", "", "Add this SSH public key (e.g. ~/.ssh/id_ed25519.pub) to the USB system's root login")
 	nonInteractive := fs.Bool("non-interactive", false, "Never prompt; use flags and defaults")
 	usbVolume := fs.String("usb-volume", "", "Mounted TC002BOOT drive to stage packages on (required unless --dry-run)")
 	debugLog := fs.String("debug-log", "", "Write a sanitized JSON Lines debug log to this new file")
@@ -79,7 +84,8 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	selectionFlags := explicit["usb-app"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"] ||
-		explicit["wifi-ssid"] || explicit["wifi-replace"] || explicit["wifi-password-file"] || explicit["wifi-open"]
+		explicit["wifi-ssid"] || explicit["wifi-replace"] || explicit["wifi-password-file"] || explicit["wifi-open"] ||
+		explicit["ssh-key"]
 	guided := !*nonInteractive && !selectionFlags && !*asJSON && setupIsTerminal()
 	mode := "unattended"
 	if guided {
@@ -105,9 +111,26 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		sel.WifiPassword = pw
 	}
 	defer func() { sel.WifiPassword.Zero() }()
+	var sshKeys []installer.SSHPublicKey
+	if explicit["ssh-key"] {
+		k, err := installer.LoadSSHPublicKey(*sshKey)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: --ssh-key: %v\n", err)
+			_ = rec.Close()
+			return 2
+		}
+		if k.FromPrivate {
+			fmt.Fprintf(stderr, "Using the public key %s; the private key is never copied.\n", displayPath(k.Path))
+		}
+		sel.SSHKey, sshKeys = k.Line, []installer.SSHPublicKey{k}
+	} else if guided {
+		if home, err := setupHomeDir(); err == nil {
+			sshKeys, _ = installer.FindSSHPublicKeys(home)
+		}
+	}
 	rc := runSetupFlow(ctx, rec, setupFlow{
 		guided: guided, dryRun: *dryRun, volume: *usbVolume, asJSON: *asJSON, read: read, stdout: stdout, stderr: stderr,
-		sel: sel,
+		sel: sel, sshKeys: sshKeys,
 	})
 
 	if err := rec.Close(); err != nil {
@@ -126,6 +149,9 @@ type setupFlow struct {
 	stdout, stderr         io.Writer
 	sel                    installer.Selection
 	volume                 string
+	// sshKeys are the keys offered in guided mode, or the --ssh-key key; they
+	// map a selected key back to its private key for the next-step hint.
+	sshKeys []installer.SSHPublicKey
 }
 
 func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
@@ -139,7 +165,8 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 	defer func() { sel.WifiPassword.Zero() }()
 	if f.guided {
 		end := rec.Step("setup", "host", "guided")
-		sel, p, err = installer.RunGuided(ctx, &cliPrompter{in: f.read, out: f.stderr}, withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), loggingResolver{setupResolver, rec}, time.Now)
+		sel, p, err = installer.RunGuidedWith(ctx, &cliPrompter{in: f.read, out: f.stderr}, withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), loggingResolver{setupResolver, rec}, time.Now,
+			installer.GuidedOptions{OfferSSHKey: true, SSHKeys: f.sshKeys, PreselectSSHKey: true})
 		end(err)
 	} else {
 		end := rec.Step("setup", "host", "validate")
@@ -179,6 +206,12 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 		Values: map[string]string{"usbApp": string(sel.USBApp), "internalApp": string(sel.InternalApp),
 			"toolbox": string(sel.Toolbox), "mcuUpdate": strconv.FormatBool(sel.MCUUpdate), "wifi": wifi,
 			"downloadBytes": strconv.FormatInt(p.DownloadBytes, 10)}})
+	sshChoice := "none"
+	if p.SSHKey != nil {
+		sshChoice = p.SSHKey.Type
+	}
+	rec.Add(runlog.Record{Component: "sshkey", Target: "usb", Step: "selection", Outcome: runlog.OutcomeInfo,
+		Values: map[string]string{"choice": sshChoice}})
 	if f.asJSON {
 		_ = jsonEncoder(f.stdout).Encode(p)
 	} else {
@@ -223,8 +256,55 @@ func stageToVolume(ctx context.Context, rec *runlog.Recorder, f setupFlow, p *in
 		}
 		return 1
 	}
-	fmt.Fprintln(f.stderr, "Eject the drive, boot the clock from USB; the new app is tried once and kept only if healthy.")
+	sel := p.Selection
+	if sel.USBApp != installer.USBAppStock || sel.Toolbox != installer.ToolboxNeither || sel.SSHKey == "" {
+		fmt.Fprintln(f.stderr, "Eject the drive, boot the clock from USB; the new app is tried once and kept only if healthy.")
+	}
+	if p.SSHKey != nil {
+		rec.Add(runlog.Record{Component: "sshkey", Target: "usb", Step: "stage", Outcome: runlog.OutcomeOK,
+			Values: map[string]string{"choice": p.SSHKey.Type}})
+		printSSHNextSteps(f.stderr, p.SSHKey, identityFor(f.sshKeys, sel.SSHKey))
+	}
 	return 0
+}
+
+// printSSHNextSteps tells the user how to log in once the key is applied.
+func printSSHNextSteps(w io.Writer, k *installer.SSHKeySummary, identity string) {
+	login := "ssh root@<clock-ip>"
+	if identity != "" {
+		login = "ssh -i " + displayPath(identity) + " root@<clock-ip>"
+	}
+	fmt.Fprintf(w, "\nSSH key staged (%s %s). Next steps:\n", k.Type, k.Fingerprint)
+	fmt.Fprintln(w, "  1. Eject the drive, plug it into the clock and power-cycle the clock (unplug and replug its power).")
+	fmt.Fprintf(w, "  2. Once it has booted from USB, log in with:\n       %s\n", login)
+	if identity == "" {
+		fmt.Fprintf(w, "     using the private key that matches %s.\n", k.Fingerprint)
+	}
+	fmt.Fprintln(w, "     The clock's IP address is shown on the AWTRIX screen at startup, or in your router's list of devices.")
+	fmt.Fprintln(w, "  3. To check, put the drive back in this computer: tc002boot/provision/result.txt reports ssh=added")
+	fmt.Fprintln(w, "     (or ssh=present if the key was already there).")
+}
+
+// identityFor returns the private key path of the key whose line is line.
+func identityFor(keys []installer.SSHPublicKey, line string) string {
+	for _, k := range keys {
+		if k.Line == line {
+			return k.IdentityFile
+		}
+	}
+	return ""
+}
+
+// displayPath shortens a path under the home directory to "~/...".
+func displayPath(p string) string {
+	home, err := setupHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	if rel, err := filepath.Rel(home, p); err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+		return "~" + string(filepath.Separator) + rel
+	}
+	return p
 }
 
 func withExperimental(s installer.Selection, on bool) installer.Selection {

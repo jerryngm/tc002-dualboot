@@ -53,6 +53,9 @@ type Selection struct {
 	WifiSSID     string `json:"wifiSsid,omitempty"`
 	WifiReplace  bool   `json:"wifiReplace,omitempty"`
 	WifiPassword Secret `json:"-"`
+	// SSHKey, when set, is one canonical authorized_keys line the USB OS adds
+	// to Dropbear's root authorized_keys. It is public data.
+	SSHKey string `json:"sshKey,omitempty"`
 }
 
 // DefaultGuidedSelection is the preselection for a fresh guided setup.
@@ -70,6 +73,11 @@ func (s Selection) Normalize() Selection {
 	}
 	if s.Toolbox == "" {
 		s.Toolbox = ToolboxNeither
+	}
+	if s.SSHKey != "" {
+		if k, err := ParseSSHPublicKey([]byte(s.SSHKey)); err == nil {
+			s.SSHKey = k.Line
+		}
 	}
 	return s
 }
@@ -117,6 +125,11 @@ func (s Selection) validate() error {
 	} else if s.WifiReplace || s.WifiPassword.Len() > 0 {
 		return fmt.Errorf("a Wi-Fi password or replace choice needs a network name")
 	}
+	if s.SSHKey != "" {
+		if _, err := ParseSSHPublicKey([]byte(s.SSHKey)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -139,6 +152,7 @@ type SetupPreview struct {
 	USBBoot       string              `json:"usbBoot"`
 	UnpluggedBoot string              `json:"unpluggedBoot"`
 	Media         []string            `json:"requiredMedia"`
+	SSHKey        *SSHKeySummary      `json:"sshKey,omitempty"`
 	Warnings      []string            `json:"warnings"`
 	Implemented   bool                `json:"implemented"`
 	GeneratedAt   time.Time           `json:"generatedAt"`
@@ -167,6 +181,7 @@ const (
 	usbToolboxPath   = "TC002DATA:/tc002/tools/bin/nshbox (mounted as /data/tc002/tools/bin/nshbox)"
 	stockToolboxPath = "internal /data/bin/nshbox (JFFS2 data partition)"
 	usbAtomicPath    = "TC002DATA:/atomicstack"
+	usbSSHKeyPath    = "TC002DATA:/etc/dropbear/authorized_keys"
 	internalResPath  = "internal mtd3 res"
 )
 
@@ -260,6 +275,17 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 				Note: "writes the internal data partition"})
 			p.Warnings = append(p.Warnings, "Stock toolbox placement writes to the internal /data partition.")
 		}
+	}
+	if sel.SSHKey != "" {
+		k, err := ParseSSHPublicKey([]byte(sel.SSHKey))
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidSelection, err)
+		}
+		sum := k.Summary()
+		p.SSHKey = &sum
+		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbSSHKeyPath,
+			What: "SSH key: " + k.Type + " " + k.Fingerprint,
+			Note: "added for root when the clock boots from USB; existing keys are kept"})
 	}
 	if sel.USBApp == USBAppAtomic || sel.InternalApp == InternalAppAtomic || sel.MCUUpdate ||
 		sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth {

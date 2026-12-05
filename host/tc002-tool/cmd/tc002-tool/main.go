@@ -53,7 +53,8 @@ Per-command flags:
   uninstall       --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes
   restore-block4  --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes
   setup           --dry-run, --usb-app stock|awtrix|atomicstack, --internal-app stock|atomicstack,
-                  --toolbox usb|stock|both|neither, --mcu-update, --experimental, --json
+                  --toolbox usb|stock|both|neither, --mcu-update, --experimental, --json,
+                  --usb-volume <TC002BOOT root>, --ssh-key <public key file>
 
 Wi-Fi ADB (:5555) Note:
   Stock factory firmware exposes Wi-Fi ADB on TCP :5555.

@@ -20,6 +20,7 @@ const (
 	QuestionMCUUpdate   QuestionID = "mcuUpdate"
 	QuestionInternalApp QuestionID = "internalApp"
 	QuestionToolbox     QuestionID = "toolbox"
+	QuestionSSHKey      QuestionID = "sshKey"
 	QuestionConfirm     QuestionID = "confirm"
 )
 
@@ -132,11 +133,27 @@ func GuidedQuestion(id QuestionID, sel Selection) Question {
 	return Question{ID: id}
 }
 
+// GuidedOptions adds optional questions to RunGuidedWith.
+type GuidedOptions struct {
+	// OfferSSHKey asks QuestionSSHKey with SSHKeys as the choices (usually
+	// FindSSHPublicKeys). With no keys, only "Don't add a key" is offered.
+	OfferSSHKey bool
+	SSHKeys     []SSHPublicKey
+	// PreselectSSHKey defaults the SSH question to the first key; set it only
+	// for a fresh setup.
+	PreselectSSHKey bool
+}
+
 // RunGuided walks the questions starting from base (DefaultGuidedSelection for
 // a fresh setup, or the current selection when updating), resolves a preview
 // and asks for confirmation. It returns the confirmed selection and preview.
 // Nothing is written; on cancellation the caller's state is unchanged.
 func RunGuided(ctx context.Context, p Prompter, base Selection, r Resolver, now func() time.Time) (Selection, *SetupPreview, error) {
+	return RunGuidedWith(ctx, p, base, r, now, GuidedOptions{})
+}
+
+// RunGuidedWith is RunGuided with optional questions.
+func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, now func() time.Time, opts GuidedOptions) (Selection, *SetupPreview, error) {
 	if now == nil {
 		now = time.Now
 	}
@@ -144,7 +161,11 @@ func RunGuided(ctx context.Context, p Prompter, base Selection, r Resolver, now 
 	if err := sel.Validate(); err != nil {
 		return Selection{}, nil, err
 	}
-	order := []QuestionID{QuestionUSBApp, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionConfirm}
+	order := []QuestionID{QuestionUSBApp, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox}
+	if opts.OfferSSHKey {
+		order = append(order, QuestionSSHKey)
+	}
+	order = append(order, QuestionConfirm)
 	for i := 0; i < len(order); {
 		if err := ctx.Err(); err != nil {
 			return Selection{}, nil, err
@@ -170,6 +191,8 @@ func RunGuided(ctx context.Context, p Prompter, base Selection, r Resolver, now 
 			}
 			q = Question{ID: id, Title: "Review the planned changes", Default: "yes", Preview: preview,
 				Options: []Option{{Value: "yes", Label: "Continue"}, {Value: "no", Label: "Cancel"}}}
+		} else if id == QuestionSSHKey {
+			q = SSHKeyQuestion(opts.SSHKeys, sel, opts.PreselectSSHKey)
 		} else {
 			q = GuidedQuestion(id, sel)
 		}
@@ -209,6 +232,15 @@ func RunGuided(ctx context.Context, p Prompter, base Selection, r Resolver, now 
 			sel.InternalApp = InternalAppChoice(ans)
 		case QuestionToolbox:
 			sel.Toolbox = ToolboxTarget(ans)
+		case QuestionSSHKey:
+			sel.SSHKey = ""
+			opts.PreselectSSHKey = false // a revisit keeps the answer, including "none"
+			for _, k := range opts.SSHKeys {
+				if k.Path == ans {
+					sel.SSHKey = k.Line
+					break
+				}
+			}
 		case QuestionConfirm:
 			if ans != "yes" {
 				return Selection{}, nil, ErrGuidedCancelled
