@@ -972,6 +972,388 @@ static void test_live_handoff(void) {
 }
 #endif
 
+/* ---- Boot switcher: USB app choice ---- */
+
+static void make_boot_dir(char *dir_out, size_t sz) {
+    snprintf(dir_out, sz, "/tmp/tc002_sw_test_XXXXXX");
+    if (!mkdtemp(dir_out)) {
+        perror("mkdtemp");
+        exit(1);
+    }
+}
+
+static void put_file(const char *dir, const char *name, const char *text) {
+    char p[512];
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    write_text(p, text);
+}
+
+static int file_is(const char *dir, const char *name, const char *want) {
+    char p[512], buf[256];
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    if (!want)
+        return access(p, F_OK) != 0;
+    return read_text(p, buf, sizeof(buf)) == 0 && strcmp(buf, want) == 0;
+}
+
+static int parse_apps_text(const char *text, struct switcher_apps *apps) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s", text);
+    return switcher_parse_apps(buf, apps);
+}
+
+static void test_switcher_usb_apps_parse(void) {
+    struct switcher_apps a;
+    CHECK(parse_apps_text("schema=1\ncurrent=awtrix\navailable=awtrix,atomicstack,stock\n"
+                          "reverted=atomicstack\n", &a) == 0, "valid usb.apps parses");
+    CHECK(a.current == SWITCHER_APP_AWTRIX && a.reverted == SWITCHER_APP_ATOMICSTACK &&
+          a.available == 7u, "valid usb.apps fields");
+    CHECK(parse_apps_text("schema=1\ncurrent=stock\navailable=stock", &a) == 0 &&
+          a.available == (1u << SWITCHER_APP_STOCK) && a.reverted == -1,
+          "stock-only usb.apps without trailing newline parses");
+    CHECK(parse_apps_text("schema=1\ncurrent=awtrix\navailable=awtrix,stock\nreverted=\n", &a) == 0 &&
+          a.reverted == -1, "empty reverted is accepted as none");
+
+    static const char *const bad[] = {
+        "",
+        "current=awtrix\nschema=1\navailable=awtrix,stock\n",          /* schema not first */
+        "schema=2\ncurrent=awtrix\navailable=awtrix,stock\n",          /* unknown schema */
+        "schema=1\ncurrent=awtrix\n",                                  /* missing available */
+        "schema=1\navailable=awtrix,stock\n",                          /* missing current */
+        "schema=1\ncurrent=awtrix\navailable=awtrix\n",                /* stock not listed */
+        "schema=1\ncurrent=atomicstack\navailable=awtrix,stock\n",     /* current unavailable */
+        "schema=1\ncurrent=awtrix\navailable=awtrix,nshbox,stock\n",   /* unknown app */
+        "schema=1\ncurrent=awtrix\navailable=awtrix,awtrix,stock\n",   /* duplicate app */
+        "schema=1\ncurrent=awtrix\navailable=awtrix,,stock\n",         /* empty item */
+        "schema=1\ncurrent=awtrix\navailable=awtrix,stock\nreverted=x\n",
+        "schema=1\ncurrent=awtrix\ncurrent=awtrix\navailable=awtrix,stock\n",
+        "schema=1\r\ncurrent=awtrix\r\navailable=awtrix,stock\r\n",   /* CRLF */
+        "schema=1\ncurrent=AWTRIX\navailable=AWTRIX,stock\n",          /* case */
+        "schema=1\ncurrent=awtrix\navailable=awtrix,stock\n\n",        /* blank line */
+        "schema=1\ncurrent=awtrix\navailable=awtrix,stock\nextra=1\n", /* unknown key */
+        "schema=1\ncurrent=awtrix\navailable=awtrix,stock\njunk\n",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        a.available = 99u;
+        if (parse_apps_text(bad[i], &a) == 0 || a.available != 99u) {
+            fprintf(stderr, "FAIL [%s]: malformed usb.apps #%zu accepted\n", __func__, i);
+            g_fail++;
+            return;
+        }
+    }
+
+    char dir[256];
+    make_boot_dir(dir, sizeof(dir));
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0, "open boot dir");
+    CHECK(switcher_read_apps(fd, &a) == 1, "missing usb.apps reports absent");
+    CHECK(switcher_read_app(fd) == -1, "missing usb.app reports none");
+    CHECK(switcher_app_allowed(fd, "atomicstack") && switcher_app_allowed(fd, "stock") &&
+          !switcher_app_allowed(fd, "nshbox") && !switcher_app_allowed(fd, "") &&
+          !switcher_app_allowed(fd, "awtrix "), "without usb.apps only the allowlist applies");
+
+    put_file(dir, "usb.apps", "schema=1\ncurrent=awtrix\navailable=awtrix,stock\n");
+    CHECK(switcher_read_apps(fd, &a) == 0 && a.current == SWITCHER_APP_AWTRIX, "read usb.apps");
+    CHECK(switcher_app_allowed(fd, "awtrix") && switcher_app_allowed(fd, "stock") &&
+          !switcher_app_allowed(fd, "atomicstack"), "usb.apps limits apps to available ones");
+
+    char big[400];
+    memset(big, 'a', sizeof(big) - 1);
+    big[sizeof(big) - 1] = 0;
+    memcpy(big, "schema=1\ncurrent=awtrix\navailable=awtrix,stock\nreverted=", 56);
+    put_file(dir, "usb.apps", big);
+    CHECK(switcher_read_apps(fd, &a) == -1, "oversized usb.apps rejected");
+    CHECK(!switcher_app_allowed(fd, "awtrix"), "unreadable usb.apps allows nothing");
+
+    char p[512];
+    snprintf(p, sizeof(p), "%s/usb.apps", dir);
+    int wfd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(wfd >= 0 && write(wfd, "schema=1\ncurrent=awtrix\0\navailable=awtrix,stock\n", 48) == 48,
+          "write usb.apps with NUL");
+    close(wfd);
+    CHECK(switcher_read_apps(fd, &a) == -1, "usb.apps with NUL rejected");
+    unlink(p);
+    CHECK(symlink("/etc/passwd", p) == 0, "symlink usb.apps");
+    CHECK(switcher_read_apps(fd, &a) == -1, "symlinked usb.apps rejected");
+    unlink(p);
+
+    put_file(dir, "usb.app", "atomicstack\n");
+    CHECK(switcher_read_app(fd) == SWITCHER_APP_ATOMICSTACK, "usb.app read");
+    put_file(dir, "usb.app", "stock");
+    CHECK(switcher_read_app(fd) == SWITCHER_APP_STOCK, "usb.app without newline read");
+    put_file(dir, "usb.app", "nshbox\n");
+    CHECK(switcher_read_app(fd) == -1, "unknown usb.app rejected");
+    put_file(dir, "usb.app", "awtrix\n\n");
+    CHECK(switcher_read_app(fd) == -1, "usb.app with extra line rejected");
+    unlink(p);
+    snprintf(p, sizeof(p), "%s/usb.app", dir);
+    unlink(p);
+    close(fd);
+    rmdir(dir);
+    g_pass++;
+}
+
+static void test_switcher_commit_app(void) {
+    char dir[256], p[512];
+    make_boot_dir(dir, sizeof(dir));
+    int fd = open(dir, O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0, "open boot dir");
+
+    put_file(dir, "softboot.fail", "1\n");
+    CHECK(switcher_commit_mode(fd, "usb", "atomicstack") == 0, "usb with app commits");
+    CHECK(file_is(dir, "usb.app", "atomicstack\n") && file_is(dir, "boot.mode", "usb\n") &&
+          file_is(dir, "switcher.log", "usb atomicstack\n") && file_is(dir, "softboot.fail", NULL),
+          "usb with app writes usb.app, boot.mode and log");
+
+    CHECK(switcher_commit_mode(fd, "stock", NULL) == 0, "stock commits");
+    CHECK(file_is(dir, "usb.app", "atomicstack\n") && file_is(dir, "boot.mode", "stock\n") &&
+          file_is(dir, "switcher.log", "stock\n"), "stock leaves usb.app untouched");
+
+    CHECK(switcher_commit_mode(fd, "usb", NULL) == 0, "usb without app commits");
+    CHECK(file_is(dir, "usb.app", "atomicstack\n") && file_is(dir, "boot.mode", "usb\n") &&
+          file_is(dir, "switcher.log", "usb\n"), "usb without app leaves usb.app untouched");
+
+    CHECK(switcher_commit_mode(fd, "stock", "awtrix") < 0 &&
+          switcher_commit_mode(fd, "usb", "nshbox") < 0 &&
+          switcher_commit_mode(fd, "usb", "awtrix\n") < 0, "invalid app combinations refused");
+    CHECK(file_is(dir, "usb.app", "atomicstack\n") && file_is(dir, "boot.mode", "usb\n") &&
+          file_is(dir, "switcher.log", "usb\n"), "refused commits write nothing");
+
+    /* Ordering: a boot.mode that cannot be replaced still leaves the new
+     * usb.app behind, so usb.app is written first. */
+    snprintf(p, sizeof(p), "%s/boot.mode", dir);
+    unlink(p);
+    mkdir(p, 0755);
+    char inner[600];
+    snprintf(inner, sizeof(inner), "%s/keep", p);
+    write_text(inner, "x");
+    CHECK(switcher_commit_mode(fd, "usb", "awtrix") < 0, "blocked boot.mode fails the commit");
+    CHECK(file_is(dir, "usb.app", "awtrix\n"), "usb.app written before boot.mode");
+    unlink(inner);
+    rmdir(p);
+
+    /* A usb.app that cannot be replaced stops the commit before boot.mode. */
+    snprintf(p, sizeof(p), "%s/usb.app", dir);
+    unlink(p);
+    mkdir(p, 0755);
+    snprintf(inner, sizeof(inner), "%s/keep", p);
+    write_text(inner, "x");
+    CHECK(switcher_commit_mode(fd, "usb", "awtrix") < 0, "blocked usb.app fails the commit");
+    CHECK(file_is(dir, "boot.mode", NULL), "boot.mode not written when usb.app fails");
+    unlink(inner);
+    rmdir(p);
+
+    const char *names[] = {"switcher.log", "usb.app", "boot.mode", "softboot.fail"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        snprintf(p, sizeof(p), "%s/%s", dir, names[i]);
+        unlink(p);
+    }
+    close(fd);
+    CHECK(rmdir(dir) == 0, "no temporary files left behind");
+    g_pass++;
+}
+
+#if defined(__linux__) && defined(TC002_SWITCHER_TEST)
+/* Drive the real HTTP handler on loopback against a temporary tc002boot. */
+static int http(int port, const char *req, char *resp, size_t cap) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((unsigned short)port),
+                               .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}};
+    if (sock < 0 || connect(sock, (struct sockaddr *)&addr, sizeof(addr))) {
+        if (sock >= 0) close(sock);
+        return -1;
+    }
+    size_t len = strlen(req), done = 0;
+    while (done < len) {
+        ssize_t n = send(sock, req + done, len - done, 0);
+        if (n <= 0) { close(sock); return -1; }
+        done += (size_t)n;
+    }
+    size_t got = 0;
+    ssize_t n;
+    while (got < cap - 1 && (n = recv(sock, resp + got, cap - 1 - got, 0)) > 0)
+        got += (size_t)n;
+    resp[got] = 0;
+    close(sock);
+    int code = 0;
+    return sscanf(resp, "HTTP/1.1 %d", &code) == 1 ? code : -1;
+}
+
+static int post(int port, const char *path, const char *cookie, const char *body,
+                char *resp, size_t cap) {
+    char req[1024];
+    snprintf(req, sizeof(req),
+             "POST %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nOrigin: http://127.0.0.1:%d\r\n"
+             "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %zu\r\n"
+             "%s%s%s\r\n%s",
+             path, port, port, strlen(body), cookie ? "Cookie: tc002=" : "", cookie ? cookie : "",
+             cookie ? "\r\n" : "", body);
+    return http(port, req, resp, cap);
+}
+
+static int get(int port, const char *path, const char *cookie, char *resp, size_t cap) {
+    char req[512];
+    snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n%s%s%s\r\n", path, port,
+             cookie ? "Cookie: tc002=" : "", cookie ? cookie : "", cookie ? "\r\n" : "");
+    return http(port, req, resp, cap);
+}
+
+static int copy_after(const char *hay, const char *marker, char out[65]) {
+    const char *p = strstr(hay, marker);
+    if (!p || strspn(p + strlen(marker), "0123456789abcdef") < 64)
+        return -1;
+    memcpy(out, p + strlen(marker), 64);
+    out[64] = 0;
+    return 0;
+}
+
+static void test_switcher_web_apps(void) {
+    char dir[256], resp[8192], body[256], cookie[65], token[65];
+    make_boot_dir(dir, sizeof(dir));
+    put_file(dir, "switcher.auth", "unclaimed\n");
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    CHECK(dfd >= 0 && switcher_set(dfd, "test-password") == 0, "seed switcher password");
+    close(dfd);
+
+    int port = 18000 + (int)(getpid() % 2000);
+    int ready[2];
+    CHECK(pipe(ready) == 0, "ready pipe");
+    pid_t child = fork();
+    CHECK(child >= 0, "fork web switcher");
+    if (child == 0) {
+        close(ready[0]);
+        setenv("TC002_WEB_TEST_ROOT", dir, 1);
+        setenv("TC002_WEB_NO_REBOOT", "1", 1);
+        alarm(60);
+        _exit(switcher_web(port, ready[1]));
+    }
+    close(ready[1]);
+    char r = 0;
+    ssize_t rn = read(ready[0], &r, 1);
+    close(ready[0]);
+    int ok = 0;
+    do {
+        if (rn != 1 || r != 'R') break;
+
+        if (post(port, "/login", NULL, "password=test-password", resp, sizeof resp) != 303 ||
+            copy_after(resp, "Set-Cookie: tc002=", cookie)) break;
+
+        /* Without usb.apps the page keeps the single Boot USB button. */
+        if (get(port, "/", cookie, resp, sizeof resp) != 200 || copy_after(resp, "name=\"token\" value=\"", token) ||
+            !strstr(resp, ">Boot USB</button>") || strstr(resp, "Boot USB &middot;")) {
+            fprintf(stderr, "FAIL: fallback page\n"); break;
+        }
+        if (get(port, "/api/status", NULL, resp, sizeof resp) != 200 || strstr(resp, "usb_app")) {
+            fprintf(stderr, "FAIL: status without usb.apps\n"); break;
+        }
+
+        put_file(dir, "usb.apps", "schema=1\ncurrent=awtrix\navailable=awtrix,atomicstack,stock\n"
+                                  "reverted=atomicstack\n");
+        put_file(dir, "usb.app", "awtrix\n");
+        if (get(port, "/", cookie, resp, sizeof resp) != 200 ||
+            !strstr(resp, "value=\"stock\">Boot stock</button>") ||
+            !strstr(resp, "value=\"awtrix\">Boot USB &middot; AWTRIX</button>") ||
+            !strstr(resp, "value=\"atomicstack\">Boot USB &middot; Atomicstack</button>") ||
+            strstr(resp, ">Boot USB</button>") || strstr(resp, "Ulanzi UI</button>") ||
+            !strstr(resp, "Atomicstack did not start correctly last time; the clock went back to AWTRIX.") ||
+            !strstr(resp, "Selected: AWTRIX; last USB boot: AWTRIX") || !strstr(resp, "</form></html>")) {
+            fprintf(stderr, "FAIL: per-app page\n%s\n", resp); break;
+        }
+        if (get(port, "/", NULL, resp, sizeof resp) != 200 || strstr(resp, "Boot USB")) {
+            fprintf(stderr, "FAIL: signed-out page shows switch buttons\n"); break;
+        }
+        if (get(port, "/api/status", NULL, resp, sizeof resp) != 200 ||
+            !strstr(resp, "\"usb_app\":\"awtrix\",\"usb_apps\":[\"awtrix\",\"atomicstack\",\"stock\"],"
+                          "\"reverted\":\"atomicstack\"}") ||
+            !strstr(resp, "\"boot_mode\":\"usb\"")) {
+            fprintf(stderr, "FAIL: status fields\n%s\n", resp); break;
+        }
+
+        /* Only stock as a non-USB app: fall back to the single button. */
+        put_file(dir, "usb.apps", "schema=1\ncurrent=stock\navailable=stock\n");
+        if (get(port, "/", cookie, resp, sizeof resp) != 200 || !strstr(resp, ">Boot USB</button>") ||
+            strstr(resp, "&middot;")) {
+            fprintf(stderr, "FAIL: stock-only fallback\n"); break;
+        }
+        /* Malformed usb.apps: fall back and omit the list from status. */
+        put_file(dir, "usb.apps", "schema=1\ncurrent=awtrix\navailable=awtrix,<b>,stock\n");
+        if (get(port, "/", cookie, resp, sizeof resp) != 200 || !strstr(resp, ">Boot USB</button>") ||
+            strstr(resp, "<b>")) {
+            fprintf(stderr, "FAIL: malformed fallback\n"); break;
+        }
+        if (get(port, "/api/status", NULL, resp, sizeof resp) != 200 || strstr(resp, "usb_apps") ||
+            !strstr(resp, "\"usb_app\":\"awtrix\"")) {
+            fprintf(stderr, "FAIL: malformed status\n"); break;
+        }
+
+        put_file(dir, "usb.apps", "schema=1\ncurrent=awtrix\navailable=awtrix,stock\n");
+        /* Rejections write nothing. */
+        static const char *const rejected[] = {"mode=usb&app=atomicstack", "mode=usb&app=nshbox",
+                                               "mode=usb&app=", "mode=stock&app=awtrix",
+                                               "mode=usb&app=awtrix&app=stock"};
+        int bad = 0;
+        for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+            snprintf(body, sizeof body, "%s&token=%s", rejected[i], token);
+            if (post(port, "/switch", cookie, body, resp, sizeof resp) != 400 ||
+                !file_is(dir, "usb.app", "awtrix\n") || !file_is(dir, "boot.mode", NULL) ||
+                !file_is(dir, "switcher.log", NULL)) {
+                fprintf(stderr, "FAIL: rejected body %s\n", rejected[i]);
+                bad = 1;
+                break;
+            }
+        }
+        if (bad) break;
+
+        snprintf(body, sizeof body, "mode=usb&app=stock&token=%s", token);
+        if (post(port, "/switch", cookie, body, resp, sizeof resp) != 200 ||
+            !file_is(dir, "usb.app", "stock\n") || !file_is(dir, "boot.mode", "usb\n") ||
+            !file_is(dir, "switcher.log", "usb stock\n")) {
+            fprintf(stderr, "FAIL: usb app=stock\n"); break;
+        }
+        snprintf(body, sizeof body, "token=%s&mode=usb&app=awtrix", token);
+        if (post(port, "/switch", cookie, body, resp, sizeof resp) != 200 ||
+            !file_is(dir, "usb.app", "awtrix\n") || !file_is(dir, "boot.mode", "usb\n") ||
+            !file_is(dir, "switcher.log", "usb awtrix\n")) {
+            fprintf(stderr, "FAIL: usb app=awtrix\n"); break;
+        }
+        snprintf(body, sizeof body, "mode=stock&token=%s", token);
+        if (post(port, "/switch", cookie, body, resp, sizeof resp) != 200 ||
+            !file_is(dir, "usb.app", "awtrix\n") || !file_is(dir, "boot.mode", "stock\n") ||
+            !file_is(dir, "switcher.log", "stock\n")) {
+            fprintf(stderr, "FAIL: stock leaves usb.app\n"); break;
+        }
+        /* Without usb.apps, any allowlisted app is accepted. */
+        char p[512];
+        snprintf(p, sizeof p, "%s/usb.apps", dir);
+        unlink(p);
+        snprintf(body, sizeof body, "mode=usb&app=atomicstack&token=%s", token);
+        if (post(port, "/switch", cookie, body, resp, sizeof resp) != 200 ||
+            !file_is(dir, "usb.app", "atomicstack\n") || !file_is(dir, "boot.mode", "usb\n")) {
+            fprintf(stderr, "FAIL: allowlisted app without usb.apps\n"); break;
+        }
+        /* The CSRF token is still required with an app. */
+        snprintf(body, sizeof body, "mode=usb&app=awtrix&token=%064d", 0);
+        if (post(port, "/switch", cookie, body, resp, sizeof resp) != 403 ||
+            !file_is(dir, "usb.app", "atomicstack\n")) {
+            fprintf(stderr, "FAIL: token required\n"); break;
+        }
+        ok = 1;
+    } while (0);
+    kill(child, SIGTERM);
+    int status;
+    waitpid(child, &status, 0);
+    const char *names[] = {"switcher.log", "usb.app", "usb.apps", "boot.mode", "switcher.auth"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char p[512];
+        snprintf(p, sizeof p, "%s/%s", dir, names[i]);
+        unlink(p);
+    }
+    rmdir(dir);
+    CHECK(ok, "web switcher USB app flow");
+    g_pass++;
+}
+#endif
+
 int main(int argc, char **argv) {
 #ifdef TC002_HANDOFF_TEST
     if (argc == 2 && !strcmp(argv[1], "--stock-web")) {
@@ -998,6 +1380,11 @@ int main(int argc, char **argv) {
     test_fallback_unmount_order_and_log_after_init_module_fail();
     test_static_fixtures();
     test_stock_routing();
+    test_switcher_usb_apps_parse();
+    test_switcher_commit_app();
+#if defined(__linux__) && defined(TC002_SWITCHER_TEST)
+    test_switcher_web_apps();
+#endif
 #ifdef TC002_HANDOFF_TEST
     test_live_handoff();
 #endif

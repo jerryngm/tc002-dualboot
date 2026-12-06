@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -225,7 +226,7 @@ static int decode(char *s) {
     return 0;
 }
 struct form {
-    char *password, *token, *mode;
+    char *password, *token, *mode, *app;
 };
 static int parse_form(char *body, struct form *f) {
     char *pair;
@@ -239,6 +240,7 @@ static int parse_form(char *body, struct form *f) {
         char **slot = !strcmp(pair, "password") ? &f->password
                       : !strcmp(pair, "token")  ? &f->token
                       : !strcmp(pair, "mode")   ? &f->mode
+                      : !strcmp(pair, "app")    ? &f->app
                                                 : NULL;
         if (!slot || *slot)
             return -1;
@@ -278,6 +280,32 @@ static int has_cookie(const char *cookies, const char *value) {
 static int origin_ok(const struct request *r) {
     return r->origin && r->host && *r->host && !strncasecmp(r->origin, "http://", 7) &&
            !strcasecmp(r->origin + 7, r->host) && strpbrk(r->host, " /@?#\\") == NULL;
+}
+/* Bounded appender: once anything is truncated the buffer is marked failed
+ * and the caller must not send it, so no partial markup ever leaves. */
+struct buf {
+    char *p;
+    size_t cap, len;
+    bool bad;
+};
+static void put(struct buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void put(struct buf *b, const char *fmt, ...) {
+    if (b->bad)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b->p + b->len, b->cap - b->len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= b->cap - b->len) {
+        b->bad = true;
+        b->p[b->len] = 0;
+    } else
+        b->len += (size_t)n;
+}
+/* Labels come from the fixed allowlist only; file content is never echoed. */
+static const char *app_label(int i) {
+    static const char *const labels[SWITCHER_APP_COUNT] = {"AWTRIX", "Atomicstack", "Ulanzi UI"};
+    return i >= 0 && i < SWITCHER_APP_COUNT ? labels[i] : "Unknown";
 }
 static void status_page(int fd, int dir, int auth, const struct session *session, bool json) {
     struct utsname u;
@@ -319,35 +347,83 @@ static void status_page(int fd, int dir, int auth, const struct session *session
     const char *running = usb ? "usb" : "stock",
                *mode = dir >= 0 && switcher_mode(dir) ? "stock" : "usb";
     bool fail = dir >= 0 && !faccessat(dir, "softboot.fail", F_OK, 0);
-    char page[4096];
+    struct switcher_apps apps = {0, -1, -1};
+    bool apps_known = dir >= 0 && switcher_read_apps(dir, &apps) == 0;
+    int pick = dir >= 0 ? switcher_read_app(dir) : -1;
+    bool choose = apps_known && (apps.available & ~(1u << SWITCHER_APP_STOCK));
+    char page[6144];
+    struct buf b = {page, sizeof page, 0, false};
     if (json) {
-        snprintf(page, sizeof page,
-                 "{\"running\":\"%s\",\"boot_mode\":\"%s\",\"softboot\":%s,"
-                 "\"usb_booted\":%s,\"sda1_ready\":%s,\"softboot_fail\":%s,\"kernel\":\"%s\","
-                 "\"uptime_sec\":%ld}\n",
-                 running, mode, soft ? "true" : "false", usb ? "true" : "false",
-                 dir >= 0 ? "true" : "false", fail ? "true" : "false", kernel, uptime);
-        reply(fd, 200, "application/json", "", page);
+        put(&b,
+            "{\"running\":\"%s\",\"boot_mode\":\"%s\",\"softboot\":%s,"
+            "\"usb_booted\":%s,\"sda1_ready\":%s,\"softboot_fail\":%s,\"kernel\":\"%s\","
+            "\"uptime_sec\":%ld",
+            running, mode, soft ? "true" : "false", usb ? "true" : "false",
+            dir >= 0 ? "true" : "false", fail ? "true" : "false", kernel, uptime);
+        if (pick >= 0)
+            put(&b, ",\"usb_app\":\"%s\"", switcher_app_name(pick));
+        if (apps_known) {
+            put(&b, ",\"usb_apps\":[");
+            const char *sep = "";
+            for (int i = 0; i < SWITCHER_APP_COUNT; i++)
+                if (apps.available & (1u << i)) {
+                    put(&b, "%s\"%s\"", sep, switcher_app_name(i));
+                    sep = ",";
+                }
+            put(&b, "]");
+            if (apps.reverted >= 0)
+                put(&b, ",\"reverted\":\"%s\"", switcher_app_name(apps.reverted));
+        }
+        put(&b, "}\n");
+        if (b.bad)
+            message(fd, 503, "Status unavailable.\n");
+        else
+            reply(fd, 200, "application/json", "", page);
         return;
     }
-    char form[700];
-    if (session)
-        snprintf(form, sizeof form,
-                 "<form method=\"POST\" action=\"/switch\"><input type=\"hidden\" name=\"token\" "
-                 "value=\"%s\">"
-                 "<button name=\"mode\" value=\"usb\">Boot USB</button> <button name=\"mode\" "
-                 "value=\"stock\">Boot stock</button></form>",
-                 session->token);
+    char form[1600];
+    struct buf fb = {form, sizeof form, 0, false};
+    if (apps_known && apps.reverted >= 0)
+        put(&fb, "<p><strong>%s did not start correctly last time; the clock went back to %s.</strong></p>",
+            app_label(apps.reverted), app_label(apps.current));
+    if (session && choose) {
+        static const char head[] = "<form method=\"POST\" action=\"/switch\" style=\"display:inline\">"
+                                   "<input type=\"hidden\" name=\"token\" value=\"%s\">";
+        put(&fb, head, session->token);
+        put(&fb, "<button name=\"mode\" value=\"stock\">Boot stock</button></form>");
+        for (int i = 0; i < SWITCHER_APP_COUNT; i++) {
+            if (i == SWITCHER_APP_STOCK || !(apps.available & (1u << i)))
+                continue;
+            put(&fb, " ");
+            put(&fb, head, session->token);
+            put(&fb,
+                "<input type=\"hidden\" name=\"mode\" value=\"usb\"><button name=\"app\" "
+                "value=\"%s\">Boot USB &middot; %s</button></form>",
+                switcher_app_name(i), app_label(i));
+        }
+    } else if (session)
+        put(&fb,
+            "<form method=\"POST\" action=\"/switch\"><input type=\"hidden\" name=\"token\" "
+            "value=\"%s\">"
+            "<button name=\"mode\" value=\"usb\">Boot USB</button> <button name=\"mode\" "
+            "value=\"stock\">Boot stock</button></form>",
+            session->token);
     else if (auth < 0)
-        snprintf(form, sizeof form, "<p>Credential storage unavailable. Check TC002BOOT.</p>");
+        put(&fb, "<p>Credential storage unavailable. Check TC002BOOT.</p>");
     else
-        snprintf(form, sizeof form,
-                 "<form method=\"POST\" action=\"/%s\"><label>%s <input name=\"password\" "
-                 "type=\"password\" "
-                 "required autocomplete=\"%s-password\"></label> <button>%s</button></form>",
-                 auth ? "login" : "claim", auth ? "Password" : "Create a password",
-                 auth ? "current" : "new", auth ? "Log in" : "Claim clock");
-    snprintf(page, sizeof page,
+        put(&fb,
+            "<form method=\"POST\" action=\"/%s\"><label>%s <input name=\"password\" "
+            "type=\"password\" "
+            "required autocomplete=\"%s-password\"></label> <button>%s</button></form>",
+            auth ? "login" : "claim", auth ? "Password" : "Create a password",
+            auth ? "current" : "new", auth ? "Log in" : "Claim clock");
+    char usb_app[96] = "";
+    if (pick >= 0 || apps_known)
+        snprintf(usb_app, sizeof usb_app, "<dt>USB app</dt><dd>%s%s%s%s</dd>",
+                 pick >= 0 ? "Selected: " : "", pick >= 0 ? app_label(pick) : "",
+                 pick >= 0 && apps_known ? "; last USB boot: " : apps_known ? "Last USB boot: " : "",
+                 apps_known ? app_label(apps.current) : "");
+    put(&b,
              "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" "
              "content=\"width=device-width,initial-scale=1\">"
              "<title>TC002 boot switcher</title><style>:root{color-scheme:dark}body{font:1rem/1.55 "
@@ -359,11 +435,16 @@ static void status_page(int fd, int dir, int auth, const struct session *session
              "dt><dd>%ld seconds</dd>"
              "<dt>Memory</dt><dd>%ld kB available of %ld "
              "kB</dd><dt>TC002BOOT</dt><dd>%s</dd><dt>Boot mode</dt><dd>%s</dd>"
-             "<dt>Softboot failure marker</dt><dd>%s</dd></dl>%s</html>",
+             "<dt>Softboot failure marker</dt><dd>%s</dd>%s</dl>%s</html>",
              usb ? "USB Custom 4.9.84 (AWTRIX NG)" : "Stock Ulanzi NOR (#1624)", kernel, uptime,
              avail, total, dir >= 0 ? "Ready" : "Unavailable", dir >= 0 ? mode : "Unavailable",
-             fail ? "Present" : "Absent", form);
-    reply(fd, 200, "text/html; charset=utf-8", "", page);
+             fail ? "Present" : "Absent", usb_app, form);
+    if (fb.bad || b.bad)
+        message(fd, 503, "Page unavailable.\n");
+    else
+        reply(fd, 200, "text/html; charset=utf-8", "", page);
+    switcher_wipe(form, sizeof form);
+    switcher_wipe(page, sizeof page);
 }
 static bool handle(int fd, struct session *s) {
     struct request r = {0};
@@ -419,9 +500,12 @@ static bool handle(int fd, struct session *s) {
         if (!signed_in || !f.token || strlen(f.token) != 64 ||
             !switcher_ct_eq(f.token, s->token, 64))
             message(fd, 403, "Log in and submit the switch form.\n");
-        else if (!f.mode || (strcmp(f.mode, "stock") && strcmp(f.mode, "usb")))
+        else if (!f.mode || (strcmp(f.mode, "stock") && strcmp(f.mode, "usb")) ||
+                 (f.app && !strcmp(f.mode, "stock")))
             message(fd, 400, "Unknown boot mode.\n");
-        else if (switcher_commit_mode(dir, f.mode))
+        else if (f.app && !switcher_app_allowed(dir, f.app))
+            message(fd, 400, "Unknown or unavailable USB app.\n");
+        else if (switcher_commit_mode(dir, f.mode, f.app))
             message(fd, 503, "Could not save boot mode.\n");
         else {
             close(dir);

@@ -50,7 +50,7 @@ test-linux: $(SRCS) $(HDRS) tests/test_stage1.c
 	  arm64|aarch64) target=aarch64-linux-musl ;; \
 	  amd64|x86_64) target=x86_64-linux-musl ;; \
 	  *) exit 1 ;; esac; \
-	  $(ZIG) cc -target "$$target" -static $(CFLAGS_COMMON) -DTC002_STAGE1_TEST \
+	  $(ZIG) cc -target "$$target" -static $(CFLAGS_COMMON) -DTC002_STAGE1_TEST -DTC002_SWITCHER_TEST \
 	    -DTC002_HANDOFF_TEST $(SRCS) tests/test_stage1.c -o tests/test_stage1.linux; \
 	  docker run --rm --network none -v "$$(pwd):/work:ro" -w /work $(DOCKER_IMAGE) ./tests/test_stage1.linux
 

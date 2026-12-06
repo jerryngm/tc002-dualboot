@@ -197,17 +197,127 @@ static int replace_text(int dir, const char *name, const char *text) {
     return -1;
 }
 
-int switcher_commit_mode(int dir, const char *mode) {
+static const char *const app_names[SWITCHER_APP_COUNT] = {"awtrix", "atomicstack", "stock"};
+
+const char *switcher_app_name(int index) {
+    return index >= 0 && index < SWITCHER_APP_COUNT ? app_names[index] : NULL;
+}
+
+int switcher_app_index(const char *name, size_t len) {
+    for (int i = 0; name && i < SWITCHER_APP_COUNT; i++)
+        if (strlen(app_names[i]) == len && !strncmp(name, app_names[i], len))
+            return i;
+    return -1;
+}
+
+/* usb.apps is written by the USB OS: "schema=1" first, then current=,
+ * available= and an optional reverted=, each at most once, LF lines. Anything
+ * else rejects the whole file so the page falls back to the plain button. */
+int switcher_parse_apps(char *text, struct switcher_apps *apps) {
+    struct switcher_apps out = {0, -1, -1};
+    unsigned seen = 0;
+    int line_no = 0;
+    char *line;
+    size_t len = strlen(text);
+    if (len && text[len - 1] == '\n')
+        text[len - 1] = 0;
+    while ((line = strsep(&text, "\n")) != NULL) {
+        char *value = strchr(line, '=');
+        if (!value)
+            return -1;
+        *value++ = 0;
+        size_t vlen = strlen(value);
+        unsigned key = !strcmp(line, "schema")      ? 1u
+                       : !strcmp(line, "current")   ? 2u
+                       : !strcmp(line, "available") ? 4u
+                       : !strcmp(line, "reverted")  ? 8u
+                                                    : 0u;
+        if (!key || (seen & key) || ((key == 1u) != (line_no++ == 0)))
+            return -1;
+        seen |= key;
+        if (key == 1u) {
+            if (strcmp(value, "1"))
+                return -1;
+        } else if (key == 4u) {
+            char *item;
+            while ((item = strsep(&value, ",")) != NULL) {
+                int i = switcher_app_index(item, strlen(item));
+                if (i < 0 || (out.available & (1u << i)))
+                    return -1;
+                out.available |= 1u << i;
+            }
+        } else if (key == 8u && !vlen) {
+            continue;
+        } else {
+            int i = switcher_app_index(value, vlen);
+            if (i < 0)
+                return -1;
+            *(key == 2u ? &out.current : &out.reverted) = i;
+        }
+    }
+    if ((seen & 7u) != 7u || !(out.available & (1u << SWITCHER_APP_STOCK)) ||
+        !(out.available & (1u << out.current)))
+        return -1;
+    *apps = out;
+    return 0;
+}
+
+/* Returns 0 when parsed, 1 when the file does not exist, -1 when unreadable
+ * or malformed. */
+int switcher_read_apps(int dir, struct switcher_apps *apps) {
+    char text[256];
+    struct stat st;
+    if (fstatat(dir, "usb.apps", &st, AT_SYMLINK_NOFOLLOW))
+        return errno == ENOENT ? 1 : -1;
+    if (read_text(dir, "usb.apps", text, sizeof text))
+        return -1;
+    return switcher_parse_apps(text, apps);
+}
+
+/* Returns the app index from usb.app, or -1 when missing or invalid. */
+int switcher_read_app(int dir) {
+    char text[32];
+    if (read_text(dir, "usb.app", text, sizeof text))
+        return -1;
+    size_t len = strlen(text);
+    if (len && text[len - 1] == '\n')
+        --len;
+    return switcher_app_index(text, len);
+}
+
+/* A requested app must be on the allowlist and, when the USB OS has
+ * published usb.apps, listed there as available. */
+int switcher_app_allowed(int dir, const char *app) {
+    int i = app ? switcher_app_index(app, strlen(app)) : -1;
+    if (i < 0)
+        return 0;
+    struct switcher_apps apps;
+    int rc = switcher_read_apps(dir, &apps);
+    return rc == 1 || (rc == 0 && (apps.available & (1u << i)));
+}
+
+int switcher_commit_mode(int dir, const char *mode, const char *app) {
     const char *line;
+    char log[24], pick[16];
     if (!strcmp(mode, "usb"))
         line = "usb\n";
-    else if (!strcmp(mode, "stock"))
+    else if (!strcmp(mode, "stock") && !app)
         line = "stock\n";
     else
         return -1;
-    /* Log the requested action before committing it. The mode file is the
-     * final commit point used on next boot. Never reset stage1 attempt limits. */
-    if (replace_text(dir, "switcher.log", line))
+    if (app) {
+        int i = switcher_app_index(app, strlen(app));
+        if (i < 0)
+            return -1;
+        snprintf(log, sizeof log, "usb %s\n", app_names[i]);
+        snprintf(pick, sizeof pick, "%s\n", app_names[i]);
+    }
+    /* Log the requested action before committing it. The app pick is saved
+     * before the mode file, which is the final commit point used on next
+     * boot. Never reset stage1 attempt limits. */
+    if (replace_text(dir, "switcher.log", app ? log : line))
+        return -1;
+    if (app && replace_text(dir, "usb.app", pick))
         return -1;
     if (!strcmp(mode, "usb") && unlinkat(dir, "softboot.fail", 0) && errno != ENOENT)
         return -1;
