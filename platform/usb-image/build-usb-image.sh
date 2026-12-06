@@ -199,16 +199,19 @@ docker run --rm \
         chmod 0755 "$WORK/initrd/bin/mke2fs"
         cp -a /opt/armv7/mke2fs-libs/. "$WORK/initrd/lib/"
 
-        # The provisioner extracts a ustar archive with the initrd busybox tar applet
-        if ! grep -qx tar /opt/armv7/busybox-applets.txt; then
-            echo "ERROR: initrd busybox lacks the tar applet" >&2
-            exit 1
-        fi
+        # The provisioner extracts a ustar archive with the initrd busybox tar applet,
+        # reads the Wi-Fi record with od/cmp and checks its SHA-1 with sha1sum.
+        for applet in tar od cmp sha1sum tr head tail; do
+            if ! grep -qx "$applet" /opt/armv7/busybox-applets.txt; then
+                echo "ERROR: initrd busybox lacks the $applet applet" >&2
+                exit 1
+            fi
+        done
 
         # Provisioning helper + capability marker read by the host stager
         cp /src/initramfs/tc002-provision "$WORK/initrd/bin/tc002-provision"
         chmod 0755 "$WORK/initrd/bin/tc002-provision"
-        printf "tc002-provision/2\n" > "$WORK/initrd/etc/tc002-provision"
+        printf "tc002-provision/2\ntc002-provision/3\n" > "$WORK/initrd/etc/tc002-provision"
         chmod 0644 "$WORK/initrd/etc/tc002-provision"
 
         (

@@ -1,19 +1,25 @@
 #!/bin/sh
-# tc002-provision/2 device side (busybox ash, no bash-isms).
+# tc002-provision/3 device side (busybox ash, no bash-isms). Also applies /2 requests.
 #
 #   tc002-provision boot    initramfs, after TC002DATA is verified and mounted.
-#                           Applies a pending FAT request, rolls back an
-#                           unconfirmed trial, chooses the active generation and
-#                           writes boot-active. Never fails the boot: every error
-#                           is contained, logged and reported through result.txt.
+#                           Rolls back unconfirmed trials and an unconfirmed app
+#                           switch, applies a pending FAT request, chooses the USB
+#                           app (FAT usb.app) and its generation, then writes
+#                           boot-active and FAT usb.apps. Never fails the boot:
+#                           every error is contained, logged and reported through
+#                           result.txt.
 #   tc002-provision commit  userspace, from tc002-softboot-confirm.sh after the
 #                           health check passed. Promotes the trial that this
-#                           boot actually ran and garbage-collects old generations.
+#                           boot actually ran, records the confirmed app and
+#                           garbage-collects old generations.
 #
-# Writes only to ext4 TC002DATA and to the FAT provision/ directory. It never
-# writes NOR/mtd and never touches /data/awtrix-ng/release (the only other
-# writes are the optional network/wifi.cred credential and the optional
-# <data>/tc002/ssh/authorized_keys public key).
+# Apps: awtrix and atomicstack, each with its own committed/previous/trial
+# generation (gens/<id>-<app>; revision 2 AWTRIX generations are bare <id>).
+# Writes only to ext4 TC002DATA and to the FAT tc002boot directory (provision/,
+# usb.app, usb.apps). It never writes NOR/mtd and never touches
+# /data/awtrix-ng/release. Other writes: the optional AWTRIX network/wifi.cred,
+# misc/wifi/wpa_supplicant.conf, the Atomicstack config.json seed and
+# <data>/tc002/ssh/authorized_keys.
 #
 # Path/command overrides (all optional, used by the host test):
 #   TC002_PROV_DATA        data root                (boot: /mnt/data, commit: /data)
@@ -25,6 +31,12 @@
 #   TC002_PROV_TMP         scratch directory        (/tmp)
 #   TC002_PROV_LOGDEV      log device               (/dev/kmsg)
 #   TC002_PROV_UNPACK_CAP  unpack time cap seconds  (180)
+# The running USB system's /bin/sh is mksh, which lacks printf and expands
+# some patterns differently; always run under BusyBox ash, as in the tests.
+# mksh sets KSH_VERSION; BusyBox ash does not, so this cannot loop.
+if [ -n "${KSH_VERSION:-}" ] && [ -x /usr/local/bin/busybox ]; then
+    exec /usr/local/bin/busybox sh "$0" "$@"
+fi
 
 PATH="/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin"
 export PATH
@@ -55,6 +67,9 @@ CAP="${TC002_PROV_UNPACK_CAP:-180}"
 APPS="$DATA/tc002/apps"
 STATE="$APPS/state.txt"
 BOOT_ACTIVE="$APPS/boot-active"
+APP_LIST="awtrix atomicstack"
+AS_STATE="$APPS/atomicstack-state"
+WPA_CONF="$DATA/misc/wifi/wpa_supplicant.conf"
 PROV_DIR=""
 [ -n "$BOOT" ] && PROV_DIR="$BOOT/provision"
 
@@ -81,7 +96,31 @@ is_hex() { # value minlen maxlen
     [ "${#1}" -ge "$2" ] && [ "${#1}" -le "$3" ]
 }
 is_id() { is_hex "$1" 16 16; }
-is_gen() { [ "$1" = legacy ] || is_id "$1"; }
+is_app() { case "$1" in awtrix|atomicstack) return 0 ;; esac; return 1; }
+is_choice() { case "$1" in awtrix|atomicstack|stock) return 0 ;; esac; return 1; }
+# Generation directory name of an app: <id>-<app>, or a bare revision 2 <id> for AWTRIX.
+is_gen_name() { # value app
+    case "$1" in
+        *-"$2") is_id "${1%-"$2"}" ;;
+        *) [ "$2" = awtrix ] && is_id "$1" ;;
+    esac
+}
+in_list() { # word list
+    case " $2 " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+is_tz() {
+    case "$1" in ''|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+:,./\<\>-]*) return 1 ;; esac
+    [ "${#1}" -le 64 ]
+}
+is_ipv4() {
+    case "$1" in ''|*[!0123456789.]*) return 1 ;; esac
+    [ "${#1}" -le 15 ] || return 1
+    printf '%s\n' "$1" | "$BB" awk -F. '
+        NF != 4 { exit 1 }
+        { for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || length($i) > 3 || $i + 0 > 255) exit 1 }
+    '
+}
 is_digits() {
     case "$1" in ''|*[!0123456789]*) return 1 ;; esac
     [ "${#1}" -le 12 ]
@@ -98,6 +137,15 @@ is_pkg() { # value ext
 }
 
 # --- small helpers ---------------------------------------------------------
+
+kv_has() { # file key
+    "$BB" awk -v k="$2" '{
+        for (i = 1; i <= NF; i++) {
+            n = index($i, "=")
+            if (n > 0 && substr($i, 1, n - 1) == k) { f = 1; exit }
+        }
+    } END { exit !f }' "$1" 2>/dev/null
+}
 
 kv_get() { # file key  (whitespace separated key=value tokens)
     "$BB" awk -v k="$2" '{
@@ -145,41 +193,155 @@ cmdline_has_softboot() {
 
 # --- state -----------------------------------------------------------------
 
+# Per app state lives in shell variables S_<app>_COMMITTED/PREVIOUS/TRIAL/ATT.
+sget() { eval "printf '%s' \"\${S_${1}_$2}\""; }   # app field
+sset() { eval "S_${1}_$2=\"\$3\""; }               # app field value
+
 load_state() {
-    S_COMMITTED=legacy
-    S_PREVIOUS=
-    S_TRIAL=
-    S_ATT=0
+    for la_a in $APP_LIST; do
+        sset "$la_a" COMMITTED ""
+        sset "$la_a" PREVIOUS ""
+        sset "$la_a" TRIAL ""
+        sset "$la_a" ATT 0
+    done
+    S_awtrix_COMMITTED=legacy
+    S_CONFIRMED=
+    S_PENDING=
     S_LAST=
-    [ -r "$STATE" ] || return 0
-    v="$(kv_get "$STATE" committed)"; is_gen "$v" && S_COMMITTED="$v"
-    v="$(kv_get "$STATE" previous)"; if [ -z "$v" ] || is_gen "$v"; then S_PREVIOUS="$v"; fi
-    v="$(kv_get "$STATE" trial)"; if is_id "$v"; then S_TRIAL="$v"; fi
-    v="$(kv_get "$STATE" trial_attempted)"
-    case "$v" in 0|1) S_ATT="$v" ;; esac
+    S_MIGRATED=0
+    if [ ! -r "$STATE" ]; then
+        # No state yet: an app that a revision 2 boot already chose stays confirmed.
+        S_CONFIRMED="$(kv_get "$BOOT_ACTIVE" app)"
+        case "$S_CONFIRMED" in awtrix|stock) ;; *) S_CONFIRMED= ;; esac
+        return 0
+    fi
+    if ! kv_has "$STATE" awtrix_committed && ! kv_has "$STATE" atomicstack_committed \
+        && kv_has "$STATE" committed; then
+        # Revision 2 file: its keys describe AWTRIX, and the app it last booted
+        # is the confirmed one.
+        S_MIGRATED=1
+        la_pfx=
+        la_att=trial_attempted
+        S_CONFIRMED="$(kv_get "$BOOT_ACTIVE" app)"
+        case "$S_CONFIRMED" in awtrix|stock) ;; *) S_CONFIRMED= ;; esac
+    fi
+    for la_a in $APP_LIST; do
+        if [ "$S_MIGRATED" = 1 ]; then
+            [ "$la_a" = awtrix ] || continue
+        else
+            la_pfx="${la_a}_"
+            la_att="${la_a}_attempted"
+        fi
+        v="$(kv_get "$STATE" "${la_pfx}committed")"
+        if [ "$v" = legacy ] && [ "$la_a" = awtrix ]; then sset "$la_a" COMMITTED legacy
+        elif is_gen_name "$v" "$la_a"; then sset "$la_a" COMMITTED "$v"
+        fi
+        v="$(kv_get "$STATE" "${la_pfx}previous")"
+        if [ "$v" = legacy ] && [ "$la_a" = awtrix ]; then sset "$la_a" PREVIOUS legacy
+        elif is_gen_name "$v" "$la_a"; then sset "$la_a" PREVIOUS "$v"
+        fi
+        v="$(kv_get "$STATE" "${la_pfx}trial")"
+        is_gen_name "$v" "$la_a" && sset "$la_a" TRIAL "$v"
+        v="$(kv_get "$STATE" "$la_att")"
+        case "$v" in 0|1) sset "$la_a" ATT "$v" ;; esac
+    done
+    if [ "$S_MIGRATED" = 0 ]; then
+        v="$(kv_get "$STATE" confirmed_app)"; is_choice "$v" && S_CONFIRMED="$v"
+        v="$(kv_get "$STATE" pending_app)"; is_choice "$v" && S_PENDING="$v"
+    fi
     v="$(kv_get "$STATE" last_request)"; if is_id "$v"; then S_LAST="$v"; fi
 }
 
 save_state() {
     "$BB" mkdir -p "$APPS" 2>/dev/null || return 1
-    printf 'committed=%s\nprevious=%s\ntrial=%s\ntrial_attempted=%s\nlast_request=%s\n' \
-        "$S_COMMITTED" "$S_PREVIOUS" "$S_TRIAL" "$S_ATT" "$S_LAST" | put_file "$STATE"
+    {
+        for ss_a in $APP_LIST; do
+            printf '%s_committed=%s\n%s_previous=%s\n%s_trial=%s\n%s_attempted=%s\n' \
+                "$ss_a" "$(sget "$ss_a" COMMITTED)" "$ss_a" "$(sget "$ss_a" PREVIOUS)" \
+                "$ss_a" "$(sget "$ss_a" TRIAL)" "$ss_a" "$(sget "$ss_a" ATT)"
+        done
+        printf 'confirmed_app=%s\npending_app=%s\nlast_request=%s\n' \
+            "$S_CONFIRMED" "$S_PENDING" "$S_LAST"
+    } | put_file "$STATE"
 }
 
-gen_ok() { # id
+gen_ok() { # gen app
+    is_gen_name "$1" "$2" || return 1
     [ -f "$APPS/gens/$1/app" ] || return 1
-    [ "$("$BB" cat "$APPS/gens/$1/app" 2>/dev/null)" = awtrix ] || return 1
-    [ -x "$APPS/gens/$1/runtime/bin/awtrix-tc002d" ]
+    [ "$("$BB" cat "$APPS/gens/$1/app" 2>/dev/null)" = "$2" ] || return 1
+    case "$2" in
+        awtrix) [ -x "$APPS/gens/$1/runtime/bin/awtrix-tc002d" ] ;;
+        atomicstack)
+            [ -x "$APPS/gens/$1/runtime/bin/tc002-supervisor" ] \
+                && [ -x "$APPS/gens/$1/runtime/bin/tc002d" ] ;;
+        *) return 1 ;;
+    esac
 }
 
 legacy_ok() {
     [ -x "$DATA/awtrix-ng/release/bin/awtrix-tc002d" ]
 }
 
+# A committed generation that can run (AWTRIX legacy counts when the release exists).
+committed_ok() { # app
+    co_c="$(sget "$1" COMMITTED)"
+    [ -n "$co_c" ] || return 1
+    if [ "$co_c" = legacy ]; then
+        [ "$1" = awtrix ] && legacy_ok
+        return
+    fi
+    gen_ok "$co_c" "$1"
+}
+
+app_available() { # app|stock
+    [ "$1" = stock ] && return 0
+    is_app "$1" || return 1
+    av_t="$(sget "$1" TRIAL)"
+    if [ -n "$av_t" ] && gen_ok "$av_t" "$1"; then return 0; fi
+    committed_ok "$1" && return 0
+    # AWTRIX falls back to the legacy release when its committed generation is gone.
+    [ "$1" = awtrix ] && legacy_ok
+}
+
+# --- FAT usb.app / usb.apps ------------------------------------------------
+
+read_usb_app() {
+    [ -n "$BOOT" ] && [ -f "$BOOT/usb.app" ] || return 0
+    ru_v="$("$BB" head -c 32 "$BOOT/usb.app" 2>/dev/null | "$BB" head -n 1 | "$BB" tr -d '\r')"
+    is_choice "$ru_v" && printf '%s' "$ru_v"
+}
+
+write_usb_app() { # app|stock
+    [ -n "$BOOT" ] && [ -d "$BOOT" ] || return 1
+    printf '%s\n' "$1" | put_file "$BOOT/usb.app"
+}
+
+write_usb_apps() { # current reverted
+    [ -n "$BOOT" ] && [ -d "$BOOT" ] || return 0
+    wa_av=
+    for wa_a in $APP_LIST; do
+        app_available "$wa_a" && wa_av="${wa_av}${wa_a},"
+    done
+    wa_av="${wa_av}stock"
+    {
+        printf 'schema=1\ncurrent=%s\navailable=%s\n' "$1" "$wa_av"
+        [ -n "$2" ] && printf 'reverted=%s\n' "$2"
+    } | put_file "$BOOT/usb.apps" || log "WARN: could not write usb.apps"
+}
+
 # --- request parsing -------------------------------------------------------
 
+# Per app request fields live in R_<app>_TAG/ARC/SHA/SIZE/FILES.
+rget() { eval "printf '%s' \"\${R_${1}_$2}\""; }
+rset() { eval "R_${1}_$2=\"\$3\""; }
+
 parse_request() { # file ; sets R_* ; non-zero on any violation
-    R_ID=; R_APP=; R_APP_TAG=; R_ARC=; R_ARC_SHA=; R_ARC_SIZE=; R_FILES=
+    R_ID=; R_SCHEMA=; R_APPS=; R_APPS_SET=0; R_DEFAULT=; R_V2APP=
+    for pr_a in $APP_LIST; do
+        rset "$pr_a" TAG ""; rset "$pr_a" ARC ""; rset "$pr_a" SHA ""
+        rset "$pr_a" SIZE ""; rset "$pr_a" FILES ""
+    done
+    R_AS_TZ=; R_AS_NTP=
     R_TB=; R_TB_TAG=; R_TB_FILE=; R_TB_SHA=; R_TB_SIZE=
     R_WIFI=keep; R_WIFI_REPLACE=0; R_WIFI_FILE=; R_WIFI_SHA=; R_WIFI_SIZE=
     R_SSH=keep; R_SSH_FILE=; R_SSH_SHA=; R_SSH_SIZE=
@@ -198,15 +360,42 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
         fi
         case "$SEEN" in *" $key "*) return 1 ;; esac
         SEEN="$SEEN $key "
+        # Version-specific keys: /2 uses app/app_*, /3 uses apps/default_app/<app>_*.
+        case "$R_SCHEMA:$key" in
+            2:app_tag|2:app_archive|2:app_archive_sha256|2:app_archive_size|2:app_files)
+                key="awtrix_${key#app_}" ;;
+            2:apps|2:default_app|2:awtrix_*|2:atomicstack_*|3:app|3:app_*) return 1 ;;
+        esac
         case "$key" in
-            schema) [ "$val" = "tc002-provision/2" ] || return 1 ;;
+            schema)
+                case "$val" in
+                    tc002-provision/2) R_SCHEMA=2 ;;
+                    tc002-provision/3) R_SCHEMA=3 ;;
+                    *) return 1 ;;
+                esac ;;
             id) is_id "$val" || return 1; R_ID="$val" ;;
-            app) case "$val" in keep|awtrix|atomicstack) R_APP="$val" ;; *) return 1 ;; esac ;;
-            app_tag) is_tag "$val" || return 1; R_APP_TAG="$val" ;;
-            app_archive) is_pkg "$val" tar || return 1; R_ARC="$val" ;;
-            app_archive_sha256) is_hex "$val" 64 64 || return 1; R_ARC_SHA="$val" ;;
-            app_archive_size) is_digits "$val" || return 1; R_ARC_SIZE="$val" ;;
-            app_files) is_pkg "$val" files || return 1; R_FILES="$val" ;;
+            app) case "$val" in keep|awtrix|atomicstack) R_V2APP="$val" ;; *) return 1 ;; esac ;;
+            apps)
+                R_APPS_SET=1
+                R_APPS=
+                if [ -n "$val" ]; then
+                    pr_rest="$val,"
+                    while [ -n "$pr_rest" ]; do
+                        pr_a="${pr_rest%%,*}"
+                        pr_rest="${pr_rest#*,}"
+                        is_app "$pr_a" || return 1
+                        in_list "$pr_a" "$R_APPS" && return 1
+                        R_APPS="${R_APPS:+$R_APPS }$pr_a"
+                    done
+                fi ;;
+            default_app) case "$val" in keep|awtrix|atomicstack|stock) R_DEFAULT="$val" ;; *) return 1 ;; esac ;;
+            awtrix_tag|atomicstack_tag) is_tag "$val" || return 1; rset "${key%_tag}" TAG "$val" ;;
+            awtrix_archive|atomicstack_archive) is_pkg "$val" tar || return 1; rset "${key%_archive}" ARC "$val" ;;
+            awtrix_archive_sha256|atomicstack_archive_sha256) is_hex "$val" 64 64 || return 1; rset "${key%_archive_sha256}" SHA "$val" ;;
+            awtrix_archive_size|atomicstack_archive_size) is_digits "$val" || return 1; rset "${key%_archive_size}" SIZE "$val" ;;
+            awtrix_files|atomicstack_files) is_pkg "$val" files || return 1; rset "${key%_files}" FILES "$val" ;;
+            atomicstack_timezone) is_tz "$val" || return 1; R_AS_TZ="$val" ;;
+            atomicstack_ntp) is_ipv4 "$val" || return 1; R_AS_NTP="$val" ;;
             toolbox) case "$val" in keep|install) R_TB="$val" ;; *) return 1 ;; esac ;;
             toolbox_tag) is_tag "$val" || return 1; R_TB_TAG="$val" ;;
             toolbox_file) is_pkg "$val" bin || return 1; R_TB_FILE="$val" ;;
@@ -225,20 +414,42 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
         esac
     done < "$1"
     [ "$first" = 0 ] || return 1
-    [ -n "$R_ID" ] && [ -n "$R_APP" ] && [ -n "$R_TB" ] || return 1
-    if [ "$R_APP" = awtrix ]; then
-        [ -n "$R_APP_TAG" ] && [ -n "$R_ARC" ] && [ -n "$R_ARC_SHA" ] && [ -n "$R_ARC_SIZE" ] && [ -n "$R_FILES" ] || return 1
+    [ -n "$R_ID" ] && [ -n "$R_TB" ] || return 1
+    if [ "$R_SCHEMA" = 2 ]; then
+        # /2 mapping: app=awtrix -> apps=awtrix default_app=awtrix, app=keep -> apps= default_app=keep.
+        # app=atomicstack stays parseable so it is answered with unsupported_app.
+        case "$R_V2APP" in
+            awtrix) R_APPS=awtrix; R_DEFAULT=awtrix ;;
+            keep|atomicstack) R_APPS=; R_DEFAULT=keep ;;
+            *) return 1 ;;
+        esac
+    else
+        [ "$R_APPS_SET" = 1 ] && [ -n "$R_DEFAULT" ] || return 1
     fi
+    for pr_a in $APP_LIST; do
+        if in_list "$pr_a" "$R_APPS"; then
+            [ -n "$(rget "$pr_a" TAG)" ] && [ -n "$(rget "$pr_a" ARC)" ] && [ -n "$(rget "$pr_a" SHA)" ] \
+                && [ -n "$(rget "$pr_a" SIZE)" ] && [ -n "$(rget "$pr_a" FILES)" ] || return 1
+        elif [ "$R_SCHEMA" = 3 ]; then
+            # /3: per app keys only for listed apps (/2 ignored app_* unless app=awtrix).
+            [ -z "$(rget "$pr_a" TAG)$(rget "$pr_a" ARC)$(rget "$pr_a" SHA)$(rget "$pr_a" SIZE)$(rget "$pr_a" FILES)" ] || return 1
+        fi
+    done
     if [ "$R_TB" = install ]; then
         [ -n "$R_TB_TAG" ] && [ -n "$R_TB_FILE" ] && [ -n "$R_TB_SHA" ] && [ -n "$R_TB_SIZE" ] || return 1
     fi
     if [ "$R_WIFI" = set ]; then
-        [ "$R_APP" = awtrix ] || return 1
+        [ -n "$R_APPS" ] || return 1
         [ -n "$R_WIFI_FILE" ] && [ -n "$R_WIFI_SHA" ] && [ -n "$R_WIFI_SIZE" ] || return 1
     fi
     if [ "$R_SSH" = add ]; then
         [ -n "$R_SSH_FILE" ] && [ -n "$R_SSH_SHA" ] && [ -n "$R_SSH_SIZE" ] || return 1
     fi
+    # A named default must be installed now or already be available on the device.
+    case "$R_DEFAULT" in
+        awtrix|atomicstack)
+            in_list "$R_DEFAULT" "$R_APPS" || app_available "$R_DEFAULT" || return 1 ;;
+    esac
     return 0
 }
 
@@ -282,20 +493,43 @@ apply_toolbox() { # sets TB_STATE=installed|failed, TB_REASON
     return 1
 }
 
-# --- AWTRIX Wi-Fi credential -----------------------------------------------
+# --- Wi-Fi -------------------------------------------------------------------
 
-# Sets WIFI_STATE=set|skipped|failed. Only ever writes <data>/awtrix-ng/network.
-apply_wifi() {
-    WIFI_STATE=failed
-    wf_src="$PROV_DIR/$R_WIFI_FILE"
+# Checks the AWNGWIFI magic and version 1 (all that AWTRIX's copy needs).
+check_wifi_magic() { # path
+    printf '\101\127\116\107\127\111\106\111\001' > "$WORK/wifi-magic" 2>/dev/null || return 1
+    "$BB" head -c 9 "$1" > "$WORK/wifi-head" 2>/dev/null || return 1
+    "$BB" cmp -s "$WORK/wifi-magic" "$WORK/wifi-head"
+}
+
+# Checks the record's structure before the device decodes it: field lengths,
+# flags, zero padding, total size and the trailing SHA-1. Sets WR_FLAGS,
+# WR_SSID_LEN, WR_PSK_LEN. Never logs the record.
+check_wifi_record() { # path
+    cw_h="$("$BB" od -A n -v -t u1 -j 9 -N 7 "$1" 2>/dev/null)" || return 1
+    set -- "$1" $cw_h
+    [ "$#" -eq 8 ] || return 1
+    WR_FLAGS="$2"; WR_SSID_LEN="$3"; WR_PSK_LEN="$4"
+    [ "$5" = 0 ] && [ "$6" = 0 ] && [ "$7" = 0 ] && [ "$8" = 0 ] || return 1
+    [ "$WR_SSID_LEN" -ge 1 ] && [ "$WR_SSID_LEN" -le 32 ] || return 1
+    case "$WR_FLAGS:$WR_PSK_LEN" in
+        1:0|0:32) ;;
+        *) return 1 ;;
+    esac
+    cw_body=$((16 + WR_SSID_LEN + WR_PSK_LEN))
+    [ "$R_WIFI_SIZE" -eq $((cw_body + 20)) ] || return 1
+    cw_want="$("$BB" head -c "$cw_body" "$1" 2>/dev/null | "$BB" sha1sum 2>/dev/null)" || return 1
+    cw_got="$("$BB" tail -c 20 "$1" 2>/dev/null | "$BB" od -A n -v -t x1 2>/dev/null | "$BB" tr -d ' \n')" || return 1
+    [ "${cw_want%% *}" = "$cw_got" ]
+}
+
+# Sets AW_WIFI=set|skipped|failed. Only ever writes <data>/awtrix-ng/network.
+apply_wifi_awtrix() { # src
+    AW_WIFI=failed
     wf_dir="$DATA/awtrix-ng/network"
     wf_tmp="$wf_dir/wifi.cred.tmp"
-    verify_file "$wf_src" "$R_WIFI_SIZE" "$R_WIFI_SHA" || return 1
-    printf '\101\127\116\107\127\111\106\111\001' > "$WORK/wifi-magic" 2>/dev/null || return 1
-    "$BB" head -c 9 "$wf_src" > "$WORK/wifi-head" 2>/dev/null || return 1
-    "$BB" cmp -s "$WORK/wifi-magic" "$WORK/wifi-head" || return 1
     if [ -e "$wf_dir/wifi.cred" ] && [ "$R_WIFI_REPLACE" = 0 ]; then
-        WIFI_STATE=skipped
+        AW_WIFI=skipped
         return 0
     fi
     if [ -d "$wf_dir" ]; then
@@ -306,17 +540,124 @@ apply_wifi() {
     fi
     "$BB" chown 0:0 "$wf_dir" 2>/dev/null || true
     "$BB" rm -f "$wf_tmp" 2>/dev/null
-    if ( umask 077; "$BB" cp "$wf_src" "$wf_tmp" ) 2>/dev/null \
+    if ( umask 077; "$BB" cp "$1" "$wf_tmp" ) 2>/dev/null \
         && "$BB" chmod 0600 "$wf_tmp" 2>/dev/null \
         && { "$BB" chown 0:0 "$wf_tmp" 2>/dev/null || true; } \
         && verify_file "$wf_tmp" "$R_WIFI_SIZE" "$R_WIFI_SHA" \
         && "$BB" sync \
         && "$BB" mv -f "$wf_tmp" "$wf_dir/wifi.cred" 2>/dev/null; then
         "$BB" sync
-        WIFI_STATE=set
+        AW_WIFI=set
         return 0
     fi
     "$BB" rm -f "$wf_tmp" 2>/dev/null
+    return 1
+}
+
+hex_bytes() { # file offset count  -> lowercase hex on stdout
+    "$BB" od -A n -v -t x1 -j "$2" -N "$3" "$1" 2>/dev/null | "$BB" tr -d ' \n'
+}
+
+# Sets WPA_WIFI=set|skipped|failed. Writes misc/wifi/wpa_supplicant.conf for
+# Atomicstack's netup and the stock supplicant, with SSID and PSK as hex.
+apply_wifi_wpa() { # src
+    WPA_WIFI=failed
+    wp_dir="${WPA_CONF%/*}"
+    wp_tmp="$WPA_CONF.tmp.$$"
+    if [ "$R_WIFI_REPLACE" = 0 ] && [ -f "$WPA_CONF" ] \
+        && "$BB" grep -q '^[[:space:]]*network[[:space:]]*=[[:space:]]*{' "$WPA_CONF" 2>/dev/null; then
+        WPA_WIFI=skipped
+        return 0
+    fi
+    wp_ssid="$(hex_bytes "$1" 16 "$WR_SSID_LEN")"
+    [ "${#wp_ssid}" -eq $((WR_SSID_LEN * 2)) ] || return 1
+    if [ "$WR_PSK_LEN" = 32 ]; then
+        wp_psk="$(hex_bytes "$1" $((16 + WR_SSID_LEN)) 32)"
+        [ "${#wp_psk}" -eq 64 ] || return 1
+        wp_key="	psk=$wp_psk"
+    else
+        wp_key="	key_mgmt=NONE"
+    fi
+    "$BB" mkdir -p "$wp_dir" 2>/dev/null || return 1
+    # Keep the owner and mode of an existing file (the stock supplicant reads it).
+    wp_own=0:0
+    wp_mode=600
+    if [ -f "$WPA_CONF" ]; then
+        wp_v="$("$BB" stat -c %u:%g "$WPA_CONF" 2>/dev/null)" && wp_own="$wp_v"
+        wp_v="$("$BB" stat -c %a "$WPA_CONF" 2>/dev/null)" && wp_mode="$wp_v"
+        case "$wp_mode" in ''|*[!01234567]*) wp_mode=600 ;; esac
+        wp_mode="$(printf '%o' $(( (0$wp_mode & 0660) | 0600 )))"   # owner rw, never world-readable
+    fi
+    "$BB" rm -f "$wp_tmp" 2>/dev/null
+    if ( umask 077
+         printf 'ctrl_interface=/dev/socket/\nupdate_config=1\n\nnetwork={\n\tssid=%s\n%s\n}\n' \
+             "$wp_ssid" "$wp_key" > "$wp_tmp" ) 2>/dev/null \
+        && "$BB" chmod "$wp_mode" "$wp_tmp" 2>/dev/null \
+        && { "$BB" chown "$wp_own" "$wp_tmp" 2>/dev/null || true; } \
+        && "$BB" sync \
+        && "$BB" mv -f "$wp_tmp" "$WPA_CONF" 2>/dev/null; then
+        "$BB" sync
+        WPA_WIFI=set
+        return 0
+    fi
+    "$BB" rm -f "$wp_tmp" 2>/dev/null
+    return 1
+}
+
+# Sets WIFI_STATE=set|skipped|failed over every app named in the request:
+# set when any file was written, failed when any write failed.
+apply_wifi() {
+    WIFI_STATE=failed
+    wf_src="$PROV_DIR/$R_WIFI_FILE"
+    verify_file "$wf_src" "$R_WIFI_SIZE" "$R_WIFI_SHA" || return 1
+    check_wifi_magic "$wf_src" || return 1
+    aw_states=
+    if in_list awtrix "$R_APPS"; then
+        apply_wifi_awtrix "$wf_src"
+        aw_states="$aw_states $AW_WIFI"
+    fi
+    if in_list atomicstack "$R_APPS"; then
+        if check_wifi_record "$wf_src"; then
+            apply_wifi_wpa "$wf_src"
+            aw_states="$aw_states $WPA_WIFI"
+        else
+            aw_states="$aw_states failed"
+        fi
+    fi
+    case "$aw_states" in
+        *failed*) WIFI_STATE=failed; return 1 ;;
+        *set*) WIFI_STATE=set ;;
+        *) WIFI_STATE=skipped ;;
+    esac
+    return 0
+}
+
+# --- Atomicstack settings --------------------------------------------------
+
+# Creates the settings directory and, only when config.json is absent and the
+# request named a time setting, seeds it. Never changes an existing file.
+apply_atomicstack_settings() {
+    ( umask 077; "$BB" mkdir -p "$AS_STATE" ) 2>/dev/null || return 1
+    "$BB" chmod 0700 "$AS_STATE" 2>/dev/null || return 1
+    "$BB" chown 0:0 "$AS_STATE" 2>/dev/null || true
+    [ -n "$R_AS_TZ$R_AS_NTP" ] || return 0
+    as_cfg="$AS_STATE/config"
+    [ -e "$as_cfg/config.json" ] && return 0
+    ( umask 077; "$BB" mkdir -p "$as_cfg" ) 2>/dev/null || return 1
+    "$BB" chmod 0700 "$as_cfg" 2>/dev/null || return 1
+    as_json='{"schema":1'
+    [ -n "$R_AS_TZ" ] && as_json="$as_json,\"timezone\":\"$R_AS_TZ\""
+    [ -n "$R_AS_NTP" ] && as_json="$as_json,\"ntp_server\":\"$R_AS_NTP\""
+    as_json="$as_json}"
+    as_tmp="$as_cfg/config.json.tmp.$$"
+    if ( umask 077; printf '%s\n' "$as_json" > "$as_tmp" ) 2>/dev/null \
+        && "$BB" chmod 0600 "$as_tmp" 2>/dev/null \
+        && "$BB" sync \
+        && "$BB" mv -f "$as_tmp" "$as_cfg/config.json" 2>/dev/null; then
+        "$BB" sync
+        return 0
+    fi
+    "$BB" rm -f "$as_tmp" 2>/dev/null
     return 1
 }
 
@@ -492,11 +833,19 @@ free_kb() {
     "$BB" df -P -k "$1" 2>/dev/null | "$BB" awk 'NR == 2 { print $4 }'
 }
 
-# Sets APP_REASON on failure. Committed state is untouched on any failure.
-apply_app() {
+# Stages one app's generation <id>-<app> as that app's trial. Sets APP_GEN, and
+# APP_REASON on failure. Committed state is untouched on any failure. A new
+# generation replaces an untried trial of the same app (it never ran).
+apply_app() { # app
+    ap_app="$1"
+    APP_GEN="$R_ID-$ap_app"
+    R_ARC="$(rget "$ap_app" ARC)"
+    R_ARC_SHA="$(rget "$ap_app" SHA)"
+    R_ARC_SIZE="$(rget "$ap_app" SIZE)"
+    R_FILES="$(rget "$ap_app" FILES)"
     gens="$APPS/gens"
-    part="$gens/$R_ID.partial"
-    final="$gens/$R_ID"
+    part="$gens/$APP_GEN.partial"
+    final="$gens/$APP_GEN"
     archive="$PROV_DIR/$R_ARC"
     APP_RC=
 
@@ -552,19 +901,21 @@ apply_app() {
     fi
     pet
 
-    # MCU update payload and flasher stay withheld until a later, separately gated step.
-    wh="$part/withheld"
-    if ! "$BB" mkdir -p "$wh/share" "$wh/bin" 2>/dev/null; then
-        APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1
-    fi
-    if [ -e "$part/runtime/share/mcu" ]; then
-        "$BB" mv "$part/runtime/share/mcu" "$wh/share/mcu" 2>/dev/null || { APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1; }
-    fi
-    if [ -e "$part/runtime/bin/awtrix-tc002-flash" ]; then
-        "$BB" mv "$part/runtime/bin/awtrix-tc002-flash" "$wh/bin/awtrix-tc002-flash" 2>/dev/null || { APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1; }
+    if [ "$ap_app" = awtrix ]; then
+        # MCU update payload and flasher stay withheld until a later, separately gated step.
+        wh="$part/withheld"
+        if ! "$BB" mkdir -p "$wh/share" "$wh/bin" 2>/dev/null; then
+            APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1
+        fi
+        if [ -e "$part/runtime/share/mcu" ]; then
+            "$BB" mv "$part/runtime/share/mcu" "$wh/share/mcu" 2>/dev/null || { APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1; }
+        fi
+        if [ -e "$part/runtime/bin/awtrix-tc002-flash" ]; then
+            "$BB" mv "$part/runtime/bin/awtrix-tc002-flash" "$wh/bin/awtrix-tc002-flash" 2>/dev/null || { APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1; }
+        fi
     fi
 
-    if ! printf 'awtrix' | put_file "$part/app"; then
+    if ! printf '%s' "$ap_app" | put_file "$part/app"; then
         APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1
     fi
     "$BB" sync
@@ -572,11 +923,18 @@ apply_app() {
         APP_REASON=unpack_failed; "$BB" rm -rf "$part"; return 1
     fi
     "$BB" sync
+    # The app must be runnable (its daemons listed and executable).
+    if ! gen_ok "$APP_GEN" "$ap_app"; then
+        APP_REASON=file_mismatch; "$BB" rm -rf "$final"; return 1
+    fi
 
-    S_TRIAL="$R_ID"
-    S_ATT=0
+    ap_old_t="$(sget "$ap_app" TRIAL)"
+    ap_old_a="$(sget "$ap_app" ATT)"
+    sset "$ap_app" TRIAL "$APP_GEN"
+    sset "$ap_app" ATT 0
     if ! save_state; then
-        S_TRIAL=
+        sset "$ap_app" TRIAL "$ap_old_t"
+        sset "$ap_app" ATT "$ap_old_a"
         "$BB" rm -rf "$final"
         APP_REASON=unpack_failed
         return 1
@@ -587,14 +945,36 @@ apply_app() {
 
 # --- boot steps ------------------------------------------------------------
 
+REVERTED=
+
+gen_id() { printf '%s' "${1%%-*}"; }   # request id of a generation name
+
 step_rollback() {
-    [ -n "$S_TRIAL" ] && [ "$S_ATT" = 1 ] || return 0
-    rb_gen="$S_TRIAL"
-    S_TRIAL=
-    S_ATT=0
-    save_state || log "WARN: could not persist rollback"
-    add_result "$rb_gen" "$rb_gen" rolled_back unconfirmed keep keep keep
-    log "unconfirmed trial rolled back"
+    for rb_a in $APP_LIST; do
+        rb_gen="$(sget "$rb_a" TRIAL)"
+        [ -n "$rb_gen" ] && [ "$(sget "$rb_a" ATT)" = 1 ] || continue
+        sset "$rb_a" TRIAL ""
+        sset "$rb_a" ATT 0
+        save_state || log "WARN: could not persist rollback"
+        add_result "$(gen_id "$rb_gen")" "$rb_gen" rolled_back unconfirmed keep keep keep
+        log "unconfirmed $rb_a trial rolled back"
+    done
+    # The last boot switched to S_PENDING and never confirmed it: go back to the
+    # confirmed app. A pick made since then (usb.app no longer names the failed
+    # app) is the user's and is left alone.
+    [ -n "$S_PENDING" ] || return 0
+    rb_app="$S_PENDING"
+    rb_to="${S_CONFIRMED:-stock}"
+    S_PENDING=
+    save_state || log "WARN: could not persist switch rollback"
+    [ "$rb_app" != "$rb_to" ] || return 0
+    rb_cur="$(read_usb_app)"
+    if [ -z "$rb_cur" ] || [ "$rb_cur" = "$rb_app" ]; then
+        write_usb_app "$rb_to" || log "WARN: could not revert usb.app"
+    fi
+    REVERTED="$rb_app"
+    add_result - - rolled_back unconfirmed keep keep keep
+    log "unconfirmed switch to $rb_app reverted"
 }
 
 finish_request() { # rename request, drop named packages
@@ -604,7 +984,8 @@ finish_request() { # rename request, drop named packages
 
 # Removes the named packages, the secret Wi-Fi record above all, and syncs.
 drop_packages() {
-    for fr_p in "$R_ARC" "$R_FILES" "$R_TB_FILE" "$R_WIFI_FILE" "$R_SSH_FILE"; do
+    for fr_p in "$R_awtrix_ARC" "$R_awtrix_FILES" "$R_atomicstack_ARC" "$R_atomicstack_FILES" \
+        "$R_TB_FILE" "$R_WIFI_FILE" "$R_SSH_FILE"; do
         [ -n "$fr_p" ] && "$BB" rm -f "$PROV_DIR/$fr_p" 2>/dev/null
     done
     "$BB" sync
@@ -634,13 +1015,6 @@ step_request() {
         return 0
     fi
 
-    if [ -n "$S_TRIAL" ]; then
-        add_result "$R_ID" - failed trial_pending keep keep keep
-        flush_result
-        log "request left pending: untried trial present"
-        return 0
-    fi
-
     # Durable before any other effect so a crash never re-applies the request.
     S_LAST="$R_ID"
     if ! save_state; then
@@ -652,103 +1026,175 @@ step_request() {
 
     sr_status=staged
     sr_reason=ok
-    sr_gen=-
     sr_tb=keep
     sr_wifi=keep
     sr_ssh=keep
-    sr_rc=
+    sr_lines=           # per app: "<gen> <status> <reason> <unpack_rc|->"
     WORK="$TMPBASE/tc002-prov.$$"
     "$BB" rm -rf "$WORK"
     "$BB" mkdir -p "$WORK" 2>/dev/null
 
-    if [ "$R_APP" = atomicstack ]; then
+    if [ "$R_V2APP" = atomicstack ]; then
         sr_status=failed
         sr_reason=unsupported_app
     else
         if [ "$R_TB" = install ]; then
             if apply_toolbox; then sr_tb=installed; else sr_tb=failed; fi
         fi
-        case "$R_APP" in
-            awtrix)
-                if apply_app; then
-                    sr_gen="$R_ID"
-                else
-                    sr_status=failed
-                    sr_reason="$APP_REASON"
-                    [ "$APP_REASON" = unpack_failed ] && sr_rc="$APP_RC"
-                fi
-                ;;
-            keep)
-                if [ "$sr_tb" = failed ]; then
-                    sr_status=failed
-                    sr_reason="$TB_REASON"
-                elif [ "$sr_tb" = keep ] && [ "$R_SSH" = keep ]; then
-                    sr_status=noop
-                fi
-                ;;
-        esac
+        if in_list atomicstack "$R_APPS" || [ -n "$R_AS_TZ$R_AS_NTP" ]; then
+            apply_atomicstack_settings || log "WARN: could not write Atomicstack settings"
+        fi
+        for sr_a in $R_APPS; do
+            if apply_app "$sr_a"; then
+                sr_lines="${sr_lines}$APP_GEN staged ok -${NL}"
+            else
+                sr_rc=-
+                [ "$APP_REASON" = unpack_failed ] && [ -n "$APP_RC" ] && sr_rc="$APP_RC"
+                sr_lines="${sr_lines}$APP_GEN failed $APP_REASON $sr_rc${NL}"
+            fi
+        done
+        if [ -z "$R_APPS" ]; then
+            if [ "$sr_tb" = failed ]; then
+                sr_status=failed
+                sr_reason="$TB_REASON"
+            elif [ "$sr_tb" = keep ] && [ "$R_SSH" = keep ] && [ "$R_DEFAULT" = keep ]; then
+                sr_status=noop
+            fi
+        fi
     fi
     if [ "$R_WIFI" = set ]; then
         if apply_wifi; then sr_wifi="$WIFI_STATE"; else sr_wifi=failed; fi
     fi
     if [ "$R_SSH" = add ]; then
         if apply_ssh_key; then sr_ssh="$SSH_STATE"; else sr_ssh=failed; fi
-        if [ "$sr_ssh" = failed ] && [ "$R_APP" = keep ] && [ "$sr_tb" != failed ]; then
+        if [ "$sr_ssh" = failed ] && [ -z "$R_APPS" ] && [ "$sr_tb" != failed ]; then
             sr_status=failed
             sr_reason=ssh_failed
         fi
     fi
+    # The pick goes last and only names something that can boot now (a listed
+    # app whose generation failed to stage is not written).
+    case "$R_DEFAULT" in
+        keep) ;;
+        *)
+            if app_available "$R_DEFAULT"; then
+                write_usb_app "$R_DEFAULT" || log "WARN: could not write usb.app"
+            else
+                log "WARN: default app not available; usb.app unchanged"
+            fi ;;
+    esac
     "$BB" rm -rf "$WORK"
     WORK=""
 
-    add_result "$R_ID" "$sr_gen" "$sr_status" "$sr_reason" "$sr_tb" "$sr_wifi" "$sr_ssh" "$sr_rc"
+    if [ -n "$sr_lines" ]; then
+        while read -r sl_gen sl_status sl_reason sl_rc; do
+            [ -n "$sl_gen" ] || continue
+            [ "$sl_rc" = - ] && sl_rc=
+            add_result "$R_ID" "$sl_gen" "$sl_status" "$sl_reason" "$sr_tb" "$sr_wifi" "$sr_ssh" "$sl_rc"
+        done <<SR_EOF
+$sr_lines
+SR_EOF
+    else
+        add_result "$R_ID" - "$sr_status" "$sr_reason" "$sr_tb" "$sr_wifi" "$sr_ssh"
+    fi
     flush_result
     finish_request
-    log "request ${sr_status} (${sr_reason})"
+    log "request processed"
 }
 
+# Picks the USB app S and its generation. Sets ACT_APP and ACT_GEN.
 step_choose() {
+    sc_pick="$(read_usb_app)"
+    if [ -n "$sc_pick" ] && app_available "$sc_pick"; then
+        ACT_APP="$sc_pick"
+    elif [ -n "$S_CONFIRMED" ] && app_available "$S_CONFIRMED"; then
+        ACT_APP="$S_CONFIRMED"
+    elif app_available awtrix; then
+        ACT_APP=awtrix
+    else
+        ACT_APP=stock
+    fi
+
     ACT_GEN=
-    if [ -n "$S_TRIAL" ]; then
-        if gen_ok "$S_TRIAL"; then
-            S_ATT=1
-            if save_state; then
-                ACT_GEN="$S_TRIAL"
+    if [ "$ACT_APP" != stock ]; then
+        sc_t="$(sget "$ACT_APP" TRIAL)"
+        # Right after a failed switch, boot the app's committed generation: a
+        # second failing trial in a row would use up stage1's attempts before
+        # a working app runs. The trial is kept for a later boot.
+        if [ -n "$sc_t" ] && [ -n "$REVERTED" ] && committed_ok "$ACT_APP"; then
+            log "switch reverted; deferring $ACT_APP trial to a later boot"
+            sc_t=
+        fi
+        if [ -n "$sc_t" ]; then
+            if gen_ok "$sc_t" "$ACT_APP"; then
+                sset "$ACT_APP" ATT 1
+                if save_state; then
+                    ACT_GEN="$sc_t"
+                else
+                    sset "$ACT_APP" ATT 0
+                    log "WARN: could not mark trial attempted; using committed"
+                fi
             else
-                S_ATT=0
-                log "WARN: could not mark trial attempted; using committed"
+                log "WARN: $ACT_APP trial generation unusable; dropping trial"
+                sset "$ACT_APP" TRIAL ""
+                sset "$ACT_APP" ATT 0
+                save_state || true
             fi
-        else
-            log "WARN: trial generation unusable; dropping trial"
-            S_TRIAL=
-            S_ATT=0
-            save_state || true
+        fi
+        if [ -z "$ACT_GEN" ]; then
+            sc_c="$(sget "$ACT_APP" COMMITTED)"
+            if committed_ok "$ACT_APP"; then
+                ACT_GEN="$sc_c"
+            else
+                case "$sc_c" in
+                    ''|legacy) ;;
+                    *) add_result "$(gen_id "$sc_c")" "$sc_c" failed committed_missing keep keep keep ;;
+                esac
+                if [ "$ACT_APP" = awtrix ] && legacy_ok; then
+                    ACT_GEN=legacy
+                else
+                    ACT_APP=stock
+                fi
+            fi
         fi
     fi
-    if [ -z "$ACT_GEN" ]; then
-        if [ "$S_COMMITTED" = legacy ] || gen_ok "$S_COMMITTED"; then
-            ACT_GEN="$S_COMMITTED"
-        else
-            add_result - "$S_COMMITTED" failed committed_missing keep keep keep
-            ACT_GEN=legacy
-        fi
+
+    if [ "$ACT_APP" != "$S_CONFIRMED" ]; then
+        S_PENDING="$ACT_APP"
+    else
+        S_PENDING=
     fi
+    save_state || log "WARN: could not record the pending app"
 }
 
 write_boot_active() {
-    if [ "$ACT_GEN" = legacy ]; then
-        if legacy_ok; then
-            wb_app=awtrix
-            wb_root="$ROOTPFX/awtrix-ng/release"
-        else
+    wb_state=
+    case "$ACT_APP:$ACT_GEN" in
+        awtrix:legacy)
+            if legacy_ok; then
+                wb_app=awtrix
+                wb_root="$ROOTPFX/awtrix-ng/release"
+            else
+                wb_app=stock
+                wb_root=
+            fi ;;
+        stock:*)
             wb_app=stock
-            wb_root=
-        fi
-    else
-        wb_app=awtrix
-        wb_root="$ROOTPFX/tc002/apps/gens/$ACT_GEN/runtime"
+            wb_root= ;;
+        *)
+            wb_app="$ACT_APP"
+            wb_root="$ROOTPFX/tc002/apps/gens/$ACT_GEN/runtime" ;;
+    esac
+    if [ "$wb_app" = atomicstack ]; then
+        ( umask 077; "$BB" mkdir -p "$AS_STATE" ) 2>/dev/null
+        "$BB" chmod 0700 "$AS_STATE" 2>/dev/null || true
+        wb_state="$ROOTPFX/tc002/apps/atomicstack-state"
     fi
-    if printf 'gen=%s\napp=%s\nroot=%s\n' "$ACT_GEN" "$wb_app" "$wb_root" | put_file "$BOOT_ACTIVE"; then
+    ACT_APP="$wb_app"
+    if {
+        printf 'gen=%s\napp=%s\nroot=%s\n' "$ACT_GEN" "$wb_app" "$wb_root"
+        [ -n "$wb_state" ] && printf 'state=%s\n' "$wb_state"
+    } | put_file "$BOOT_ACTIVE"; then
         log "boot-active gen=${ACT_GEN} app=${wb_app}"
     else
         log "WARN: could not write boot-active"
@@ -765,40 +1211,56 @@ do_boot() {
     fi
     pet
     load_state
+    [ "$S_MIGRATED" = 1 ] && { save_state || log "WARN: could not migrate state"; }
     step_rollback
     step_request
     step_choose
     flush_result
     write_boot_active
+    write_usb_apps "$ACT_APP" "$REVERTED"
     pet
     return 0
 }
 
 do_commit() {
-    [ -d "$APPS" ] || return 0
+    [ -d "$APPS" ] && [ -r "$BOOT_ACTIVE" ] || return 0
     load_state
     dc_gen="$(kv_get "$BOOT_ACTIVE" gen)"
-    if [ -z "$S_TRIAL" ] || [ "$dc_gen" != "$S_TRIAL" ]; then
+    dc_app="$(kv_get "$BOOT_ACTIVE" app)"
+    is_choice "$dc_app" || return 0
+    dc_trial=
+    if is_app "$dc_app"; then
+        dc_t="$(sget "$dc_app" TRIAL)"
+        if [ -n "$dc_t" ] && [ "$dc_gen" = "$dc_t" ]; then
+            dc_trial="$dc_t"
+            sset "$dc_app" PREVIOUS "$(sget "$dc_app" COMMITTED)"
+            sset "$dc_app" COMMITTED "$dc_trial"
+            sset "$dc_app" TRIAL ""
+            sset "$dc_app" ATT 0
+        fi
+    fi
+    if [ -z "$dc_trial" ] && [ "$S_MIGRATED" = 0 ] && [ "$S_CONFIRMED" = "$dc_app" ] && [ -z "$S_PENDING" ]; then
         return 0
     fi
-    dc_trial="$S_TRIAL"
-    S_PREVIOUS="$S_COMMITTED"
-    S_COMMITTED="$dc_trial"
-    S_TRIAL=
-    S_ATT=0
+    S_CONFIRMED="$dc_app"
+    S_PENDING=
     if ! save_state; then
         log "WARN: commit could not be persisted"
         return 1
     fi
+    [ -n "$dc_trial" ] || return 0
+    dc_keep=" "
+    for dc_a in $APP_LIST; do
+        dc_keep="$dc_keep$(sget "$dc_a" COMMITTED) $(sget "$dc_a" PREVIOUS) $(sget "$dc_a" TRIAL) "
+    done
     for dc_d in "$APPS"/gens/* "$APPS"/gens/.[!.]*; do
         [ -d "$dc_d" ] || continue
         dc_n="${dc_d##*/}"
-        if [ "$dc_n" != "$S_COMMITTED" ] && [ "$dc_n" != "$S_PREVIOUS" ]; then
-            "$BB" rm -rf "$dc_d"
-        fi
+        case "$dc_keep" in *" $dc_n "*) continue ;; esac
+        "$BB" rm -rf "$dc_d"
     done
     "$BB" sync
-    add_result "$dc_trial" "$dc_trial" committed ok keep keep keep
+    add_result "$(gen_id "$dc_trial")" "$dc_trial" committed ok keep keep keep
     flush_result
     log "generation committed"
     return 0

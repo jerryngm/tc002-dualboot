@@ -1,51 +1,126 @@
 #!/bin/sh
-# Self-contained USB AWTRIX NG launcher (zero dependency on NOR mtd3).
-# Falls back cleanly to stock /bin/zkgui on first boot before AWTRIX NG is installed.
+# Self-contained USB app launcher (zero dependency on NOR mtd3), run by init as
+# service zkswe. Starts the app named in boot-active (AWTRIX NG or Atomicstack)
+# and falls back cleanly to stock /bin/zkgui when that app cannot start, so the
+# health check fails and an unconfirmed trial or app switch rolls back.
+#
+# Path overrides (host test only): TC002_LAUNCH_BOOT_ACTIVE, TC002_LAUNCH_MOUNTS,
+# TC002_LAUNCH_SYS_INPUT, TC002_LAUNCH_DEV_INPUT, TC002_LAUNCH_ZKGUI,
+# TC002_LAUNCH_RUNDIR, TC002_LAUNCH_BB.
+# The running USB system's /bin/sh is mksh, which lacks printf and expands
+# some patterns differently; always run under BusyBox ash, as in the tests.
+# mksh sets KSH_VERSION; BusyBox ash does not, so this cannot loop.
+if [ -n "${KSH_VERSION:-}" ] && [ -x /usr/local/bin/busybox ]; then
+    exec /usr/local/bin/busybox sh "$0" "$@"
+fi
 REL_SRC="/data/awtrix-ng/release"
 REL_MNT="/tmp/awtrix-release"
-BOOT_ACTIVE="/data/tc002/apps/boot-active"
+BOOT_ACTIVE="${TC002_LAUNCH_BOOT_ACTIVE:-/data/tc002/apps/boot-active}"
+MOUNTS="${TC002_LAUNCH_MOUNTS:-/proc/mounts}"
+SYS_INPUT="${TC002_LAUNCH_SYS_INPUT:-/sys/class/input}"
+DEV_INPUT="${TC002_LAUNCH_DEV_INPUT:-/dev/input}"
+ZKGUI="${TC002_LAUNCH_ZKGUI:-/bin/zkgui}"
+RUN_DIR="${TC002_LAUNCH_RUNDIR:-/tmp/tc002}"
+BB="${TC002_LAUNCH_BB:-/usr/local/bin/busybox}"
+
+otg_role_protected() {
+    "$BB" grep -q ' /sys/devices/soc0/soc/soc:usbotg/otg_role ' "$MOUNTS" 2>/dev/null
+}
+
+# Prints /dev/input/eventN for the input device whose name matches exactly.
+find_input() { # name
+    for fi_n in "$SYS_INPUT"/event*/device/name; do
+        [ -r "$fi_n" ] || continue
+        fi_v=""
+        IFS= read -r fi_v < "$fi_n" 2>/dev/null || [ -n "$fi_v" ] || continue
+        [ "$fi_v" = "$1" ] || continue
+        fi_e="${fi_n%/device/name}"
+        fi_e="${fi_e##*/}"
+        [ -c "$DEV_INPUT/$fi_e" ] || continue
+        printf '%s' "$DEV_INPUT/$fi_e"
+        return 0
+    done
+    return 1
+}
+
+launch_atomicstack() { # root state
+    as_root="$1"
+    as_state="$2"
+    case "$as_root" in /data/*) ;; *) return 1 ;; esac
+    case "$as_state" in /data/*) ;; *) return 1 ;; esac
+    for as_b in busybox tc002-supervisor tc002d tc002-netup.sh tc002-udhcpc.script; do
+        [ -x "$as_root/bin/$as_b" ] || return 1
+    done
+    otg_role_protected || return 1
+    as_keys="$(find_input soc:gpio_keys_1)" || return 1
+    as_knob="$(find_input knob_key)" || return 1
+    [ -n "$ANDROID_PROPERTY_WORKSPACE" ] || return 1
+    ( umask 077; "$BB" mkdir -p "$as_state" ) 2>/dev/null || return 1
+    "$BB" mkdir -p "$RUN_DIR" 2>/dev/null && "$BB" chmod 711 "$RUN_DIR" 2>/dev/null || return 1
+    exec "$as_root/bin/tc002-supervisor" --bin-dir "$as_root/bin" --dir "$RUN_DIR" \
+        --state "$as_state" --keys "$as_keys" --knob "$as_knob" --usb-role keep \
+        --netup-dir "$as_root/bin"
+}
+
+# The selected app cannot start. Showing the Ulanzi UI instead would look like a
+# working clock whose buttons are dead (the USB kernel's input numbering differs
+# from stock). Restart instead: the boot is never confirmed, so the next boot
+# rolls back to the last app that worked. TC002_LAUNCH_REBOOT overrides for tests.
+fail_app() { # reason
+    echo "tc002-usb-launcher: $1; restarting to roll back" > /dev/kmsg 2>/dev/null || true
+    "$BB" sync
+    "$BB" sleep "${TC002_LAUNCH_FAIL_DELAY:-3}"
+    ${TC002_LAUNCH_REBOOT:-/bin/reboot}
+    # If the restart does not happen, the watchdog still ends this boot.
+    exec "$BB" sleep 2147483647
+}
 
 # Selected generation from tc002-provision (missing file keeps the legacy behavior below).
 if [ -r "$BOOT_ACTIVE" ]; then
-    BA_GEN=""; BA_APP=""; BA_ROOT=""
+    BA_GEN=""; BA_APP=""; BA_ROOT=""; BA_STATE=""
     while IFS='=' read -r ba_k ba_v; do
         case "$ba_k" in
             gen) BA_GEN="$ba_v" ;;
             app) BA_APP="$ba_v" ;;
             root) BA_ROOT="$ba_v" ;;
+            state) BA_STATE="$ba_v" ;;
         esac
     done < "$BOOT_ACTIVE"
     case "$BA_APP" in
         stock)
-            exec /bin/zkgui
+            exec "$ZKGUI"
+            ;;
+        atomicstack)
+            launch_atomicstack "$BA_ROOT" "$BA_STATE"
+            fail_app "atomicstack cannot start"
             ;;
         awtrix)
             if [ "$BA_GEN" != "legacy" ]; then
                 # Non-legacy generations require the OTG role protection; without it the
-                # stock UI starts so the health check fails and the trial rolls back.
-                if ! /usr/local/bin/busybox grep -q ' /sys/devices/soc0/soc/soc:usbotg/otg_role ' /proc/mounts 2>/dev/null; then
-                    exec /bin/zkgui
+                # clock restarts so the trial or switch rolls back.
+                if ! otg_role_protected; then
+                    fail_app "awtrix needs the OTG role protection"
                 fi
             fi
             case "$BA_ROOT" in
-                /data/*) [ -x "${BA_ROOT}/bin/awtrix-tc002d" ] && REL_SRC="$BA_ROOT" || exec /bin/zkgui ;;
-                *) exec /bin/zkgui ;;
+                /data/*) [ -x "${BA_ROOT}/bin/awtrix-tc002d" ] && REL_SRC="$BA_ROOT" || fail_app "awtrix cannot start" ;;
+                *) fail_app "awtrix root unknown" ;;
             esac
             ;;
         *)
-            exec /bin/zkgui
+            exec "$ZKGUI"
             ;;
     esac
 fi
 
 if [ -x "${REL_SRC}/bin/awtrix-tc002d" ]; then
     /bin/mkdir -p "${REL_MNT}" 2>/dev/null || true
-    if ! /usr/local/bin/busybox grep -q " ${REL_MNT} " /proc/mounts 2>/dev/null; then
-        /usr/local/bin/busybox mount --bind "${REL_SRC}" "${REL_MNT}" && \
-        /usr/local/bin/busybox mount -o remount,ro,bind "${REL_MNT}" 2>/dev/null || true
+    if ! "$BB" grep -q " ${REL_MNT} " "$MOUNTS" 2>/dev/null; then
+        "$BB" mount --bind "${REL_SRC}" "${REL_MNT}" && \
+        "$BB" mount -o remount,ro,bind "${REL_MNT}" 2>/dev/null || true
     fi
     /bin/setprop sys.zkapp.state running || true
     exec "${REL_MNT}/bin/awtrix-tc002d" --root "${REL_MNT}" --data /data/awtrix-ng --boot
 fi
 
-exec /bin/zkgui
+exec "$ZKGUI"

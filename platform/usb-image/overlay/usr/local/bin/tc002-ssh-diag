@@ -3,6 +3,12 @@
 # at about 2 and 6 minutes after boot, so login problems can be read from any
 # computer. Records modes, owners, sizes, key types and fingerprints only, never
 # key material or file contents beyond public key types.
+# The running USB system's /bin/sh is mksh, which lacks printf and expands
+# some patterns differently; always run under BusyBox ash, as in the tests.
+# mksh sets KSH_VERSION; BusyBox ash does not, so this cannot loop.
+if [ -n "${KSH_VERSION:-}" ] && [ -x /usr/local/bin/busybox ]; then
+    exec /usr/local/bin/busybox sh "$0" "$@"
+fi
 BB=/usr/local/bin/busybox
 OUT=/tmp/log/ssh-diag.txt
 

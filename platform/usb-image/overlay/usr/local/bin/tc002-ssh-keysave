@@ -3,6 +3,12 @@
 # /etc/dropbear to the durable store /data/tc002/ssh, so the clock keeps the
 # same SSH identity across boots. Polls for a few minutes after Dropbear starts
 # and only ever adds keys the store does not already have.
+# The running USB system's /bin/sh is mksh, which lacks printf and expands
+# some patterns differently; always run under BusyBox ash, as in the tests.
+# mksh sets KSH_VERSION; BusyBox ash does not, so this cannot loop.
+if [ -n "${KSH_VERSION:-}" ] && [ -x /usr/local/bin/busybox ]; then
+    exec /usr/local/bin/busybox sh "$0" "$@"
+fi
 BB=/usr/local/bin/busybox
 SRC=/etc/dropbear
 DST=/data/tc002/ssh

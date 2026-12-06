@@ -86,8 +86,10 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
     KEY1="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH user@host"
     KEY2="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxwvutsr other"
     st() { sed -n "s/^$1=//p" "$T/data/tc002/apps/state.txt"; }
+    ba() { sed -n "s/^$1=//p" "$T/data/tc002/apps/boot-active"; }
     res() { cat "$T/boot/provision/result.txt"; }
     ID1=aaaaaaaaaaaaaaaa; ID2=bbbbbbbbbbbbbbbb
+    G1="$ID1-awtrix"
 
     echo "==> no softboot=1 -> no-op"
     newenv; echo "console=ttyS0" > "$T/cmdline"; stage_req $ID1
@@ -118,36 +120,38 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
     echo "==> awtrix request -> trial staged, withheld moved"
     newenv; stage_req $ID1
     prov boot
-    G="$T/data/tc002/apps/gens/$ID1"
-    [ "$(st committed)" = legacy ] || fail "committed changed"
-    [ "$(st trial)" = $ID1 ] || fail "trial not set"
-    [ "$(st trial_attempted)" = 1 ] || fail "trial not marked attempted at launch"
+    G="$T/data/tc002/apps/gens/$G1"
+    [ "$(st awtrix_committed)" = legacy ] || fail "committed changed"
+    [ "$(st awtrix_trial)" = $G1 ] || fail "trial not set"
+    [ "$(st awtrix_attempted)" = 1 ] || fail "trial not marked attempted at launch"
     [ "$(st last_request)" = $ID1 ] || fail "last_request"
     [ "$(cat "$G/app")" = awtrix ] || fail "app marker"
     [ -x "$G/runtime/bin/awtrix-tc002d" ] || fail "daemon missing"
     [ ! -e "$G/runtime/share/mcu" ] && [ -f "$G/withheld/share/mcu/fw.bin" ] || fail "mcu not withheld"
     [ ! -e "$G/runtime/bin/awtrix-tc002-flash" ] && [ -f "$G/withheld/bin/awtrix-tc002-flash" ] || fail "flasher not withheld"
-    grep -qx "gen=$ID1" "$T/data/tc002/apps/boot-active" || fail "boot-active gen"
-    grep -qx "root=/data/tc002/apps/gens/$ID1/runtime" "$T/data/tc002/apps/boot-active" || fail "boot-active root"
+    grep -qx "gen=$G1" "$T/data/tc002/apps/boot-active" || fail "boot-active gen"
+    grep -qx "root=/data/tc002/apps/gens/$G1/runtime" "$T/data/tc002/apps/boot-active" || fail "boot-active root"
+    [ "$(cat "$T/boot/usb.app")" = awtrix ] || fail "/2 app=awtrix must write usb.app=awtrix"
     grep -q "status=staged reason=ok" "$T/boot/provision/result.txt" || fail "result: $(res)"
     [ -f "$T/boot/provision/request.done" ] && [ ! -e "$T/boot/provision/request.txt" ] || fail "request not renamed"
     [ -z "$(ls "$T/boot/provision/pkg")" ] || fail "pkg not cleaned"
-    [ ! -e "$T/data/tc002/apps/gens/$ID1.partial" ] || fail "partial left"
+    [ ! -e "$T/data/tc002/apps/gens/$G1.partial" ] || fail "partial left"
     pass "trial staged, active and withheld items moved"
 
     echo "==> duplicate id is not re-applied"
     # request id already recorded; re-drop it after commit so no trial is pending
     TC002_PROV_DATA="$T/data" TC002_PROV_BOOT="$T/boot" TC002_PROV_BB=/bin/busybox TC002_PROV_LOGDEV=/dev/null sh "$PROV" commit >/dev/null
     grep -q "status=committed" "$T/boot/provision/result.txt" || fail "commit result: $(res)"
-    [ "$(st committed)" = $ID1 ] || fail "commit did not promote: $(cat "$T/data/tc002/apps/state.txt")"
-    [ "$(st trial)" = "" ] || fail "trial not cleared"
-    [ "$(st previous)" = legacy ] || fail "previous not set"
-    [ "$(st trial_attempted)" = 0 ] || fail "attempted not reset"
+    [ "$(st awtrix_committed)" = $G1 ] || fail "commit did not promote: $(cat "$T/data/tc002/apps/state.txt")"
+    [ "$(st awtrix_trial)" = "" ] || fail "trial not cleared"
+    [ "$(st awtrix_previous)" = legacy ] || fail "previous not set"
+    [ "$(st awtrix_attempted)" = 0 ] || fail "attempted not reset"
+    [ "$(st confirmed_app)" = awtrix ] && [ "$(st pending_app)" = "" ] || fail "commit must confirm the app"
     stage_req $ID1; prov boot
     grep -q "reason=duplicate" "$T/boot/provision/result.txt" || fail "duplicate result: $(res)"
     [ -f "$T/boot/provision/request.done" ] && [ ! -e "$T/boot/provision/request.txt" ] || fail "dup request not renamed"
-    [ -z "$(ls "$T/data/tc002/apps/gens")" ] || [ "$(ls "$T/data/tc002/apps/gens")" = "$ID1" ] || fail "dup created a generation"
-    grep -qx "gen=$ID1" "$T/data/tc002/apps/boot-active" || fail "committed not active after commit"
+    [ -z "$(ls "$T/data/tc002/apps/gens")" ] || [ "$(ls "$T/data/tc002/apps/gens")" = "$G1" ] || fail "dup created a generation"
+    grep -qx "gen=$G1" "$T/data/tc002/apps/boot-active" || fail "committed not active after commit"
     pass "commit promotes the trial and a duplicate id is not re-applied"
 
     echo "==> unconfirmed trial -> rolled_back"
@@ -155,17 +159,18 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
     prov boot                                  # boot 2
     grep -q "status=rolled_back" "$T/boot/provision/result.txt" || fail "rollback result: $(res)"
     grep -q "reason=unconfirmed" "$T/boot/provision/result.txt" || fail "rollback reason"
-    [ "$(st trial)" = "" ] && [ "$(st committed)" = legacy ] || fail "state after rollback"
-    grep -qx "gen=legacy" "$T/data/tc002/apps/boot-active" || fail "active after rollback"
-    [ -d "$T/data/tc002/apps/gens/$ID1" ] || fail "trial dir should be kept for diagnosis"
+    [ "$(st awtrix_trial)" = "" ] && [ "$(st awtrix_committed)" = legacy ] || fail "state after rollback"
+    [ "$(ba app)" = stock ] || fail "active after rollback (no legacy release -> stock)"
+    [ -d "$T/data/tc002/apps/gens/$G1" ] || fail "trial dir should be kept for diagnosis"
     pass "unconfirmed trial rolled back to committed"
 
     echo "==> digest mismatch leaves committed unchanged"
     newenv; stage_req $ID1 "$(printf "%064d" 0 | tr 0 1)"
     prov boot
     grep -q "status=failed reason=digest_mismatch" "$T/boot/provision/result.txt" || fail "digest result: $(res)"
-    [ "$(st committed)" = legacy ] && [ "$(st trial)" = "" ] || fail "state changed on digest mismatch"
-    [ ! -e "$T/data/tc002/apps/gens/$ID1" ] && [ ! -e "$T/data/tc002/apps/gens/$ID1.partial" ] || fail "generation left behind"
+    [ "$(st awtrix_committed)" = legacy ] && [ "$(st awtrix_trial)" = "" ] || fail "state changed on digest mismatch"
+    [ ! -e "$T/data/tc002/apps/gens/$G1" ] && [ ! -e "$T/data/tc002/apps/gens/$G1.partial" ] || fail "generation left behind"
+    [ ! -e "$T/boot/usb.app" ] || fail "usb.app must not name an app that failed to stage"
     pass "digest mismatch fails and committed is unchanged"
 
     echo "==> hostile archives are rejected before extraction"
@@ -173,8 +178,8 @@ docker run --rm -v "${USB_IMG_DIR}:/src:ro" "${DOCKER_IMAGE}" bash -euo pipefail
         newenv; use_archive "$T/$bad"; stage_req $ID1
         prov boot
         grep -q "status=failed reason=unexpected_entry" "$T/boot/provision/result.txt" || fail "$bad result: $(res)"
-        [ "$(st committed)" = legacy ] && [ "$(st trial)" = "" ] || fail "$bad changed state"
-        [ ! -e "$T/data/tc002/apps/gens/$ID1" ] && [ ! -e "$T/data/tc002/apps/gens/$ID1.partial" ] || fail "$bad left a generation"
+        [ "$(st awtrix_committed)" = legacy ] && [ "$(st awtrix_trial)" = "" ] || fail "$bad changed state"
+        [ ! -e "$T/data/tc002/apps/gens/$G1" ] && [ ! -e "$T/data/tc002/apps/gens/$G1.partial" ] || fail "$bad left a generation"
         [ ! -e "$T/data/tc002/evil" ] && [ ! -e "$T/data/tc002/apps/evil" ] && [ ! -e "$T/data/tc002/apps/gens/evil" ] || fail "$bad extracted outside"
     done
     use_archive "$T/release.tar"
@@ -234,6 +239,297 @@ $KEY2"; do
     prov boot
     grep -q "reason=bad_request" "$T/boot/provision/result.txt" && [ -f "$T/boot/provision/request.rejected" ] || fail "missing ssh_key_file: $(res)"
     pass "ssh key added, deduplicated, appended; malformed rejected; missing file is bad_request"
+
+
+    # ---------------------------------------------------------------- revision 3
+    # Synthetic Atomicstack runtime: the flat bin/ archive the host stages.
+    ASRC="$T/assrc"; mkdir -p "$ASRC/bin"
+    for b in busybox tc002-audiod tc002-berryd tc002-netd tc002-ntfy tc002-supervisor tc002d tc002-netup.sh tc002-udhcpc.script; do
+        printf "#!/bin/sh\necho %s\n" "$b" > "$ASRC/bin/$b"; chmod 755 "$ASRC/bin/$b"
+    done
+    ( cd "$ASRC" && find . -mindepth 1 | sed "s|^\./||" | sort | tar --format=ustar --owner=0 --group=0 --numeric-owner --no-recursion -cf "$T/atomicstack.tar" -T - )
+    ( cd "$ASRC" && for f in bin/*; do echo "$(sha256sum "$f" | cut -d" " -f1) $(stat -c %s "$f") 755 $f"; done ) > "$T/atomicstack.list"
+    cp "$T/release.tar" "$T/awtrix.tar"; cp "$T/files.list" "$T/awtrix.list"
+
+    stage3() { # id apps default [extra request lines...]
+        local id="$1" apps="$2" def="$3" a asha lsha; shift 3
+        {
+            printf "schema=tc002-provision/3\nid=%s\napps=%s\ndefault_app=%s\n" "$id" "$apps" "$def"
+            for a in ${apps//,/ }; do
+                asha="$(sha256sum "$T/$a.tar" | cut -d" " -f1)"; lsha="$(sha256sum "$T/$a.list" | cut -d" " -f1)"
+                cp "$T/$a.tar" "$T/boot/provision/pkg/$asha.tar"; cp "$T/$a.list" "$T/boot/provision/pkg/$lsha.files"
+                printf "%s_tag=v1.0.0\n%s_archive=pkg/%s.tar\n%s_archive_sha256=%s\n%s_archive_size=%s\n%s_files=pkg/%s.files\n" \
+                    "$a" "$a" "$asha" "$a" "$asha" "$a" "$(stat -c %s "$T/$a.tar")" "$a" "$lsha"
+            done
+            printf "toolbox=keep\n"
+            for a in "$@"; do printf "%s\n" "$a"; done
+        } > "$T/boot/provision/request.txt"
+    }
+    # Real AWNGWIFI record: magic, version, flags, ssid_len, psk_len, 4 zero, ssid, psk, SHA-1.
+    mkrec() { # out ssid open(0|1)
+        local h
+        if [ "$3" = 1 ]; then
+            { printf "AWNGWIFI\001\001\\x$(printf %02x ${#2})\000\000\000\000\000%s" "$2"; } > "$1.body"
+        else
+            { printf "AWNGWIFI\001\000\\x$(printf %02x ${#2})\040\000\000\000\000%s" "$2"
+              for i in $(seq 1 32); do printf "\\x$(printf %02x "$i")"; done; } > "$1.body"
+        fi
+        h="$(sha1sum "$1.body" | cut -d" " -f1)"
+        { cat "$1.body"; printf "$(echo "$h" | sed "s/../\\\\x&/g")"; } > "$1"
+    }
+    add_wifi() { # record replace
+        local wsha; wsha="$(sha256sum "$1" | cut -d" " -f1)"
+        cp "$1" "$T/boot/provision/pkg/${wsha:0:32}.wifi"
+        printf "wifi=set\nwifi_replace=%s\nwifi_file=pkg/%s.wifi\nwifi_sha256=%s\nwifi_size=%s\n" \
+            "$2" "${wsha:0:32}" "$wsha" "$(stat -c %s "$1")" >> "$T/boot/provision/request.txt"
+    }
+    commit() { TC002_PROV_DATA="$T/data" TC002_PROV_BOOT="$T/boot" TC002_PROV_BB=/bin/busybox TC002_PROV_LOGDEV=/dev/null sh "$PROV" commit >/dev/null; }
+    apps_file() { cat "$T/boot/usb.apps"; }
+    GA="$ID1-atomicstack"; GW="$ID1-awtrix"
+    PSKHEX="$(for i in $(seq 1 32); do printf %02x "$i"; done)"
+    WPA="$T/data/misc/wifi/wpa_supplicant.conf"
+    ASD="$T/data/tc002/apps/atomicstack-state"
+
+    echo "==> /3 both apps: two trials, default_app picked and pending"
+    newenv; mkrec "$T/psk.rec" MyNet 0
+    stage3 $ID1 awtrix,atomicstack atomicstack atomicstack_timezone=Australia/Melbourne atomicstack_ntp=162.159.200.123
+    add_wifi "$T/psk.rec" 0
+    prov boot
+    grep -qx "id=$ID1 gen=$GW status=staged reason=ok toolbox=keep wifi=set ssh=keep" "$T/boot/provision/result.txt" || fail "awtrix line: $(res)"
+    grep -qx "id=$ID1 gen=$GA status=staged reason=ok toolbox=keep wifi=set ssh=keep" "$T/boot/provision/result.txt" || fail "atomicstack line: $(res)"
+    [ "$(st awtrix_trial)" = $GW ] && [ "$(st awtrix_attempted)" = 0 ] || fail "awtrix trial state"
+    [ "$(st atomicstack_trial)" = $GA ] && [ "$(st atomicstack_attempted)" = 1 ] || fail "atomicstack trial state"
+    [ "$(st pending_app)" = atomicstack ] && [ "$(st confirmed_app)" = "" ] || fail "pending_app"
+    [ "$(cat "$T/boot/usb.app")" = atomicstack ] || fail "usb.app"
+    [ "$(cat "$T/data/tc002/apps/gens/$GA/app")" = atomicstack ] || fail "app marker"
+    [ ! -e "$T/data/tc002/apps/gens/$GA/withheld" ] || fail "atomicstack has nothing withheld"
+    [ "$(cat "$T/data/tc002/apps/boot-active")" = "gen=$GA
+app=atomicstack
+root=/data/tc002/apps/gens/$GA/runtime
+state=/data/tc002/apps/atomicstack-state" ] || fail "boot-active: $(cat "$T/data/tc002/apps/boot-active")"
+    [ "$(apps_file)" = "schema=1
+current=atomicstack
+available=awtrix,atomicstack,stock" ] || fail "usb.apps: $(apps_file)"
+    [ "$(cat "$ASD/config/config.json")" = "{\"schema\":1,\"timezone\":\"Australia/Melbourne\",\"ntp_server\":\"162.159.200.123\"}" ] || fail "config.json: $(cat "$ASD/config/config.json")"
+    [ "$(stat -c %a "$ASD")" = 700 ] && [ "$(stat -c %a "$ASD/config")" = 700 ] && [ "$(stat -c %a "$ASD/config/config.json")" = 600 ] || fail "settings modes"
+    [ "$(cat "$WPA")" = "ctrl_interface=/dev/socket/
+update_config=1
+
+network={
+	ssid=4d794e6574
+	psk=$PSKHEX
+}" ] || fail "wpa conf: $(cat "$WPA")"
+    [ "$(stat -c %a "$WPA")" = 600 ] || fail "wpa mode"
+    cmp -s "$T/psk.rec" "$T/data/awtrix-ng/network/wifi.cred" || fail "awtrix wifi.cred"
+    [ -z "$(ls "$T/boot/provision/pkg")" ] || fail "pkg not cleaned: $(ls "$T/boot/provision/pkg")"
+    ! grep -q "MyNet\|$PSKHEX\|/" "$T/boot/provision/result.txt" || fail "result leaks ssid, key or paths"
+    pass "two trials, usb.app=atomicstack, boot-active state=, usb.apps, config, wpa conf"
+
+    echo "==> commit confirms the app and GC keeps every app trial"
+    commit
+    [ "$(st atomicstack_committed)" = $GA ] && [ "$(st atomicstack_trial)" = "" ] || fail "atomicstack not promoted"
+    [ "$(st confirmed_app)" = atomicstack ] && [ "$(st pending_app)" = "" ] || fail "confirmed_app"
+    [ "$(st awtrix_trial)" = $GW ] && [ -d "$T/data/tc002/apps/gens/$GW" ] || fail "GC dropped the awtrix trial"
+    grep -qx "id=$ID1 gen=$GA status=committed reason=ok toolbox=keep wifi=keep ssh=keep" "$T/boot/provision/result.txt" || fail "commit line: $(res)"
+    prov boot
+    [ "$(ba gen)" = $GA ] && [ "$(st pending_app)" = "" ] || fail "committed atomicstack reboot"
+    pass "commit sets confirmed_app; the other app trial survives GC"
+
+    echo "==> unconfirmed switch reverts usb.app and records reverted"
+    echo awtrix > "$T/boot/usb.app"; prov boot
+    [ "$(ba gen)" = $GW ] && [ "$(st awtrix_attempted)" = 1 ] && [ "$(st pending_app)" = awtrix ] || fail "switch boot"
+    grep -qx "current=awtrix" "$T/boot/usb.apps" || fail "usb.apps current after switch"
+    prov boot                                  # never confirmed
+    [ "$(cat "$T/boot/usb.app")" = atomicstack ] || fail "usb.app not reverted"
+    [ "$(st pending_app)" = "" ] && [ "$(st awtrix_trial)" = "" ] || fail "state after revert"
+    [ "$(ba gen)" = $GA ] || fail "not back on atomicstack"
+    [ "$(apps_file)" = "schema=1
+current=atomicstack
+available=atomicstack,stock
+reverted=awtrix" ] || fail "usb.apps after revert: $(apps_file)"
+    grep -q "status=rolled_back reason=unconfirmed" "$T/boot/provision/result.txt" || fail "revert result: $(res)"
+    prov boot
+    ! grep -q "^reverted=" "$T/boot/usb.apps" || fail "reverted must only appear on the reverting boot"
+    pass "failed switch goes back to the confirmed app"
+
+    echo "==> switching to stock and confirming"
+    echo stock > "$T/boot/usb.app"; prov boot
+    [ "$(ba app)" = stock ] && [ "$(st pending_app)" = stock ] || fail "stock switch"
+    commit
+    [ "$(st confirmed_app)" = stock ] && [ "$(st pending_app)" = "" ] || fail "stock not confirmed"
+    pass "stock pick is confirmed by commit"
+
+    echo "==> two new versions: a failed switch boots the committed app, not its trial"
+    newenv
+    stage3 $ID1 awtrix awtrix; prov boot; commit           # AWTRIX committed and confirmed
+    stage3 $ID2 awtrix,atomicstack atomicstack; prov boot  # boot 1: Atomicstack trial
+    [ "$(ba app)" = atomicstack ] && [ "$(st awtrix_trial)" = "$ID2-awtrix" ] || fail "setup of double trial"
+    prov boot                                              # boot 2: Atomicstack never confirmed
+    [ "$(ba app)" = awtrix ] && [ "$(ba gen)" = "$ID1-awtrix" ] || fail "revert must boot committed AWTRIX, got $(ba gen)"
+    [ "$(st awtrix_trial)" = "$ID2-awtrix" ] && [ "$(st awtrix_attempted)" = 0 ] || fail "AWTRIX trial must wait"
+    commit
+    prov boot                                              # boot 3: the AWTRIX trial runs now
+    [ "$(ba gen)" = "$ID2-awtrix" ] && [ "$(st awtrix_attempted)" = 1 ] || fail "deferred AWTRIX trial did not run"
+    pass "failed switch boots the committed app; its own trial runs on a later boot"
+
+    echo "==> selecting an app that is not available falls back"
+    newenv; mkdir -p "$T/data/awtrix-ng/release/bin"
+    printf "#!/bin/sh\n" > "$T/data/awtrix-ng/release/bin/awtrix-tc002d"; chmod 755 "$T/data/awtrix-ng/release/bin/awtrix-tc002d"
+    echo atomicstack > "$T/boot/usb.app"; prov boot
+    [ "$(ba app)" = awtrix ] && [ "$(ba gen)" = legacy ] || fail "fallback to legacy awtrix"
+    [ "$(apps_file)" = "schema=1
+current=awtrix
+available=awtrix,stock" ] || fail "usb.apps fallback: $(apps_file)"
+    [ "$(st pending_app)" = awtrix ] || fail "fallback app is pending until confirmed"
+    commit
+    echo bogus > "$T/boot/usb.app"; prov boot
+    [ "$(ba app)" = awtrix ] && [ "$(st pending_app)" = "" ] || fail "invalid usb.app"
+    stage3 $ID2 awtrix atomicstack; prov boot
+    grep -q "id=$ID2 gen=- status=failed reason=bad_request" "$T/boot/provision/result.txt" || fail "unavailable default: $(res)"
+    [ -f "$T/boot/provision/request.rejected" ] || fail "unavailable default not rejected"
+    pass "unavailable pick falls back; unavailable default_app is bad_request"
+
+    echo "==> revision 2 state migration keeps the existing AWTRIX"
+    OLD=b1279003588d1085
+    newenv; mkdir -p "$T/data/tc002/apps/gens/$OLD/runtime/bin"
+    printf awtrix > "$T/data/tc002/apps/gens/$OLD/app"
+    printf "#!/bin/sh\n" > "$T/data/tc002/apps/gens/$OLD/runtime/bin/awtrix-tc002d"; chmod 755 "$T/data/tc002/apps/gens/$OLD/runtime/bin/awtrix-tc002d"
+    printf "committed=%s\nprevious=legacy\ntrial=\ntrial_attempted=0\nlast_request=%s\n" $OLD $OLD > "$T/data/tc002/apps/state.txt"
+    printf "gen=%s\napp=awtrix\nroot=/data/tc002/apps/gens/%s/runtime\n" $OLD $OLD > "$T/data/tc002/apps/boot-active"
+    prov boot
+    [ "$(ba gen)" = $OLD ] && [ "$(ba app)" = awtrix ] || fail "migrated boot-active: $(cat "$T/data/tc002/apps/boot-active")"
+    [ "$(st awtrix_committed)" = $OLD ] && [ "$(st awtrix_previous)" = legacy ] && [ "$(st last_request)" = $OLD ] || fail "migrated state: $(cat "$T/data/tc002/apps/state.txt")"
+    [ "$(st confirmed_app)" = awtrix ] && [ "$(st pending_app)" = "" ] || fail "migrated confirmation"
+    ! grep -q "^committed=\|^trial=" "$T/data/tc002/apps/state.txt" || fail "revision 2 keys left"
+    [ ! -e "$T/boot/usb.app" ] && grep -qx "current=awtrix" "$T/boot/usb.apps" || fail "migrated usb.app/usb.apps"
+    stage3 $ID1 atomicstack keep; prov boot
+    [ "$(ba gen)" = $OLD ] || fail "keep must stay on awtrix"
+    echo atomicstack > "$T/boot/usb.app"; prov boot; commit
+    [ "$(st atomicstack_committed)" = $GA ] && [ "$(st awtrix_committed)" = $OLD ] && [ -d "$T/data/tc002/apps/gens/$OLD" ] || fail "GC removed the awtrix generation"
+    pass "revision 2 state carries over; bare 16-hex AWTRIX generation kept"
+
+    echo "==> atomicstack config seeding only when absent; Wi-Fi keep/open cases"
+    newenv; mkdir -p "$ASD/config" "${WPA%/*}"; printf "user" > "$ASD/config/config.json"
+    printf "ctrl_interface=/dev/socket/\nupdate_config=1\n\nnetwork={\n\tssid=\"home\"\n}\n" > "$WPA"; cp "$WPA" "$T/wpa.before"
+    mkrec "$T/open.rec" Open 1
+    stage3 $ID1 atomicstack atomicstack atomicstack_timezone=UTC; add_wifi "$T/open.rec" 0
+    prov boot
+    [ "$(cat "$ASD/config/config.json")" = user ] || fail "existing config.json changed"
+    cmp -s "$WPA" "$T/wpa.before" || fail "wifi_replace=0 changed an existing network"
+    grep -q "status=staged reason=ok toolbox=keep wifi=skipped" "$T/boot/provision/result.txt" || fail "skipped: $(res)"
+    [ ! -e "$T/data/awtrix-ng/network/wifi.cred" ] || fail "awtrix wifi.cred written without awtrix in apps"
+    newenv; mkrec "$T/open.rec" Open 1
+    stage3 $ID1 atomicstack atomicstack; add_wifi "$T/open.rec" 0
+    prov boot
+    [ "$(cat "$WPA")" = "ctrl_interface=/dev/socket/
+update_config=1
+
+network={
+	ssid=4f70656e
+	key_mgmt=NONE
+}" ] || fail "open wpa conf: $(cat "$WPA")"
+    [ ! -e "$ASD/config" ] && [ -d "$ASD" ] || fail "config seeded without time settings"
+    printf "ctrl_interface=/dev/socket/\n" > "$WPA"; chmod 640 "$WPA"
+    mkrec "$T/psk.rec" MyNet 0; stage3 $ID2 atomicstack keep; add_wifi "$T/psk.rec" 0; prov boot
+    grep -q "psk=$PSKHEX" "$WPA" && [ "$(stat -c %a "$WPA")" = 640 ] || fail "file without network must be replaced, keeping its mode"
+    newenv; mkrec "$T/psk.rec" MyNet 0; head -c -1 "$T/psk.rec" > "$T/bad.rec"; printf "\377" >> "$T/bad.rec"
+    stage3 $ID1 atomicstack atomicstack; add_wifi "$T/bad.rec" 1; prov boot
+    grep -q "wifi=failed" "$T/boot/provision/result.txt" && [ ! -e "$WPA" ] || fail "bad SHA-1 record: $(res)"
+    pass "config.json never overwritten; wpa conf: keep, open, replace and bad record"
+
+    echo "==> /2 request mapping and /3 key separation"
+    newenv; stage_req $ID1; sed -i "s/^app=awtrix$/app=atomicstack/" "$T/boot/provision/request.txt"; prov boot
+    grep -q "status=failed reason=unsupported_app" "$T/boot/provision/result.txt" || fail "/2 atomicstack: $(res)"
+    newenv; stage3 $ID1 awtrix awtrix app=keep; prov boot
+    grep -q "reason=bad_request" "$T/boot/provision/result.txt" || fail "/3 with app= key"
+    newenv; stage3 $ID1 awtrix,awtrix awtrix; prov boot
+    grep -q "reason=bad_request" "$T/boot/provision/result.txt" || fail "duplicate app in apps"
+    newenv; stage3 $ID1 awtrix stock; prov boot
+    [ "$(cat "$T/boot/usb.app")" = stock ] && [ "$(ba app)" = stock ] && [ "$(st awtrix_attempted)" = 0 ] || fail "default stock"
+    stage3 $ID2 awtrix awtrix; prov boot
+    [ "$(st awtrix_trial)" = "$ID2-awtrix" ] && [ "$(ba gen)" = "$ID2-awtrix" ] || fail "new generation must replace an untried trial"
+    pass "/2 mapping, strict /3 keys, stock default, untried trial replaced"
+
+    echo "==> launcher input discovery and fallback (stubbed paths)"
+    L=/src/overlay/usr/local/bin/tc002-usb-awtrix.sh
+    LR=/data/tc002/apps/gens/$GA/runtime
+    rm -rf /data "$T/sys" "$T/dev"; mkdir -p "$LR" /data/tc002/apps/atomicstack-state "$T/sys/event0/device" "$T/sys/event1/device" "$T/sys/event2/device" "$T/dev"
+    cp -a "$ASRC/bin" "$LR/bin"
+    printf "#!/bin/sh\necho \"SUP \$*\"\n" > "$LR/bin/tc002-supervisor"
+    echo knob_key > "$T/sys/event0/device/name"; echo soc:gpio_keys_1 > "$T/sys/event1/device/name"; echo other > "$T/sys/event2/device/name"
+    for n in 0 1 2; do mknod "$T/dev/event$n" c 13 $((64 + n)); done
+    printf "gen=%s\napp=atomicstack\nroot=%s\nstate=/data/tc002/apps/atomicstack-state\n" $GA "$LR" > "$T/ba"
+    printf "x /sys/devices/soc0/soc/soc:usbotg/otg_role none rw 0 0\n" > "$T/mounts"
+    printf "#!/bin/sh\necho ZKGUI\n" > "$T/zkgui"; chmod 755 "$T/zkgui"
+    launch() { TC002_LAUNCH_BOOT_ACTIVE="$T/ba" TC002_LAUNCH_MOUNTS="$T/mounts" TC002_LAUNCH_SYS_INPUT="$T/sys" \
+        TC002_LAUNCH_DEV_INPUT="$T/dev" TC002_LAUNCH_ZKGUI="$T/zkgui" TC002_LAUNCH_RUNDIR="$T/run" \
+        TC002_LAUNCH_BB=/bin/busybox ANDROID_PROPERTY_WORKSPACE="${APW-9,0}" \
+        TC002_LAUNCH_FAIL_DELAY=0 TC002_LAUNCH_REBOOT="echo REBOOT" timeout 3 sh "$L"; }
+    out="$(launch)"
+    [ "$out" = "SUP --bin-dir $LR/bin --dir $T/run --state /data/tc002/apps/atomicstack-state --keys $T/dev/event1 --knob $T/dev/event0 --usb-role keep --netup-dir $LR/bin" ] || fail "launcher args: $out"
+    [ "$(stat -c %a "$T/run")" = 711 ] || fail "run dir mode"
+    : > "$T/mounts"; [ "$(launch)" = REBOOT ] || fail "no OTG protection must restart"
+    printf "x /sys/devices/soc0/soc/soc:usbotg/otg_role none rw 0 0\n" > "$T/mounts"
+    echo nope > "$T/sys/event0/device/name"; [ "$(launch)" = REBOOT ] || fail "missing knob must restart"
+    echo knob_key > "$T/sys/event0/device/name"; APW= ; [ "$(APW= launch)" = REBOOT ] || fail "missing property workspace must restart"
+    rm "$LR/bin/tc002-netup.sh"; [ "$(launch)" = REBOOT ] || fail "missing netup must restart"
+    printf "gen=legacy\napp=stock\nroot=\n" > "$T/ba"; [ "$(launch)" = ZKGUI ] || fail "stock"
+    rm -rf /data
+    pass "launcher finds inputs by name, passes the agreed arguments, restarts when the app cannot start, stock runs zkgui"
+
+    echo "==> confirm script atomicstack health check (stub HTTP server)"
+    C=/src/overlay/usr/local/bin/tc002-softboot-confirm.sh
+    sed -n "/^app_process_running() {/,/^}/p;/^atomicstack_health() {/,/^}/p" "$C" > "$T/health.sh"
+    [ -s "$T/health.sh" ] || fail "health function not found"
+    # Wrapper busybox: no real sleeping, and drop wget -T SEC (Debian busybox 1.35
+    # segfaults on it; the device Alpine busybox handles it).
+    cat > "$T/bbw" <<BBW
+#!/bin/sh
+[ "\$1" = sleep ] && exit 0
+if [ "\$1" = wget ]; then
+    n=\$#; skip=0
+    for x in "\$@"; do
+        if [ \$skip = 1 ]; then skip=0; continue; fi
+        [ "\$x" = -T ] && { skip=1; continue; }
+        set -- "\$@" "\$x"
+    done
+    shift \$n
+fi
+exec /bin/busybox "\$@"
+BBW
+    chmod 755 "$T/bbw"
+    TOK="$(printf "%064d" 7 | tr 0 c)"
+    cat > "$T/http.sh" <<HTTP
+#!/bin/sh
+auth=
+while IFS= read -r l; do l=\$(printf %s "\$l" | tr -d "\r"); [ -z "\$l" ] && break
+  case "\$l" in "Authorization: Bearer $TOK") auth=1 ;; esac; done
+if [ -f "$T/zkgui-mode" ]; then printf "HTTP/1.0 200 OK\r\nContent-Length: 6\r\n\r\n\001\002ZKUI"; elif [ -n "\$auth" ]; then printf "HTTP/1.0 200 OK\r\nContent-Length: 24\r\n\r\n{\"build\":\"v0.3.8\",\"x\":1}"; else printf "HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"; fi
+HTTP
+    chmod 755 "$T/http.sh"
+    busybox nc -ll -p 18080 -e "$T/http.sh" & NCPID=$!
+    sleep 1
+    # A running "supervisor" from the generation root: a sleep under a symlink name.
+    mkdir -p "$T/gen/bin"; printf "#!/bin/sh\nexec sleep 300\n" > "$T/gen/bin/tc002-supervisor"; chmod 755 "$T/gen/bin/tc002-supervisor"
+    bash -c "exec -a $T/gen/bin/tc002-supervisor sleep 300" & SUPPID=$!
+    sleep 0.3
+    health() { ( BB="$T/bbw"; . "$T/health.sh"; atomicstack_health "$1" http://127.0.0.1:18080 "${2:-$T/gen}" ) 2>&1; }
+    mkdir -p "$T/as/credentials"
+    printf "control=%s\nadmin=%s\n" "$TOK" "$(printf "%064d" 1)" > "$T/as/credentials/tokens"
+    out="$(health "$T/as")" || fail "health with the control token must pass: $out"
+    [ -z "$out" ] || fail "health printed output"
+    printf "control=%s\n" "$(printf "%064d" 2)" > "$T/as/credentials/tokens"
+    ! health "$T/as" >/dev/null || fail "a 401 must fail"
+    printf "control=%s\n" "$TOK" > "$T/as/credentials/tokens"
+    touch "$T/zkgui-mode"
+    ! health "$T/as" >/dev/null || fail "a 200 non-JSON page (the Ulanzi UI on port 80) must fail"
+    rm "$T/zkgui-mode"
+    ! health "$T/as" "$T/other-gen" >/dev/null || fail "no supervisor from the active generation must fail"
+    rm "$T/as/credentials/tokens"
+    ! health "$T/as" >/dev/null || fail "missing tokens must fail"
+    kill $NCPID $SUPPID 2>/dev/null || true
+    ! grep -n "echo.*tok\|log.*tok" "$C" | grep -vi "token is never" || fail "confirm script may print the token"
+    pass "health needs the control token, Atomicstack JSON and its own supervisor; the Ulanzi UI on port 80 fails"
 
     echo "ALL TC002-PROVISION TESTS PASSED"
 '
