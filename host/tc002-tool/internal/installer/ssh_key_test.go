@@ -134,7 +134,8 @@ func TestSelectionWithKeyIsValidForAnyApp(t *testing.T) {
 	_, pk := ed25519Pair(t)
 	for _, sel := range []Selection{
 		{SSHKey: authLine(pk, "")},
-		{USBApp: USBAppAwtrix, Toolbox: ToolboxUSB, SSHKey: authLine(pk, "x")},
+		{USBApps: []USBAppChoice{USBAppAwtrix}, Toolbox: ToolboxUSB, SSHKey: authLine(pk, "x")},
+		{USBApps: []USBAppChoice{USBAppAtomic}, Toolbox: ToolboxUSB, SSHKey: authLine(pk, "x")},
 	} {
 		if err := sel.Normalize().Validate(); err != nil {
 			t.Fatalf("%+v: %v", sel, err)
@@ -227,7 +228,7 @@ func TestPreviewShowsKeyFingerprintOnly(t *testing.T) {
 		t.Fatalf("destinations %+v", p.Destinations)
 	}
 	d := p.Destinations[0]
-	if d.Target != "usb" || d.Path != "TC002DATA:/etc/dropbear/authorized_keys" ||
+	if d.Target != "usb" || d.Path != "TC002DATA:/tc002/ssh/authorized_keys" ||
 		d.What != "SSH key: ssh-ed25519 "+ssh.FingerprintSHA256(pk) {
 		t.Fatalf("destination %+v", d)
 	}
@@ -249,7 +250,7 @@ func TestStageKeyOnly(t *testing.T) {
 	root := supportedMedia(t)
 	_, pk := ed25519Pair(t)
 	line := authLine(pk, "me@host")
-	sel := Selection{USBApp: USBAppStock, InternalApp: InternalAppStock, Toolbox: ToolboxNeither, SSHKey: line}
+	sel := Selection{InternalApp: InternalAppStock, Toolbox: ToolboxNeither, SSHKey: line}
 	if err := f.stager(root, sel).Stage(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +264,7 @@ func TestStageKeyOnly(t *testing.T) {
 	}
 	content := []byte(line + "\n")
 	sum := shaHex(content)
-	want := "app=keep\ntoolbox=keep\nssh_key=add\nssh_key_file=pkg/" + sum + ".pub\nssh_key_sha256=" + sum +
+	want := "apps=\ndefault_app=keep\ntoolbox=keep\nssh_key=add\nssh_key_file=pkg/" + sum + ".pub\nssh_key_sha256=" + sum +
 		"\nssh_key_size=" + strconv.Itoa(len(content)) + "\n"
 	if !strings.HasSuffix(string(raw), want) {
 		t.Fatalf("request:\n%s\nwant suffix:\n%s", raw, want)
@@ -300,7 +301,7 @@ func TestGuidedSSHKeyQuestion(t *testing.T) {
 	opts := GuidedOptions{OfferSSHKey: true, SSHKeys: keys, PreselectSSHKey: true}
 
 	// Accept the preselected key.
-	p := &scripted{answers: []any{"stock", "stock", "neither", keys[0].Path, "yes"}}
+	p := &scripted{answers: []any{"none", "stock", "neither", keys[0].Path, "yes"}}
 	sel, prev, err := RunGuidedWith(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -316,7 +317,7 @@ func TestGuidedSSHKeyQuestion(t *testing.T) {
 	}
 
 	// Decline.
-	p = &scripted{answers: []any{"stock", "stock", "usb", "none", "yes"}}
+	p = &scripted{answers: []any{"none", "stock", "usb", "none", "yes"}}
 	if sel, _, err = RunGuidedWith(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now, opts); err != nil || sel.SSHKey != "" {
 		t.Fatalf("decline: %+v %v", sel, err)
 	}
@@ -328,7 +329,7 @@ func TestGuidedSSHKeyQuestion(t *testing.T) {
 	}
 
 	// The plain RunGuided flow is unchanged and never asks.
-	p = &scripted{answers: []any{"stock", "stock", "neither", "yes"}}
+	p = &scripted{answers: []any{"none", "stock", "neither", "yes"}}
 	if _, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now); err != nil {
 		t.Fatal(err)
 	}

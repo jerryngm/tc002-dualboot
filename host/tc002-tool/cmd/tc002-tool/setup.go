@@ -51,12 +51,16 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	fs.SetOutput(stderr)
 	def := installer.DefaultGuidedSelection()
 	dryRun := fs.Bool("dry-run", false, "Resolve packages and print the plan without touching the device")
-	usbApp := fs.String("usb-app", string(def.USBApp), "USB panel app: stock|awtrix|atomicstack")
+	usbApps := fs.String("usb-apps", "none", "USB apps to install: awtrix, atomicstack, awtrix,atomicstack or none (keep the drive's apps)")
+	usbDefault := fs.String("usb-default", "", "App the USB boot starts: keep|stock|awtrix|atomicstack (default: the installed app, AWTRIX when both, else keep)")
+	usbApp := fs.String("usb-app", "", "Compatibility alias: awtrix|atomicstack installs and starts that app; stock keeps the drive's apps")
+	atomicTZ := fs.String("atomicstack-timezone", "", "Atomicstack time zone, an IANA name or POSIX TZ rule (default: this computer's zone)")
+	atomicNTP := fs.String("atomicstack-ntp", "", "Atomicstack NTP server IPv4 address (default "+installer.DefaultAtomicstackNTP+")")
 	internalApp := fs.String("internal-app", string(def.InternalApp), "Internal panel app: stock|atomicstack")
 	toolbox := fs.String("toolbox", string(def.Toolbox), "nshbox placement: usb|stock|both|neither")
 	mcu := fs.Bool("mcu-update", false, "Explicitly opt into the persistent shared microphone MCU update (USB AWTRIX only)")
-	experimental := fs.Bool("experimental", false, "Allow gated Atomicstack choices")
-	wifiSSID := fs.String("wifi-ssid", "", "Pre-enter the clock's Wi-Fi network name (USB AWTRIX only); the password is read without echo")
+	experimental := fs.Bool("experimental", false, "Allow gated internal Atomicstack choices")
+	wifiSSID := fs.String("wifi-ssid", "", "Pre-enter the clock's Wi-Fi network name for the selected USB apps; the password is read without echo")
 	wifiReplace := fs.Bool("wifi-replace", false, "Replace a Wi-Fi network the clock already has (default keeps it)")
 	wifiPwFile := fs.String("wifi-password-file", "", "Read the Wi-Fi password from the first line of this file (unattended use)")
 	wifiOpen := fs.Bool("wifi-open", false, "The Wi-Fi network is open (no password)")
@@ -83,7 +87,8 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	selectionFlags := explicit["usb-app"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"] ||
+	selectionFlags := explicit["usb-app"] || explicit["usb-apps"] || explicit["usb-default"] ||
+		explicit["atomicstack-timezone"] || explicit["atomicstack-ntp"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"] ||
 		explicit["wifi-ssid"] || explicit["wifi-replace"] || explicit["wifi-password-file"] || explicit["wifi-open"] ||
 		explicit["ssh-key"]
 	guided := !*nonInteractive && !selectionFlags && !*asJSON && setupIsTerminal()
@@ -96,10 +101,21 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			"experimental": strconv.FormatBool(*experimental)}})
 
 	read := lineReader(stdin)
+	apps, appDefault, err := usbAppsFromFlags(explicit, *usbApp, *usbApps, *usbDefault)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		_ = rec.Close()
+		return 2
+	}
 	sel := installer.Selection{
-		USBApp: installer.USBAppChoice(*usbApp), InternalApp: installer.InternalAppChoice(*internalApp),
+		USBApps: apps, USBDefault: appDefault, InternalApp: installer.InternalAppChoice(*internalApp),
 		Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, Experimental: *experimental,
+		AtomicstackTimezone: strings.TrimSpace(*atomicTZ), AtomicstackNTP: strings.TrimSpace(*atomicNTP),
 		WifiSSID: *wifiSSID, WifiReplace: *wifiReplace,
+	}
+	// An unattended Atomicstack install defaults to this computer's zone.
+	if sel.HasUSBApp(installer.USBAppAtomic) && !explicit["atomicstack-timezone"] {
+		sel.AtomicstackTimezone = setupHostTimezone()
 	}
 	if *wifiSSID != "" || *wifiOpen || *wifiPwFile != "" {
 		pw, err := wifiPasswordFromFlags(*wifiSSID, *wifiPwFile, *wifiOpen, read)
@@ -130,7 +146,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 	rc := runSetupFlow(ctx, rec, setupFlow{
 		guided: guided, dryRun: *dryRun, volume: *usbVolume, asJSON: *asJSON, read: read, stdout: stdout, stderr: stderr,
-		sel: sel, sshKeys: sshKeys,
+		sel: sel, sshKeys: sshKeys, timezone: setupHostTimezone(),
 	})
 
 	if err := rec.Close(); err != nil {
@@ -152,6 +168,51 @@ type setupFlow struct {
 	// sshKeys are the keys offered in guided mode, or the --ssh-key key; they
 	// map a selected key back to its private key for the next-step hint.
 	sshKeys []installer.SSHPublicKey
+	// timezone is the suggested Atomicstack time zone in guided mode.
+	timezone string
+}
+
+// setupHostTimezone detects this computer's time zone; tests replace it.
+var setupHostTimezone = installer.HostTimezone
+
+// usbAppsFromFlags turns --usb-apps/--usb-default, or the --usb-app alias,
+// into the selection's apps and default app. Values are validated later by
+// Selection.Validate, except for the list syntax.
+func usbAppsFromFlags(explicit map[string]bool, alias, list, def string) ([]installer.USBAppChoice, installer.USBDefaultChoice, error) {
+	if explicit["usb-app"] {
+		if explicit["usb-apps"] {
+			return nil, "", errors.New("--usb-app and --usb-apps cannot be combined; use --usb-apps with --usb-default")
+		}
+		var apps []installer.USBAppChoice
+		d := installer.USBDefaultChoice(def)
+		switch installer.USBAppChoice(alias) {
+		case installer.USBAppAwtrix, installer.USBAppAtomic:
+			apps = []installer.USBAppChoice{installer.USBAppChoice(alias)}
+			if !explicit["usb-default"] {
+				d = installer.USBDefaultChoice(alias)
+			}
+		case installer.USBAppStock:
+			if !explicit["usb-default"] {
+				d = installer.USBDefaultKeep
+			}
+		default:
+			return nil, "", fmt.Errorf("unknown --usb-app %q (stock|awtrix|atomicstack)", alias)
+		}
+		return apps, d, nil
+	}
+	apps := []installer.USBAppChoice{}
+	switch l := strings.TrimSpace(list); l {
+	case "", "none":
+	default:
+		for _, a := range strings.Split(l, ",") {
+			a = strings.TrimSpace(a)
+			if a == "" || a == "none" {
+				return nil, "", fmt.Errorf("--usb-apps %q: list awtrix and/or atomicstack separated by commas, or none", list)
+			}
+			apps = append(apps, installer.USBAppChoice(a))
+		}
+	}
+	return apps, installer.USBDefaultChoice(def), nil
 }
 
 func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
@@ -166,10 +227,11 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 	if f.guided {
 		end := rec.Step("setup", "host", "guided")
 		sel, p, err = installer.RunGuidedWith(ctx, &cliPrompter{in: f.read, out: f.stderr}, withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), loggingResolver{setupResolver, rec}, time.Now,
-			installer.GuidedOptions{OfferSSHKey: true, SSHKeys: f.sshKeys, PreselectSSHKey: true})
+			installer.GuidedOptions{OfferSSHKey: true, SSHKeys: f.sshKeys, PreselectSSHKey: true, Timezone: f.timezone})
 		end(err)
 	} else {
 		end := rec.Step("setup", "host", "validate")
+		sel = sel.Normalize()
 		err = sel.Validate()
 		end(err)
 		if err != nil {
@@ -203,7 +265,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 		wifi = "set"
 	}
 	rec.Add(runlog.Record{Component: "setup", Target: "host", Step: "selection", Outcome: runlog.OutcomeInfo,
-		Values: map[string]string{"usbApp": string(sel.USBApp), "internalApp": string(sel.InternalApp),
+		Values: map[string]string{"usbApps": usbAppsValue(sel.USBApps), "usbDefault": string(sel.USBDefault), "internalApp": string(sel.InternalApp),
 			"toolbox": string(sel.Toolbox), "mcuUpdate": strconv.FormatBool(sel.MCUUpdate), "wifi": wifi,
 			"downloadBytes": strconv.FormatInt(p.DownloadBytes, 10)}})
 	sshChoice := "none"
@@ -257,15 +319,29 @@ func stageToVolume(ctx context.Context, rec *runlog.Recorder, f setupFlow, p *in
 		return 1
 	}
 	sel := p.Selection
-	if sel.USBApp != installer.USBAppStock || sel.Toolbox != installer.ToolboxNeither || sel.SSHKey == "" {
-		fmt.Fprintln(f.stderr, "Eject the drive, boot the clock from USB; the new app is tried once and kept only if healthy.")
-	}
+	printStageNextSteps(f.stderr, sel)
 	if p.SSHKey != nil {
 		rec.Add(runlog.Record{Component: "sshkey", Target: "usb", Step: "stage", Outcome: runlog.OutcomeOK,
 			Values: map[string]string{"choice": p.SSHKey.Type}})
 		printSSHNextSteps(f.stderr, p.SSHKey, identityFor(f.sshKeys, sel.SSHKey))
 	}
 	return 0
+}
+
+// printStageNextSteps tells the user how the staged apps are applied. An
+// SSH-key-only stage prints its own steps instead.
+func printStageNextSteps(w io.Writer, sel installer.Selection) {
+	switch {
+	case len(sel.USBApps) > 0:
+		fmt.Fprintln(w, "Eject the drive and boot the clock from USB; each new app is tried once and kept only if healthy.")
+	case sel.USBDefault != installer.USBDefaultKeep:
+		fmt.Fprintf(w, "Eject the drive and boot the clock from USB; it starts %s.\n", installer.USBAppName(installer.USBAppChoice(sel.USBDefault)))
+	case sel.Toolbox != installer.ToolboxNeither:
+		fmt.Fprintln(w, "Eject the drive and boot the clock from USB to apply the changes.")
+	}
+	if len(sel.USBApps) > 1 {
+		fmt.Fprintf(w, "Both apps are installed: switch between them in the boot switcher at %s.\n", installer.SwitcherURL)
+	}
 }
 
 // printSSHNextSteps tells the user how to log in once the key is applied.
@@ -305,6 +381,18 @@ func displayPath(p string) string {
 		return "~" + string(filepath.Separator) + rel
 	}
 	return p
+}
+
+// usbAppsValue renders the app list for the debug log ("none" when empty).
+func usbAppsValue(apps []installer.USBAppChoice) string {
+	if len(apps) == 0 {
+		return "none"
+	}
+	parts := make([]string, len(apps))
+	for i, a := range apps {
+		parts[i] = string(a)
+	}
+	return strings.Join(parts, "+")
 }
 
 func withExperimental(s installer.Selection, on bool) installer.Selection {
@@ -452,7 +540,14 @@ func (c *cliPrompter) AskText(_ context.Context, q installer.TextQuestion) (inst
 		}
 		return installer.NewSecret(b), nil
 	}
-	fmt.Fprint(c.out, "Network name (b = back, q = quit): ")
+	prompt := q.Prompt
+	if prompt == "" {
+		prompt = "Answer"
+	}
+	if q.Default != "" {
+		prompt += " [" + q.Default + "]"
+	}
+	fmt.Fprintf(c.out, "%s (b = back, q = quit): ", prompt)
 	line, err := c.in()
 	if err != nil && line == "" {
 		return installer.Secret{}, installer.ErrGuidedCancelled

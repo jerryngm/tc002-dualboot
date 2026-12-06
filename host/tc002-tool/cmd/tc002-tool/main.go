@@ -37,7 +37,7 @@ Commands:
   uninstall       Restore factory mtd0 block 4 from backup and remove /data/tc002/
   restore-block4  H1 recovery: restore mtd0 block 4 from verified backup
   ramlog-dump     Dump persistent kernel ramlog from Factory Mode
-  setup           Preview USB/internal app and toolbox choices (--dry-run only; no device access)
+  setup           Choose USB apps, toolbox, Wi-Fi and SSH key; stage them on TC002BOOT (no device access)
 
 Common flags (the IP may also be given as a positional argument):
   --host <ip[:port]>   Device address (all commands except switcher-password)
@@ -52,7 +52,9 @@ Per-command flags:
   ram-unlock      --enable | --disable, --i-accept-uboot-erase-window, --yes
   uninstall       --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes
   restore-block4  --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes
-  setup           --dry-run, --usb-app stock|awtrix|atomicstack, --internal-app stock|atomicstack,
+  setup           --dry-run, --usb-apps awtrix,atomicstack|none, --usb-default keep|stock|awtrix|atomicstack,
+                  --usb-app stock|awtrix|atomicstack (alias), --atomicstack-timezone <zone>,
+                  --atomicstack-ntp <ipv4>, --internal-app stock|atomicstack,
                   --toolbox usb|stock|both|neither, --mcu-update, --experimental, --json,
                   --usb-volume <TC002BOOT root>, --ssh-key <public key file>
 

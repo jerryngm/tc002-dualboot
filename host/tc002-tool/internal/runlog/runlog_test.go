@@ -24,17 +24,20 @@ func TestSanitizeDropsAndRedacts(t *testing.T) {
 	r := New(Options{Now: fixedClock()})
 	rec := r.Add(Record{
 		Component: "setup", Step: "resolve /Users/jerry/backup", Outcome: OutcomeInfo,
-		Values:    map[string]string{"usbApp": "awtrix", "host": "10.0.0.2", "toolbox": "10.0.0.2", "mode": "a b"},
+		Values:    map[string]string{"usbApps": "awtrix+atomicstack", "usbDefault": "awtrix", "usbApp": "awtrix", "host": "10.0.0.2", "toolbox": "10.0.0.2", "mode": "a b"},
 		Status:    map[string]Observation{"mcu": Observed, "ssid": Observed, "module": "weird"},
 		Artifacts: []Artifact{{Name: "nshbox", Tag: "v0.9.1", SHA256: "not-a-digest"}},
 	})
 	if rec.Step != "[redacted]" {
 		t.Fatalf("step %q", rec.Step)
 	}
-	if _, ok := rec.Values["host"]; ok {
-		t.Fatal("non-allowlisted key kept")
+	for _, k := range []string{"host", "usbApp"} {
+		if _, ok := rec.Values[k]; ok {
+			t.Fatalf("non-allowlisted key %s kept", k)
+		}
 	}
-	if rec.Values["toolbox"] != "[redacted]" || rec.Values["mode"] != "[redacted]" || rec.Values["usbApp"] != "awtrix" {
+	if rec.Values["toolbox"] != "[redacted]" || rec.Values["mode"] != "[redacted]" || rec.Values["usbApps"] != "awtrix+atomicstack" ||
+		rec.Values["usbDefault"] != "awtrix" {
 		t.Fatalf("values %v", rec.Values)
 	}
 	if _, ok := rec.Status["ssid"]; ok || rec.Status["module"] != Unavailable || rec.Status["mcu"] != Observed {

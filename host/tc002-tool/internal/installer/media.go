@@ -16,7 +16,10 @@ import (
 
 const (
 	provisionMarkerPath = "etc/tc002-provision"
-	provisionMarkerBody = "tc002-provision/2\n"
+	// provisionMarkerLine is the schema the host writes; the marker file lists
+	// every accepted schema, one per line, and must include it.
+	provisionMarkerLine = provisionSchema
+	maxProvisionMarker  = 4096
 	maxInitrdSize       = 64 << 20
 	maxInitrdExpanded   = 128 << 20
 	maxBootManifestSize = 64 << 10
@@ -137,7 +140,7 @@ func readRegularBounded(path string, limit int64) ([]byte, error) {
 
 // cpioHasProvisionMarker walks a newc (070701) archive up to TRAILER!!! and
 // reports whether the last entry named etc/tc002-provision is a regular file
-// with exactly the expected content (the last entry wins, as on extraction).
+// that lists the host's schema (the last entry wins, as on extraction).
 func cpioHasProvisionMarker(b []byte) (bool, error) {
 	result := false
 	off := 0
@@ -176,8 +179,26 @@ func cpioHasProvisionMarker(b []byte) (bool, error) {
 			return result, nil
 		}
 		if strings.TrimPrefix(name, "./") == provisionMarkerPath {
-			result = mode&0o170000 == 0o100000 && string(b[dataStart:dataEnd]) == provisionMarkerBody
+			result = mode&0o170000 == 0o100000 && markerListsSchema(b[dataStart:dataEnd])
 		}
 		off = (dataEnd + 3) &^ 3
 	}
+}
+
+// markerListsSchema reports whether the marker body is LF-terminated lines of
+// "tc002-provision/<n>" and one of them is the host's schema. Anything else
+// (other text, CR, a missing final newline) is refused.
+func markerListsSchema(body []byte) bool {
+	if len(body) == 0 || len(body) > maxProvisionMarker || body[len(body)-1] != '\n' {
+		return false
+	}
+	found := false
+	for _, line := range strings.Split(string(body[:len(body)-1]), "\n") {
+		n, ok := strings.CutPrefix(line, "tc002-provision/")
+		if !ok || n == "" || strings.Trim(n, "0123456789") != "" {
+			return false
+		}
+		found = found || line == provisionMarkerLine
+	}
+	return found
 }

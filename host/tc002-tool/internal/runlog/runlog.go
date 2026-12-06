@@ -102,7 +102,7 @@ type Record struct {
 // AllowedValueKeys lists the only keys accepted in Record.Values. Values must
 // also pass the safe-token check, so free text cannot slip through.
 var AllowedValueKeys = map[string]bool{
-	"usbApp": true, "internalApp": true, "toolbox": true, "mcuUpdate": true,
+	"usbApps": true, "usbDefault": true, "internalApp": true, "toolbox": true, "mcuUpdate": true,
 	"experimental": true, "mode": true, "reviewed": true, "downloadBytes": true,
 	"os": true, "arch": true, "hookState": true, "hookVersion": true,
 	"choice": true, "question": true, "wifi": true,

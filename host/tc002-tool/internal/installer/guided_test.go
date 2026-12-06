@@ -3,6 +3,7 @@ package installer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +53,7 @@ func TestPreviewDefaultGuided(t *testing.T) {
 
 func TestPreviewAwtrixBothToolbox(t *testing.T) {
 	r := newFake()
-	sel := Selection{USBApp: USBAppAwtrix, Toolbox: ToolboxBoth}
+	sel := Selection{USBApps: []USBAppChoice{USBAppAwtrix}, Toolbox: ToolboxBoth}
 	p, err := PreviewSetup(context.Background(), sel, r, time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +79,7 @@ func TestPreviewAwtrixBothToolbox(t *testing.T) {
 }
 
 func TestPreviewMCUOnlyWhenExplicit(t *testing.T) {
-	p, err := PreviewSetup(context.Background(), Selection{USBApp: USBAppAwtrix, MCUUpdate: true}, newFake(), time.Now())
+	p, err := PreviewSetup(context.Background(), Selection{USBApps: []USBAppChoice{USBAppAwtrix}, MCUUpdate: true}, newFake(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,17 +95,153 @@ func TestPreviewMCUOnlyWhenExplicit(t *testing.T) {
 	}
 }
 
-func TestPreviewAtomicstackGated(t *testing.T) {
+func TestPreviewAtomicstackGating(t *testing.T) {
 	if _, err := PreviewSetup(context.Background(), Selection{InternalApp: InternalAppAtomic}, newFake(), time.Now()); err == nil {
-		t.Fatal("Atomicstack must require --experimental")
+		t.Fatal("internal Atomicstack must require --experimental")
 	}
+	// USB Atomicstack passed its hardware trial and is not gated.
 	r := newFake()
-	p, err := PreviewSetup(context.Background(), Selection{USBApp: USBAppAtomic, InternalApp: InternalAppAtomic, Experimental: true}, r, time.Now())
+	p, err := PreviewSetup(context.Background(), Selection{USBApps: []USBAppChoice{USBAppAtomic}}, r, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.calls["atomicstack"] != 1 || len(p.Packages) != 1 || p.Destinations[0].Path != "TC002DATA:/tc002/apps/gens/<id>-atomicstack/runtime (tried once, kept if healthy)" {
+		t.Fatalf("calls=%v preview=%+v", r.calls, p)
+	}
+	for _, w := range p.Warnings {
+		if strings.Contains(w, "not available") {
+			t.Fatalf("USB Atomicstack must be stageable: %q", w)
+		}
+	}
+	// USB and internal Atomicstack share one download.
+	r = newFake()
+	p, err = PreviewSetup(context.Background(), Selection{USBApps: []USBAppChoice{USBAppAtomic}, InternalApp: InternalAppAtomic, Experimental: true}, r, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r.calls["atomicstack"] != 1 || len(p.Packages) != 1 {
 		t.Fatalf("Atomicstack must resolve once: calls=%v packages=%d", r.calls, len(p.Packages))
+	}
+}
+
+func TestPreviewBothApps(t *testing.T) {
+	pw := NewSecret([]byte("correct horse"))
+	sel := Selection{USBApps: []USBAppChoice{USBAppAtomic, USBAppAwtrix}, AtomicstackTimezone: "Europe/Berlin",
+		WifiSSID: "HomeNet", WifiPassword: pw}
+	p, err := PreviewSetup(context.Background(), sel, newFake(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(p.Selection.USBApps) != "[awtrix atomicstack]" || p.Selection.USBDefault != USBDefaultAwtrix {
+		t.Fatalf("normalized selection %+v", p.Selection)
+	}
+	var lines []string
+	for _, d := range p.Destinations {
+		lines = append(lines, d.What+" -> "+d.Path+" ("+d.Note+")")
+	}
+	all := strings.Join(lines, "\n")
+	for _, want := range []string{
+		"AWTRIX NG v1.3.0 -> TC002DATA:/tc002/apps/gens/<id>-awtrix/runtime",
+		"Atomicstack v0.3.8 -> TC002DATA:/tc002/apps/gens/<id>-atomicstack/runtime",
+		"Atomicstack settings: time zone Europe/Berlin, NTP server " + DefaultAtomicstackNTP,
+		"written for AWTRIX NG and Atomicstack",
+		"TC002DATA:/awtrix-ng/network/wifi.cred", "TC002DATA:/misc/wifi/wpa_supplicant.conf",
+	} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("destinations lack %q:\n%s", want, all)
+		}
+	}
+	if strings.Contains(all, "correct horse") {
+		t.Fatal("preview leaks the password")
+	}
+	if !strings.HasPrefix(p.USBBoot, "AWTRIX NG v1.3.0") || !strings.Contains(p.USBBoot, "http://<clock-ip>:8088") {
+		t.Fatalf("usb boot %q", p.USBBoot)
+	}
+}
+
+func TestPreviewDefaultOnly(t *testing.T) {
+	p, err := PreviewSetup(context.Background(), Selection{USBDefault: USBDefaultStock}, newFake(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Packages) != 0 || !strings.HasPrefix(p.USBBoot, "Ulanzi UI from the USB root") {
+		t.Fatalf("preview %+v", p)
+	}
+}
+
+func TestSelectionValidationMatrix(t *testing.T) {
+	aw, at := USBAppAwtrix, USBAppAtomic
+	cases := []struct {
+		name string
+		sel  Selection
+		ok   bool
+	}{
+		{"nothing", Selection{}, true},
+		{"awtrix", Selection{USBApps: []USBAppChoice{aw}}, true},
+		{"atomicstack", Selection{USBApps: []USBAppChoice{at}}, true},
+		{"both", Selection{USBApps: []USBAppChoice{aw, at}}, true},
+		{"both default atomicstack", Selection{USBApps: []USBAppChoice{aw, at}, USBDefault: USBDefaultAtomic}, true},
+		{"both default keep", Selection{USBApps: []USBAppChoice{aw, at}, USBDefault: USBDefaultKeep}, true},
+		{"awtrix default stock", Selection{USBApps: []USBAppChoice{aw}, USBDefault: USBDefaultStock}, true},
+		{"default only stock", Selection{USBDefault: USBDefaultStock}, true},
+		{"default app not installed", Selection{USBDefault: USBDefaultAtomic}, false},
+		{"default other app", Selection{USBApps: []USBAppChoice{aw}, USBDefault: USBDefaultAtomic}, false},
+		{"unknown default", Selection{USBDefault: "nshbox"}, false},
+		{"stock is not installable", Selection{USBApps: []USBAppChoice{USBAppStock}}, false},
+		{"unknown app", Selection{USBApps: []USBAppChoice{"x"}}, false},
+		{"duplicate app", Selection{USBApps: []USBAppChoice{aw, aw}}, false},
+		{"timezone", Selection{USBApps: []USBAppChoice{at}, AtomicstackTimezone: "AEST-10AEDT,M10.1.0,M4.1.0/3"}, true},
+		{"timezone with angle brackets", Selection{USBApps: []USBAppChoice{at}, AtomicstackTimezone: "<+10>-10"}, true},
+		{"timezone without atomicstack", Selection{USBApps: []USBAppChoice{aw}, AtomicstackTimezone: "Europe/Berlin"}, false},
+		{"bad timezone", Selection{USBApps: []USBAppChoice{at}, AtomicstackTimezone: "Europe/Berlin; rm"}, false},
+		{"long timezone", Selection{USBApps: []USBAppChoice{at}, AtomicstackTimezone: strings.Repeat("a", 65)}, false},
+		{"ntp", Selection{USBApps: []USBAppChoice{at}, AtomicstackNTP: "192.0.2.1"}, true},
+		{"ntp without atomicstack", Selection{AtomicstackNTP: "192.0.2.1"}, false},
+		{"ntp hostname", Selection{USBApps: []USBAppChoice{at}, AtomicstackNTP: "time.cloudflare.com"}, false},
+		{"ntp octet", Selection{USBApps: []USBAppChoice{at}, AtomicstackNTP: "1.2.3.256"}, false},
+		{"ntp ipv6", Selection{USBApps: []USBAppChoice{at}, AtomicstackNTP: "::1"}, false},
+		{"mcu needs awtrix", Selection{USBApps: []USBAppChoice{at}, MCUUpdate: true}, false},
+		{"mcu with both", Selection{USBApps: []USBAppChoice{aw, at}, MCUUpdate: true}, true},
+		{"wifi with atomicstack", Selection{USBApps: []USBAppChoice{at}, WifiSSID: "HomeNet"}, true},
+		{"wifi without apps", Selection{USBDefault: USBDefaultStock, WifiSSID: "HomeNet"}, false},
+		{"internal atomicstack gated", Selection{InternalApp: InternalAppAtomic}, false},
+		{"internal atomicstack experimental", Selection{InternalApp: InternalAppAtomic, Experimental: true}, true},
+	}
+	for _, c := range cases {
+		err := c.sel.Normalize().Validate()
+		if c.ok != (err == nil) {
+			t.Errorf("%s: err = %v", c.name, err)
+		}
+		if err != nil && !errors.Is(err, ErrInvalidSelection) {
+			t.Errorf("%s: err %v is not ErrInvalidSelection", c.name, err)
+		}
+	}
+}
+
+func TestSelectionNormalizeDefaults(t *testing.T) {
+	cases := []struct {
+		apps []USBAppChoice
+		def  USBDefaultChoice
+		want USBDefaultChoice
+	}{
+		{nil, "", USBDefaultKeep},
+		{[]USBAppChoice{USBAppAwtrix}, "", USBDefaultAwtrix},
+		{[]USBAppChoice{USBAppAtomic}, "", USBDefaultAtomic},
+		{[]USBAppChoice{USBAppAtomic, USBAppAwtrix}, "", USBDefaultAwtrix},
+		{[]USBAppChoice{USBAppAwtrix}, USBDefaultKeep, USBDefaultKeep},
+	}
+	for _, c := range cases {
+		got := Selection{USBApps: c.apps, USBDefault: c.def}.Normalize()
+		if got.USBDefault != c.want {
+			t.Errorf("%v %q: default %q, want %q", c.apps, c.def, got.USBDefault, c.want)
+		}
+		wantNTP := ""
+		if got.HasUSBApp(USBAppAtomic) {
+			wantNTP = DefaultAtomicstackNTP
+		}
+		if got.AtomicstackNTP != wantNTP {
+			t.Errorf("%v: ntp %q", c.apps, got.AtomicstackNTP)
+		}
 	}
 }
 
@@ -117,21 +254,24 @@ func TestPreviewZeroSelectionKeepsCurrent(t *testing.T) {
 	if len(p.Packages) != 0 || len(p.Destinations) != 0 || len(r.calls) != 0 {
 		t.Fatalf("zero selection must change nothing: %+v", p)
 	}
+	if p.USBBoot != "No change to the USB apps (the drive keeps its current app)" {
+		t.Fatalf("usb boot %q", p.USBBoot)
+	}
 }
 
 func TestPreviewResolveFailure(t *testing.T) {
 	r := newFake()
 	r.fail = errors.New("network down")
-	if _, err := PreviewSetup(context.Background(), Selection{USBApp: USBAppAwtrix}, r, time.Now()); err == nil {
+	if _, err := PreviewSetup(context.Background(), Selection{USBApps: []USBAppChoice{USBAppAwtrix}}, r, time.Now()); err == nil {
 		t.Fatal("want error")
 	}
 }
 
 func TestSelectionValidateUnknown(t *testing.T) {
 	for _, s := range []Selection{
-		{USBApp: "x", InternalApp: InternalAppStock, Toolbox: ToolboxNeither},
-		{USBApp: USBAppStock, InternalApp: "x", Toolbox: ToolboxNeither},
-		{USBApp: USBAppStock, InternalApp: InternalAppStock, Toolbox: "x"},
+		{USBApps: []USBAppChoice{"x"}, USBDefault: USBDefaultKeep, InternalApp: InternalAppStock, Toolbox: ToolboxNeither},
+		{USBDefault: USBDefaultKeep, InternalApp: "x", Toolbox: ToolboxNeither},
+		{USBDefault: USBDefaultKeep, InternalApp: InternalAppStock, Toolbox: "x"},
 	} {
 		if err := s.Validate(); err == nil {
 			t.Fatalf("want error for %+v", s)

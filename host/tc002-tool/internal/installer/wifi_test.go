@@ -72,7 +72,7 @@ func TestEncodeAwtrixWifiRejectsInvalid(t *testing.T) {
 }
 
 func wifiSelection() Selection {
-	return Selection{USBApp: USBAppAwtrix, InternalApp: InternalAppStock, Toolbox: ToolboxNeither,
+	return Selection{USBApps: []USBAppChoice{USBAppAwtrix}, InternalApp: InternalAppStock, Toolbox: ToolboxNeither,
 		WifiSSID: "HomeNet", WifiReplace: true, WifiPassword: NewSecret([]byte("correct horse battery"))}
 }
 
@@ -141,10 +141,10 @@ func TestStageRefusesWifiForOtherAppOrTag(t *testing.T) {
 		t.Fatalf("other tag: %v", err)
 	}
 	stock := wifiSelection()
-	stock.USBApp = USBAppStock
+	stock.USBApps, stock.USBDefault = nil, USBDefaultStock
 	stock.Toolbox = ToolboxUSB
 	if err := f.stager(root, stock).Stage(context.Background()); !errors.Is(err, ErrInvalidSelection) {
-		t.Fatalf("non-awtrix app: %v", err)
+		t.Fatalf("no USB app: %v", err)
 	}
 	if len(f.doer.calls) != 0 {
 		t.Fatalf("network used: %v", f.doer.calls)
@@ -158,5 +158,25 @@ func TestSecretNeverFormats(t *testing.T) {
 	s := NewSecret([]byte("hunter2hunter2"))
 	if out := fmt.Sprintf("%v %+v %#v %s %q", s, s, s, s, s); strings.Contains(out, "hunter2") {
 		t.Fatal(out)
+	}
+}
+
+func TestStageWifiForAtomicstackOnlySkipsReviewedTagCheck(t *testing.T) {
+	f := newFixture(t) // the AWTRIX tag is not the reviewed one, but AWTRIX is not selected
+	root := supportedMedia(t)
+	sel := wifiSelection()
+	sel.USBApps, sel.USBDefault = []USBAppChoice{USBAppAtomic}, ""
+	if err := f.stager(root, sel).Stage(context.Background()); err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	_, kv := readRequest(t, root)
+	if kv["apps"] != "atomicstack" || kv["wifi"] != "set" || kv["wifi_file"] != "pkg/"+kv["id"]+".wifi" {
+		t.Fatalf("request = %v", kv)
+	}
+	// With AWTRIX also selected the reviewed tag applies again.
+	root2 := supportedMedia(t)
+	sel.USBApps = []USBAppChoice{USBAppAwtrix, USBAppAtomic}
+	if err := f.stager(root2, sel).Stage(context.Background()); !errors.Is(err, ErrInvalidSelection) {
+		t.Fatalf("both apps with an unreviewed AWTRIX tag: %v", err)
 	}
 }

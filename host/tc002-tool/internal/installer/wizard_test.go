@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
 	"github.com/awtrix-weather/tc002-tool/internal/runlog"
 )
 
@@ -72,57 +74,164 @@ func TestGuidedAwtrixFlowAsksMCUAndConfirms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []QuestionID{QuestionUSBApp, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionConfirm}
-	if got := ids(p.asked); len(got) != len(want) {
+	want := []QuestionID{QuestionUSBApps, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionConfirm}
+	if got := ids(p.asked); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("asked %v", got)
 	}
-	if sel.USBApp != USBAppAwtrix || sel.MCUUpdate || prev == nil || len(prev.Packages) != 2 {
+	if !sel.HasUSBApp(USBAppAwtrix) || len(sel.USBApps) != 1 || sel.USBDefault != USBDefaultAwtrix || sel.MCUUpdate ||
+		prev == nil || len(prev.Packages) != 2 {
 		t.Fatalf("sel=%+v prev=%+v", sel, prev)
 	}
-	if p.asked[0].Default != "stock" || p.asked[4].Default != "usb" {
-		t.Fatal("fresh guided defaults must keep the UI and preselect USB nshbox")
+	if p.asked[0].Default != "none" || p.asked[4].Default != "usb" {
+		t.Fatal("fresh guided defaults must keep the drive's apps and preselect USB nshbox")
 	}
 	if p.asked[2].Default != "no" {
 		t.Fatal("MCU update must default to no")
 	}
+	if labels := optionLabels(p.asked[0]); labels != "AWTRIX NG (latest stable)|Atomicstack v0.3.8|Both|None" {
+		t.Fatalf("app options %s", labels)
+	}
+	for _, o := range p.asked[0].Options {
+		if o.Disabled {
+			t.Fatalf("USB app option %q must not be gated", o.Value)
+		}
+	}
 }
 
-func TestGuidedSkipsMCUForStock(t *testing.T) {
-	p := &scripted{answers: []any{"stock", "stock", "neither", "yes"}}
-	sel, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
+func optionLabels(q Question) string {
+	var l []string
+	for _, o := range q.Options {
+		l = append(l, o.Label)
+	}
+	return strings.Join(l, "|")
+}
+
+func TestGuidedBothAsksDefaultAndTimezone(t *testing.T) {
+	// Both, default Atomicstack, time zone (empty keeps the detected one),
+	// Wi-Fi no, MCU no, internal stock, toolbox neither, confirm.
+	p := &scripted{answers: []any{"both", "atomicstack", "no", "no", "stock", "neither", "yes"}, texts: []string{""}}
+	sel, prev, err := RunGuidedWith(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now,
+		GuidedOptions{Timezone: "Australia/Sydney"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionConfirm}
+	if got := ids(p.asked); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("asked %v", got)
+	}
+	if q := p.asked[1]; q.Default != "awtrix" || !strings.Contains(q.Help, ":8088") {
+		t.Fatalf("default question %+v", q)
+	}
+	if fmt.Sprint(sel.USBApps) != "[awtrix atomicstack]" || sel.USBDefault != USBDefaultAtomic ||
+		sel.AtomicstackTimezone != "Australia/Sydney" || sel.AtomicstackNTP != DefaultAtomicstackNTP {
+		t.Fatalf("sel %+v", sel)
+	}
+	if len(prev.Packages) != 2 || !strings.HasPrefix(prev.USBBoot, "Atomicstack v0.3.8") || !strings.Contains(prev.USBBoot, ":8088") {
+		t.Fatalf("preview %+v", prev)
+	}
+}
+
+func TestGuidedAtomicstackOnly(t *testing.T) {
+	// An invalid zone is asked again; then Wi-Fi no, internal stock, toolbox usb, confirm.
+	p := &scripted{answers: []any{"atomicstack", "no", "stock", "usb", "yes"}, texts: []string{"not a zone!", "Europe/Berlin"}}
+	tp := &textRecorder{scripted: p}
+	sel, prev, err := RunGuidedWith(context.Background(), tp, DefaultGuidedSelection(), newFake(), time.Now,
+		GuidedOptions{Timezone: "Australia/Sydney"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []QuestionID{QuestionUSBApps, QuestionWifi, QuestionInternalApp, QuestionToolbox, QuestionConfirm}
+	if got := ids(p.asked); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("asked %v (MCU and default questions must be skipped)", got)
+	}
+	if len(tp.texts) != 2 || tp.texts[0].Default != "Australia/Sydney" || tp.texts[0].Error != "" || tp.texts[1].Error == "" ||
+		tp.texts[0].Secret {
+		t.Fatalf("time zone questions %+v", tp.texts)
+	}
+	if fmt.Sprint(sel.USBApps) != "[atomicstack]" || sel.USBDefault != USBDefaultAtomic || sel.AtomicstackTimezone != "Europe/Berlin" {
+		t.Fatalf("sel %+v", sel)
+	}
+	if prev.Packages[0].Repo != packages.AtomicstackPinned.Repo {
+		t.Fatalf("packages %+v", prev.Packages)
+	}
+}
+
+// textRecorder records text questions on top of a scripted prompter.
+type textRecorder struct {
+	*scripted
+	texts []TextQuestion
+}
+
+func (r *textRecorder) AskText(ctx context.Context, q TextQuestion) (Secret, error) {
+	r.texts = append(r.texts, q)
+	return r.scripted.AskText(ctx, q)
+}
+
+func TestGuidedSkipsMCUAndWifiForNone(t *testing.T) {
+	p := &scripted{answers: []any{"none", "stock", "neither", "yes"}}
+	sel, prev, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, q := range p.asked {
-		if q.ID == QuestionMCUUpdate {
-			t.Fatal("MCU question asked without AWTRIX")
+		if q.ID == QuestionMCUUpdate || q.ID == QuestionWifi || q.ID == QuestionUSBDefault {
+			t.Fatalf("%s asked without a USB app", q.ID)
 		}
 	}
-	if sel.Toolbox != ToolboxNeither {
+	if sel.Toolbox != ToolboxNeither || len(sel.USBApps) != 0 || sel.USBDefault != USBDefaultKeep {
 		t.Fatalf("sel %+v", sel)
+	}
+	if prev.USBBoot != "No change to the USB apps (the drive keeps its current app)" {
+		t.Fatalf("usb boot %q", prev.USBBoot)
 	}
 }
 
 func TestGuidedBackClearsMCUWhenAppChanges(t *testing.T) {
-	// awtrix -> yes(MCU) -> back -> back -> stock -> internal stock -> toolbox -> confirm
-	p := &scripted{answers: []any{"awtrix", "no", "yes", ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, "stock", "stock", "usb", "yes"}}
+	// awtrix -> wifi no -> MCU yes -> internal: back, back(MCU), back(wifi) -> none -> internal stock -> toolbox -> confirm
+	p := &scripted{answers: []any{"awtrix", "no", "yes", ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, "none", "stock", "usb", "yes"}}
 	sel, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sel.MCUUpdate || sel.USBApp != USBAppStock {
+	if sel.MCUUpdate || len(sel.USBApps) != 0 {
 		t.Fatalf("MCU consent must not survive switching away from AWTRIX: %+v", sel)
 	}
 }
 
-func TestGuidedRejectsDisabledAtomicstack(t *testing.T) {
-	p := &scripted{answers: []any{"atomicstack"}}
+func TestGuidedBackFromTimezoneReturnsToApps(t *testing.T) {
+	p := &scripted{answers: []any{"atomicstack", "awtrix", "no", "no", "stock", "neither", "yes"}}
+	tp := &backOnce{scripted: p}
+	sel, _, err := RunGuided(context.Background(), tp, DefaultGuidedSelection(), newFake(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(sel.USBApps) != "[awtrix]" || sel.AtomicstackTimezone != "" || sel.AtomicstackNTP != "" {
+		t.Fatalf("Atomicstack settings must not survive switching to AWTRIX: %+v", sel)
+	}
+}
+
+// backOnce answers the first text question with ErrGuidedBack.
+type backOnce struct {
+	*scripted
+	done bool
+}
+
+func (b *backOnce) AskText(ctx context.Context, q TextQuestion) (Secret, error) {
+	if !b.done {
+		b.done = true
+		return Secret{}, ErrGuidedBack
+	}
+	return b.scripted.AskText(ctx, q)
+}
+
+func TestGuidedRejectsDisabledInternalAtomicstack(t *testing.T) {
+	p := &scripted{answers: []any{"none", "atomicstack"}}
 	_, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if !errors.Is(err, ErrInvalidAnswer) {
 		t.Fatalf("want ErrInvalidAnswer, got %v", err)
 	}
-	if !p.asked[0].Options[2].Disabled {
-		t.Fatal("Atomicstack option must be disabled without --experimental")
+	if !p.asked[1].Options[1].Disabled {
+		t.Fatal("internal Atomicstack option must be disabled without --experimental")
 	}
 	if runlog.Classify(err) != runlog.ReasonInvalidSelection {
 		t.Fatalf("classify %v", runlog.Classify(err))
@@ -130,7 +239,7 @@ func TestGuidedRejectsDisabledAtomicstack(t *testing.T) {
 }
 
 func TestGuidedCancelAtConfirm(t *testing.T) {
-	p := &scripted{answers: []any{"stock", "stock", "usb", "no"}}
+	p := &scripted{answers: []any{"none", "stock", "usb", "no"}}
 	_, prev, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if !errors.Is(err, ErrGuidedCancelled) || prev != nil {
 		t.Fatalf("want cancel, got %v", err)
@@ -141,7 +250,7 @@ func TestGuidedCancelAtConfirm(t *testing.T) {
 }
 
 func TestGuidedUpdateKeepsCurrentSelection(t *testing.T) {
-	cur := Selection{USBApp: USBAppAwtrix, InternalApp: InternalAppStock, Toolbox: ToolboxBoth}
+	cur := Selection{USBApps: []USBAppChoice{USBAppAwtrix}, InternalApp: InternalAppStock, Toolbox: ToolboxBoth}
 	p := &scripted{answers: []any{"awtrix", "no", "no", "stock", "both", "yes"}}
 	if _, _, err := RunGuided(context.Background(), p, cur, newFake(), time.Now); err != nil {
 		t.Fatal(err)

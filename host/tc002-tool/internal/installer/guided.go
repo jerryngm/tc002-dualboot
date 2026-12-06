@@ -4,19 +4,41 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
 )
 
-// USBAppChoice identifies the application that owns the panel when booted from USB.
+// USBAppChoice identifies an application that can run on the panel when the
+// clock boots from USB.
 type USBAppChoice string
 
 const (
-	USBAppStock  USBAppChoice = "stock"       // existing Ulanzi UI
+	USBAppStock  USBAppChoice = "stock"       // existing Ulanzi UI (not installable; --usb-app alias only)
 	USBAppAwtrix USBAppChoice = "awtrix"      // AWTRIX NG latest stable
-	USBAppAtomic USBAppChoice = "atomicstack" // Atomicstack (experimental)
+	USBAppAtomic USBAppChoice = "atomicstack" // Atomicstack, pinned release
 )
+
+// usbAppOrder is the canonical order of installable USB apps.
+var usbAppOrder = []USBAppChoice{USBAppAwtrix, USBAppAtomic}
+
+// USBDefaultChoice is the app the USB boot starts (FAT usb.app). Keep leaves
+// the drive's current pick unchanged.
+type USBDefaultChoice string
+
+const (
+	USBDefaultKeep   USBDefaultChoice = "keep"
+	USBDefaultStock  USBDefaultChoice = "stock"
+	USBDefaultAwtrix USBDefaultChoice = "awtrix"
+	USBDefaultAtomic USBDefaultChoice = "atomicstack"
+)
+
+// DefaultAtomicstackNTP is time.cloudflare.com's anycast IPv4 address. A
+// literal address works before DNS is configured.
+const DefaultAtomicstackNTP = "162.159.200.123"
 
 // InternalAppChoice identifies the application that runs when the USB drive is absent.
 type InternalAppChoice string
@@ -40,14 +62,23 @@ const (
 // unattended flags and dry-run output. The zero value keeps current behavior:
 // no application or toolbox changes and no MCU update.
 type Selection struct {
-	USBApp      USBAppChoice      `json:"usbApp"`
+	// USBApps are installed on the drive now, each as a new trial generation.
+	// Empty keeps the drive's apps unchanged.
+	USBApps []USBAppChoice `json:"usbApps"`
+	// USBDefault is the app the USB boot starts; it must be keep, stock or
+	// one of USBApps.
+	USBDefault  USBDefaultChoice  `json:"usbDefault"`
 	InternalApp InternalAppChoice `json:"internalApp"`
 	Toolbox     ToolboxTarget     `json:"toolbox"`
 	// MCUUpdate opts into the persistent shared microphone MCU update. Only an
 	// explicit, separate choice sets it; hook consent never implies it.
 	MCUUpdate    bool `json:"mcuUpdate"`
 	Experimental bool `json:"experimental"`
-	// WifiSSID, when set, stages AWTRIX Wi-Fi credentials (USB AWTRIX only).
+	// AtomicstackTimezone (IANA name or POSIX rule) and AtomicstackNTP (IPv4)
+	// seed Atomicstack's settings when it has none yet. USB Atomicstack only.
+	AtomicstackTimezone string `json:"atomicstackTimezone,omitempty"`
+	AtomicstackNTP      string `json:"atomicstackNtp,omitempty"`
+	// WifiSSID, when set, stages the clock's Wi-Fi for the selected USB apps.
 	// WifiReplace overwrites a network the clock already has. The password is
 	// never serialized or printed; an empty one means an open network.
 	WifiSSID     string `json:"wifiSsid,omitempty"`
@@ -60,13 +91,49 @@ type Selection struct {
 
 // DefaultGuidedSelection is the preselection for a fresh guided setup.
 func DefaultGuidedSelection() Selection {
-	return Selection{USBApp: USBAppStock, InternalApp: InternalAppStock, Toolbox: ToolboxUSB}
+	return Selection{USBApps: []USBAppChoice{}, USBDefault: USBDefaultKeep, InternalApp: InternalAppStock, Toolbox: ToolboxUSB}
 }
 
-// Normalize fills empty fields with "keep current" values.
+// HasUSBApp reports whether app is installed on the drive by this selection.
+func (s Selection) HasUSBApp(app USBAppChoice) bool {
+	for _, a := range s.USBApps {
+		if a == app {
+			return true
+		}
+	}
+	return false
+}
+
+// Normalize fills empty fields with "keep current" values, orders USBApps
+// canonically and picks the default app when none was given: the single
+// installed app, AWTRIX when both are installed, else keep.
 func (s Selection) Normalize() Selection {
-	if s.USBApp == "" {
-		s.USBApp = USBAppStock
+	apps := make([]USBAppChoice, 0, len(s.USBApps))
+	for _, want := range usbAppOrder {
+		for _, a := range s.USBApps {
+			if a == want {
+				apps = append(apps, a)
+			}
+		}
+	}
+	for _, a := range s.USBApps {
+		if a != USBAppAwtrix && a != USBAppAtomic {
+			apps = append(apps, a) // kept so Validate reports it
+		}
+	}
+	s.USBApps = apps
+	if s.USBDefault == "" {
+		switch {
+		case s.HasUSBApp(USBAppAwtrix):
+			s.USBDefault = USBDefaultAwtrix
+		case s.HasUSBApp(USBAppAtomic):
+			s.USBDefault = USBDefaultAtomic
+		default:
+			s.USBDefault = USBDefaultKeep
+		}
+	}
+	if s.HasUSBApp(USBAppAtomic) && s.AtomicstackNTP == "" {
+		s.AtomicstackNTP = DefaultAtomicstackNTP
 	}
 	if s.InternalApp == "" {
 		s.InternalApp = InternalAppStock
@@ -93,11 +160,44 @@ func (s Selection) Validate() error {
 	return nil
 }
 
+var (
+	timezonePattern = regexp.MustCompile(`^[A-Za-z0-9_+:,./<>-]{1,64}$`)
+	ipv4Pattern     = regexp.MustCompile(`^[0-9]{1,3}(\.[0-9]{1,3}){3}$`)
+)
+
+// ValidAtomicstackTimezone reports whether tz is acceptable as an IANA zone
+// name or POSIX TZ rule in the provisioning request.
+func ValidAtomicstackTimezone(tz string) bool { return timezonePattern.MatchString(tz) }
+
+func validIPv4(s string) bool {
+	if !ipv4Pattern.MatchString(s) {
+		return false
+	}
+	ip := net.ParseIP(s) // rejects octets over 255 and leading zeros
+	return ip != nil && ip.To4() != nil
+}
+
 func (s Selection) validate() error {
-	switch s.USBApp {
-	case USBAppStock, USBAppAwtrix, USBAppAtomic:
+	seen := map[USBAppChoice]bool{}
+	for _, a := range s.USBApps {
+		switch a {
+		case USBAppAwtrix, USBAppAtomic:
+		default:
+			return fmt.Errorf("unknown USB app %q (awtrix|atomicstack)", a)
+		}
+		if seen[a] {
+			return fmt.Errorf("USB app %q is listed twice", a)
+		}
+		seen[a] = true
+	}
+	switch s.USBDefault {
+	case USBDefaultKeep, USBDefaultStock:
+	case USBDefaultAwtrix, USBDefaultAtomic:
+		if !s.HasUSBApp(USBAppChoice(s.USBDefault)) {
+			return fmt.Errorf("the default USB app %q must also be installed (add it to the USB apps, or use keep or stock)", s.USBDefault)
+		}
 	default:
-		return fmt.Errorf("unknown USB app %q (stock|awtrix|atomicstack)", s.USBApp)
+		return fmt.Errorf("unknown default USB app %q (keep|stock|awtrix|atomicstack)", s.USBDefault)
 	}
 	switch s.InternalApp {
 	case InternalAppStock, InternalAppAtomic:
@@ -109,15 +209,26 @@ func (s Selection) validate() error {
 	default:
 		return fmt.Errorf("unknown toolbox target %q (usb|stock|both|neither)", s.Toolbox)
 	}
-	if (s.USBApp == USBAppAtomic || s.InternalApp == InternalAppAtomic) && !s.Experimental {
-		return fmt.Errorf("Atomicstack is gated until its hardware matrix passes; pass --experimental to preview it")
+	if s.InternalApp == InternalAppAtomic && !s.Experimental {
+		return fmt.Errorf("internal Atomicstack is gated until its hardware matrix passes; pass --experimental to preview it")
 	}
-	if s.MCUUpdate && s.USBApp != USBAppAwtrix {
+	if s.MCUUpdate && !s.HasUSBApp(USBAppAwtrix) {
 		return fmt.Errorf("the microphone MCU update applies only to USB AWTRIX")
 	}
+	if s.AtomicstackTimezone != "" || s.AtomicstackNTP != "" {
+		if !s.HasUSBApp(USBAppAtomic) {
+			return fmt.Errorf("the Atomicstack time zone and NTP server apply only when USB Atomicstack is installed")
+		}
+		if s.AtomicstackTimezone != "" && !ValidAtomicstackTimezone(s.AtomicstackTimezone) {
+			return fmt.Errorf("the Atomicstack time zone must be an IANA name or POSIX TZ rule of 1 to 64 characters from A-Z a-z 0-9 _ + : , . / < > -")
+		}
+		if s.AtomicstackNTP != "" && !validIPv4(s.AtomicstackNTP) {
+			return fmt.Errorf("the Atomicstack NTP server must be a dotted IPv4 address")
+		}
+	}
 	if s.WifiSSID != "" {
-		if s.USBApp != USBAppAwtrix {
-			return fmt.Errorf("Wi-Fi credentials apply only to USB AWTRIX")
+		if len(s.USBApps) == 0 {
+			return fmt.Errorf("Wi-Fi credentials need a USB app to install (AWTRIX or Atomicstack)")
 		}
 		if err := validateWifi(s.WifiSSID, s.WifiPassword.Bytes()); err != nil {
 			return err
@@ -176,14 +287,34 @@ func (g GitHubResolver) Pinned(ctx context.Context, p packages.Pinned) (packages
 }
 
 const (
-	usbAwtrixRelease = "TC002DATA:/tc002/apps/gens/<id>/runtime (tried once, kept if healthy)"
-	usbWifiPath      = "TC002DATA:/awtrix-ng/network/wifi.cred"
-	usbToolboxPath   = "TC002DATA:/tc002/tools/bin/nshbox (mounted as /data/tc002/tools/bin/nshbox)"
-	stockToolboxPath = "internal /data/bin/nshbox (JFFS2 data partition)"
-	usbAtomicPath    = "TC002DATA:/atomicstack"
-	usbSSHKeyPath    = "TC002DATA:/etc/dropbear/authorized_keys"
-	internalResPath  = "internal mtd3 res"
+	usbWifiPath       = "TC002DATA:/awtrix-ng/network/wifi.cred"
+	usbAtomicWifiPath = "TC002DATA:/misc/wifi/wpa_supplicant.conf"
+	usbAtomicConfig   = "TC002DATA:/tc002/apps/atomicstack-state/config/config.json"
+	usbToolboxPath    = "TC002DATA:/tc002/tools/bin/nshbox (mounted as /data/tc002/tools/bin/nshbox)"
+	stockToolboxPath  = "internal /data/bin/nshbox (JFFS2 data partition)"
+	usbSSHKeyPath     = "TC002DATA:/tc002/ssh/authorized_keys"
+	internalResPath   = "internal mtd3 res"
+	// SwitcherURL is where the USB boot switcher offers the installed apps.
+	SwitcherURL = "http://<clock-ip>:8088"
 )
+
+// usbAppRuntimePath is where the USB OS unpacks a new generation of app.
+func usbAppRuntimePath(app USBAppChoice) string {
+	return "TC002DATA:/tc002/apps/gens/<id>-" + string(app) + "/runtime (tried once, kept if healthy)"
+}
+
+// USBAppName is the display name of a USB app.
+func USBAppName(app USBAppChoice) string {
+	switch app {
+	case USBAppAwtrix:
+		return "AWTRIX NG"
+	case USBAppAtomic:
+		return "Atomicstack"
+	case USBAppStock:
+		return "Ulanzi UI"
+	}
+	return string(app)
+}
 
 // PreviewSetup resolves every selected package once and returns the plan.
 // It only reads release metadata; nothing is downloaded or written.
@@ -199,48 +330,74 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 		return &p.Packages[len(p.Packages)-1]
 	}
 
-	switch sel.USBApp {
-	case USBAppStock:
-		p.USBBoot = "Ulanzi UI from the USB root (unchanged)"
-	case USBAppAwtrix:
-		art, err := r.Awtrix(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("resolve AWTRIX NG: %w", err)
-		}
-		a := add(art)
-		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbAwtrixRelease, What: "AWTRIX NG " + art.Tag, Package: a})
-		if sel.WifiSSID != "" {
-			if art.Tag != wifiReviewedTag {
+	tags := map[USBAppChoice]string{}
+	for _, app := range sel.USBApps {
+		var (
+			art  packages.Artifact
+			err  error
+			note string
+		)
+		switch app {
+		case USBAppAwtrix:
+			if art, err = r.Awtrix(ctx); err != nil {
+				return nil, fmt.Errorf("resolve AWTRIX NG: %w", err)
+			}
+			if sel.WifiSSID != "" && art.Tag != wifiReviewedTag {
 				return nil, fmt.Errorf("%w: Wi-Fi credentials can only be staged for the reviewed AWTRIX release %s, not %s",
 					ErrInvalidSelection, wifiReviewedTag, art.Tag)
 			}
-			what := "Wi-Fi: " + sel.WifiSSID + " (password not shown)"
-			if sel.WifiPassword.Len() == 0 {
-				what = "Wi-Fi: " + sel.WifiSSID + " (open network, no password)"
+		case USBAppAtomic:
+			if art, err = r.Pinned(ctx, packages.AtomicstackPinned); err != nil {
+				return nil, fmt.Errorf("resolve Atomicstack: %w", err)
 			}
-			note := "written for AWTRIX only and deleted from the drive after the first boot; a network the clock already has is kept"
-			if sel.WifiReplace {
-				note = "written for AWTRIX only and deleted from the drive after the first boot; replaces any network the clock already has"
-			}
-			p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbWifiPath, What: what, Note: note})
+			note = "runtime binaries checked against the release's MANIFEST.sha256 on this computer"
 		}
-		p.USBBoot = "AWTRIX NG " + art.Tag + " (the previous app returns if the first boot is unhealthy)"
+		tags[app] = art.Tag
+		a := add(art)
+		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbAppRuntimePath(app),
+			What: USBAppName(app) + " " + art.Tag, Package: a, Note: note})
+	}
+	if sel.HasUSBApp(USBAppAtomic) && (sel.AtomicstackTimezone != "" || sel.AtomicstackNTP != "") {
+		var parts []string
+		if sel.AtomicstackTimezone != "" {
+			parts = append(parts, "time zone "+sel.AtomicstackTimezone)
+		}
+		if sel.AtomicstackNTP != "" {
+			parts = append(parts, "NTP server "+sel.AtomicstackNTP)
+		}
+		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbAtomicConfig,
+			What: "Atomicstack settings: " + strings.Join(parts, ", "),
+			Note: "written only if Atomicstack has no settings yet; existing settings are kept"})
+	}
+	if sel.WifiSSID != "" {
+		what := "Wi-Fi: " + sel.WifiSSID + " (password not shown)"
+		if sel.WifiPassword.Len() == 0 {
+			what = "Wi-Fi: " + sel.WifiSSID + " (open network, no password)"
+		}
+		var names []string
+		for _, app := range sel.USBApps {
+			names = append(names, USBAppName(app))
+		}
+		note := "written for " + strings.Join(names, " and ") + " and deleted from the drive after the first boot; "
+		if sel.WifiReplace {
+			note += "replaces any network the clock already has"
+		} else {
+			note += "a network the clock already has is kept"
+		}
+		paths := map[USBAppChoice]string{USBAppAwtrix: usbWifiPath, USBAppAtomic: usbAtomicWifiPath}
+		for _, app := range sel.USBApps {
+			p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: paths[app], What: what, Note: note})
+		}
+	}
+	if sel.HasUSBApp(USBAppAwtrix) {
 		p.Warnings = append(p.Warnings, "AWTRIX microphone: the existing MCU is reused when capable.")
 		if sel.MCUUpdate {
 			p.Destinations = append(p.Destinations, Destination{Target: "mcu", Path: "shared microphone MCU",
 				What: "MCU firmware update", Note: "persists across both boot modes"})
 			p.Warnings = append(p.Warnings, "The MCU update persists after the USB drive is removed and affects stock mode.")
 		}
-	case USBAppAtomic:
-		art, err := r.Pinned(ctx, packages.AtomicstackPinned)
-		if err != nil {
-			return nil, fmt.Errorf("resolve Atomicstack: %w", err)
-		}
-		a := add(art)
-		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbAtomicPath, What: "Atomicstack " + art.Tag, Package: a,
-			Note: "experimental; requires the drive to stay mounted"})
-		p.USBBoot = "Atomicstack " + art.Tag + " (experimental)"
 	}
+	p.USBBoot = usbBootText(sel, tags)
 
 	switch sel.InternalApp {
 	case InternalAppStock:
@@ -287,11 +444,34 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 			What: "SSH key: " + k.Type + " " + k.Fingerprint,
 			Note: "added for root when the clock boots from USB; existing keys are kept"})
 	}
-	if sel.USBApp == USBAppAtomic || sel.InternalApp == InternalAppAtomic || sel.MCUUpdate ||
+	if sel.InternalApp == InternalAppAtomic || sel.MCUUpdate ||
 		sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth {
-		p.Warnings = append(p.Warnings, "Staging this selection is not available yet: only USB AWTRIX and USB nshbox can be written.")
+		p.Warnings = append(p.Warnings, "Staging this selection is not available yet: only USB apps (AWTRIX NG, Atomicstack), USB nshbox and SSH keys can be written.")
 	}
 	return p, nil
+}
+
+// usbBootText describes what the USB boot starts after this selection.
+func usbBootText(sel Selection, tags map[USBAppChoice]string) string {
+	label := func(app USBAppChoice) string { return USBAppName(app) + " " + tags[app] }
+	var installed []string
+	for _, app := range sel.USBApps {
+		installed = append(installed, label(app))
+	}
+	switcher := "; other installed apps can be chosen in the boot switcher at " + SwitcherURL
+	switch sel.USBDefault {
+	case USBDefaultKeep:
+		if len(sel.USBApps) == 0 {
+			return "No change to the USB apps (the drive keeps its current app)"
+		}
+		return "The drive's current app (unchanged); " + strings.Join(installed, " and ") +
+			" can be chosen in the boot switcher at " + SwitcherURL
+	case USBDefaultStock:
+		return "Ulanzi UI from the USB root" + switcher
+	default:
+		app := USBAppChoice(sel.USBDefault)
+		return label(app) + " (the previous app returns if the first boot is unhealthy)" + switcher
+	}
 }
 
 func hasPackage(list []packages.Artifact, art packages.Artifact) bool {

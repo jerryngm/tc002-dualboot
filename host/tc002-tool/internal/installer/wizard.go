@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+
+	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
 )
 
 // The guided flow is expressed as data so the CLI and a future GUI render the
@@ -15,7 +18,9 @@ import (
 type QuestionID string
 
 const (
-	QuestionUSBApp      QuestionID = "usbApp"
+	QuestionUSBApps     QuestionID = "usbApps"
+	QuestionUSBDefault  QuestionID = "usbDefault"
+	QuestionTimezone    QuestionID = "atomicstackTimezone"
 	QuestionWifi        QuestionID = "wifi"
 	QuestionMCUUpdate   QuestionID = "mcuUpdate"
 	QuestionInternalApp QuestionID = "internalApp"
@@ -55,6 +60,10 @@ type TextQuestion struct {
 	Error string `json:"error,omitempty"`
 	// Secret is true for the password prompt.
 	Secret bool `json:"secret,omitempty"`
+	// Prompt is a short input label; Default is kept when the answer is empty
+	// (never set for a secret).
+	Prompt  string `json:"prompt,omitempty"`
+	Default string `json:"default,omitempty"`
 }
 
 // Prompter asks one question and returns the chosen option value. Returning
@@ -83,18 +92,31 @@ func GuidedQuestion(id QuestionID, sel Selection) Question {
 		return o
 	}
 	switch id {
-	case QuestionUSBApp:
-		return Question{ID: id, Title: "Which app should run on the panel when booted from the USB drive?",
-			Help:    "One app owns the panel at a time. The internal app is chosen separately.",
-			Default: string(sel.USBApp),
+	case QuestionUSBApps:
+		return Question{ID: id, Title: "Which apps should be installed on the USB drive?",
+			Help:    "Each app is tried once on the next USB boot and kept only if healthy. The internal app is chosen separately.",
+			Default: usbAppsAnswer(sel),
 			Options: []Option{
-				{Value: string(USBAppStock), Label: "Keep the Ulanzi UI", Description: "No change to the USB app."},
-				{Value: string(USBAppAwtrix), Label: "AWTRIX NG (latest stable)", Description: "Downloaded from the official GitHub release and verified before use."},
-				gate(Option{Value: string(USBAppAtomic), Label: "Atomicstack", Description: "Needs the USB drive to stay mounted."}),
+				{Value: usbAppsAwtrix, Label: "AWTRIX NG (latest stable)", Description: "Downloaded from the official GitHub release and verified before use."},
+				{Value: usbAppsAtomic, Label: "Atomicstack " + packages.AtomicstackPinned.Tag, Description: "Reviewed release; every file is checked against its manifest."},
+				{Value: usbAppsBoth, Label: "Both", Description: "Switch between them in the boot switcher at " + SwitcherURL + "."},
+				{Value: usbAppsNone, Label: "None", Description: "Keep what is on the drive."},
+			}}
+	case QuestionUSBDefault:
+		def := string(sel.USBDefault)
+		if def != string(USBDefaultAtomic) {
+			def = string(USBDefaultAwtrix)
+		}
+		return Question{ID: id, Title: "Which should start when the clock boots from USB?",
+			Help:    "The other app can be started from the boot switcher at " + SwitcherURL + ".",
+			Default: def,
+			Options: []Option{
+				{Value: string(USBDefaultAwtrix), Label: "AWTRIX NG"},
+				{Value: string(USBDefaultAtomic), Label: "Atomicstack"},
 			}}
 	case QuestionWifi:
 		return Question{ID: id, Title: "Set the clock's Wi-Fi now?",
-			Help: "Optional, AWTRIX only. The network name and password are converted on this computer and written to the USB drive; " +
+			Help: "Optional; written for the selected USB apps. The network name and password are converted on this computer and written to the USB drive; " +
 				"the drive's copy is deleted after the first boot. The password is never shown or logged.",
 			Default: "no",
 			Options: []Option{
@@ -142,6 +164,49 @@ type GuidedOptions struct {
 	// PreselectSSHKey defaults the SSH question to the first key; set it only
 	// for a fresh setup.
 	PreselectSSHKey bool
+	// Timezone is the suggested Atomicstack time zone (usually HostTimezone).
+	Timezone string
+}
+
+// Answers to QuestionUSBApps.
+const (
+	usbAppsAwtrix = "awtrix"
+	usbAppsAtomic = "atomicstack"
+	usbAppsBoth   = "both"
+	usbAppsNone   = "none"
+)
+
+func usbAppsAnswer(sel Selection) string {
+	switch a, b := sel.HasUSBApp(USBAppAwtrix), sel.HasUSBApp(USBAppAtomic); {
+	case a && b:
+		return usbAppsBoth
+	case a:
+		return usbAppsAwtrix
+	case b:
+		return usbAppsAtomic
+	}
+	return usbAppsNone
+}
+
+// setUSBApps applies an answer to QuestionUSBApps. The default app follows
+// the selection (AWTRIX when both), and Atomicstack settings are dropped when
+// Atomicstack is no longer selected.
+func setUSBApps(sel *Selection, ans string) {
+	switch ans {
+	case usbAppsAwtrix:
+		sel.USBApps = []USBAppChoice{USBAppAwtrix}
+	case usbAppsAtomic:
+		sel.USBApps = []USBAppChoice{USBAppAtomic}
+	case usbAppsBoth:
+		sel.USBApps = []USBAppChoice{USBAppAwtrix, USBAppAtomic}
+	default:
+		sel.USBApps = []USBAppChoice{}
+	}
+	sel.USBDefault = ""
+	if !sel.HasUSBApp(USBAppAtomic) {
+		sel.AtomicstackTimezone, sel.AtomicstackNTP = "", ""
+	}
+	*sel = sel.Normalize()
 }
 
 // RunGuided walks the questions starting from base (DefaultGuidedSelection for
@@ -161,7 +226,7 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 	if err := sel.Validate(); err != nil {
 		return Selection{}, nil, err
 	}
-	order := []QuestionID{QuestionUSBApp, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox}
+	order := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionTimezone, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox}
 	if opts.OfferSSHKey {
 		order = append(order, QuestionSSHKey)
 	}
@@ -171,13 +236,36 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 			return Selection{}, nil, err
 		}
 		id := order[i]
+		back := func() {
+			for i > 0 {
+				i--
+				if !skippedQuestion(order[i], sel) {
+					break
+				}
+			}
+		}
 		if skippedQuestion(id, sel) {
 			switch id {
 			case QuestionMCUUpdate:
 				sel.MCUUpdate = false
 			case QuestionWifi:
 				clearWifi(&sel)
+			case QuestionTimezone:
+				sel.AtomicstackTimezone = ""
 			}
+			i++
+			continue
+		}
+		if id == QuestionTimezone {
+			tz, err := askTimezone(ctx, p, sel, opts.Timezone)
+			if errors.Is(err, ErrGuidedBack) {
+				back()
+				continue
+			}
+			if err != nil {
+				return Selection{}, nil, err
+			}
+			sel.AtomicstackTimezone = tz
 			i++
 			continue
 		}
@@ -198,12 +286,7 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 		}
 		ans, err := p.Ask(ctx, q)
 		if errors.Is(err, ErrGuidedBack) {
-			for i > 0 {
-				i--
-				if !skippedQuestion(order[i], sel) {
-					break
-				}
-			}
+			back()
 			continue
 		}
 		if err != nil {
@@ -213,8 +296,10 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 			return Selection{}, nil, fmt.Errorf("%w: %q is not an available answer to %s", ErrInvalidAnswer, ans, id)
 		}
 		switch id {
-		case QuestionUSBApp:
-			sel.USBApp = USBAppChoice(ans)
+		case QuestionUSBApps:
+			setUSBApps(&sel, ans)
+		case QuestionUSBDefault:
+			sel.USBDefault = USBDefaultChoice(ans)
 		case QuestionWifi:
 			clearWifi(&sel)
 			if ans == "yes" {
@@ -252,9 +337,46 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 	return Selection{}, nil, ErrGuidedCancelled
 }
 
-// skippedQuestion reports questions that apply only to USB AWTRIX.
+// skippedQuestion reports questions that do not apply to the selected USB apps.
 func skippedQuestion(id QuestionID, sel Selection) bool {
-	return (id == QuestionMCUUpdate || id == QuestionWifi) && sel.USBApp != USBAppAwtrix
+	switch id {
+	case QuestionUSBDefault:
+		return len(sel.USBApps) < 2
+	case QuestionTimezone:
+		return !sel.HasUSBApp(USBAppAtomic)
+	case QuestionWifi:
+		return len(sel.USBApps) == 0
+	case QuestionMCUUpdate:
+		return !sel.HasUSBApp(USBAppAwtrix)
+	}
+	return false
+}
+
+// askTimezone asks for Atomicstack's time zone until the answer is valid. An
+// empty answer keeps the current value, else the suggested one.
+func askTimezone(ctx context.Context, p Prompter, sel Selection, suggested string) (string, error) {
+	def := sel.AtomicstackTimezone
+	if def == "" && ValidAtomicstackTimezone(suggested) {
+		def = suggested
+	}
+	q := TextQuestion{ID: QuestionTimezone, Title: "Atomicstack time zone", Prompt: "Time zone", Default: def,
+		Help: "An IANA name such as Europe/Berlin or a POSIX TZ rule. Press Enter to keep the default; " +
+			"Atomicstack uses it only until its own settings are changed."}
+	for {
+		ans, err := p.AskText(ctx, q)
+		if err != nil {
+			return "", err
+		}
+		tz := strings.TrimSpace(string(ans.Bytes()))
+		ans.Zero()
+		if tz == "" {
+			return def, nil
+		}
+		if ValidAtomicstackTimezone(tz) {
+			return tz, nil
+		}
+		q.Error = "That is not a valid time zone: use an IANA name such as Australia/Sydney or a POSIX TZ rule, up to 64 characters."
+	}
 }
 
 func clearWifi(sel *Selection) {
@@ -266,7 +388,7 @@ func clearWifi(sel *Selection) {
 // is acceptable. back reports that the user left the Wi-Fi step. Entering the
 // credentials means replacing whatever the clock has, so WifiReplace is set.
 func askWifi(ctx context.Context, p Prompter, sel *Selection) (back bool, err error) {
-	ssidQ := TextQuestion{ID: QuestionWifi, Title: "Wi-Fi network name (SSID)", Help: "1 to 32 bytes."}
+	ssidQ := TextQuestion{ID: QuestionWifi, Title: "Wi-Fi network name (SSID)", Help: "1 to 32 bytes.", Prompt: "Network name"}
 	for {
 		ssid, err := p.AskText(ctx, ssidQ)
 		if errors.Is(err, ErrGuidedBack) {

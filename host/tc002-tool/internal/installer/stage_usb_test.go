@@ -91,16 +91,20 @@ func makeMedia(t *testing.T, archive []byte, digestOverride string) string {
 	return root
 }
 
+// markerBody is what current media carry: every accepted schema, one per line.
+const markerBody = "tc002-provision/2\ntc002-provision/3\n"
+
 func goodArchive() []byte {
 	return cpioArchive(
 		newcEntry("etc", 0o040755, nil),
-		newcEntry("etc/tc002-provision", 0o100644, []byte(provisionMarkerBody)),
+		newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody)),
 	)
 }
 
 func TestDetectProvisioningSupport(t *testing.T) {
 	good := goodArchive()
-	dotted := cpioArchive(newcEntry("./etc/tc002-provision", 0o100644, []byte(provisionMarkerBody)))
+	dotted := cpioArchive(newcEntry("./etc/tc002-provision", 0o100644, []byte(markerBody)))
+	marker := func(body string) []byte { return cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte(body))) }
 	cases := []struct {
 		name string
 		arch []byte
@@ -110,12 +114,22 @@ func TestDetectProvisioningSupport(t *testing.T) {
 		{"dot-prefixed", dotted, true},
 		{"odd-length-data-alignment", cpioArchive(
 			newcEntry("etc/other", 0o100644, []byte("abc")),
-			newcEntry("etc/tc002-provision", 0o100644, []byte(provisionMarkerBody))), true},
+			newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody))), true},
+		{"only /3", marker("tc002-provision/3\n"), true},
+		{"/3 then a later schema", marker("tc002-provision/3\ntc002-provision/4\n"), true},
 		{"missing", cpioArchive(newcEntry("etc/other", 0o100644, []byte("x"))), false},
-		{"wrong content", cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/1\n"))), false},
-		{"no newline", cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/2"))), false},
-		{"symlink", cpioArchive(newcEntry("etc/tc002-provision", 0o120777, []byte(provisionMarkerBody))), false},
-		{"after trailer only", append(cpioArchive(), newcEntry("etc/tc002-provision", 0o100644, []byte(provisionMarkerBody))...), false},
+		{"/1 only", marker("tc002-provision/1\n"), false},
+		{"/2 only", marker("tc002-provision/2\n"), false},
+		{"no newline", marker("tc002-provision/2\ntc002-provision/3"), false},
+		{"crlf", marker("tc002-provision/2\r\ntc002-provision/3\r\n"), false},
+		{"blank line", marker("tc002-provision/2\n\ntc002-provision/3\n"), false},
+		{"other text", marker("tc002-provision/3\nhello\n"), false},
+		{"prefix only", marker("tc002-provision/30\n"), false},
+		{"later entry wins", cpioArchive(
+			newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody)),
+			newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/2\n"))), false},
+		{"symlink", cpioArchive(newcEntry("etc/tc002-provision", 0o120777, []byte(markerBody))), false},
+		{"after trailer only", append(cpioArchive(), newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody))...), false},
 		{"not cpio", []byte("garbage garbage garbage garbage garbage garbage garbage garbage garbage garbage garbage garbage"), false},
 		{"truncated", good[:len(good)/2], false},
 	}
@@ -220,6 +234,8 @@ type fixture struct {
 	files    []packages.FileRef
 	doer     *fakeHTTP
 	manifest packages.AwtrixManifest
+	atomic   []byte            // synthetic Atomicstack release tarball
+	atomicA  packages.Artifact // its identity (also the pinned identity during the test)
 }
 
 // newFixture builds a synthetic AWTRIX ZIP that passes VerifyAwtrixZip and a
@@ -287,14 +303,19 @@ func newFixtureWithImage(t *testing.T, imageName string) *fixture {
 		Size: int64(len(z)), SHA256: shaHex(z), URL: awtrixURL}
 	f.nshboxA = packages.Artifact{Repo: packages.NshboxPinned.Repo, Tag: packages.NshboxPinned.Tag, AssetName: packages.NshboxPinned.AssetName,
 		Size: int64(len(nsh)), SHA256: shaHex(nsh), URL: nshboxURL}
-	f.doer = &fakeHTTP{bodies: map[string][]byte{awtrixURL: z, nshboxURL: nsh}}
+	f.atomic = atomicTarball(t, atomicFixtureFiles(), nil)
+	f.atomicA = f.useAtomic(t, f.atomic)
+	f.doer = &fakeHTTP{bodies: map[string][]byte{awtrixURL: z, nshboxURL: nsh, atomicURL: f.atomic}}
 	return f
 }
 
 func (f *fixture) preview(sel Selection) *SetupPreview {
 	p := &SetupPreview{Selection: sel}
-	if sel.USBApp == USBAppAwtrix {
+	if sel.HasUSBApp(USBAppAwtrix) {
 		p.Packages = append(p.Packages, f.awtrix)
+	}
+	if sel.HasUSBApp(USBAppAtomic) {
+		p.Packages = append(p.Packages, f.atomicA)
 	}
 	if sel.Toolbox != ToolboxNeither {
 		p.Packages = append(p.Packages, f.nshboxA)
@@ -313,11 +334,11 @@ func TestStageRefusesOutOfScopeBeforeAnyWrite(t *testing.T) {
 	root := supportedMedia(t)
 	before := snapshot(t, root)
 	for _, sel := range []Selection{
-		{USBApp: USBAppStock, InternalApp: InternalAppStock, Toolbox: ToolboxStock},
-		{USBApp: USBAppAwtrix, InternalApp: InternalAppStock, Toolbox: ToolboxBoth},
-		{USBApp: USBAppAtomic, InternalApp: InternalAppStock, Toolbox: ToolboxNeither, Experimental: true},
-		{USBApp: USBAppStock, InternalApp: InternalAppAtomic, Toolbox: ToolboxNeither, Experimental: true},
-		{USBApp: USBAppAwtrix, InternalApp: InternalAppStock, Toolbox: ToolboxUSB, MCUUpdate: true},
+		{InternalApp: InternalAppStock, Toolbox: ToolboxStock},
+		{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxBoth},
+		{USBApps: atomicOnly, InternalApp: InternalAppAtomic, Toolbox: ToolboxNeither, Experimental: true},
+		{InternalApp: InternalAppAtomic, Toolbox: ToolboxNeither, Experimental: true},
+		{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxUSB, MCUUpdate: true},
 	} {
 		err := f.stager(root, sel).Stage(context.Background())
 		if !errors.Is(err, ErrNotImplemented) {
@@ -337,6 +358,7 @@ func TestStageRefusesUnsupportedMediaWithoutWriting(t *testing.T) {
 	badMedia := map[string]string{
 		"no marker":  makeMedia(t, cpioArchive(newcEntry("etc/other", 0o100644, []byte("x"))), ""),
 		"/1 marker":  makeMedia(t, cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/1\n"))), ""),
+		"/2 marker":  makeMedia(t, cpioArchive(newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/2\n"))), ""),
 		"bad digest": makeMedia(t, goodArchive(), strings.Repeat("1", 64)),
 	}
 	for name, root := range badMedia {
@@ -361,7 +383,7 @@ func TestStageRefusesImageThatDiffersFromManifest(t *testing.T) {
 	for _, image := range []string{"tree.sqsh", "symlink.sqsh"} {
 		f := newFixtureWithImage(t, image)
 		root := supportedMedia(t)
-		err := f.stager(root, Selection{USBApp: USBAppAwtrix, InternalApp: InternalAppStock, Toolbox: ToolboxNeither}).Stage(context.Background())
+		err := f.stager(root, Selection{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxNeither}).Stage(context.Background())
 		if err == nil {
 			t.Fatalf("%s: image that differs from the manifest was staged", image)
 		}
@@ -408,29 +430,22 @@ func TestStageRefusesPendingRequest(t *testing.T) {
 var (
 	reqID    = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	pkgValue = regexp.MustCompile(`^pkg/[a-f0-9]{16,64}\.(tar|bin|files)$`)
+
+	awtrixOnly = []USBAppChoice{USBAppAwtrix}
+	atomicOnly = []USBAppChoice{USBAppAtomic}
+	bothApps   = []USBAppChoice{USBAppAwtrix, USBAppAtomic}
 )
 
-func TestStageHappyPath(t *testing.T) {
-	f := newFixture(t)
-	root := supportedMedia(t)
-	var steps []string
-	s := f.stager(root, Selection{USBApp: USBAppAwtrix, InternalApp: InternalAppStock, Toolbox: ToolboxUSB})
-	s.Progress = func(step, _ string, _, _ int64) { steps = append(steps, step) }
-	if err := s.Stage(context.Background()); err != nil {
-		t.Fatalf("Stage: %v", err)
-	}
-	if len(steps) == 0 || steps[len(steps)-1] != "complete" {
-		t.Fatalf("progress steps %v", steps)
-	}
-	prov := filepath.Join(root, "tc002boot", "provision")
-	raw, err := os.ReadFile(filepath.Join(prov, "request.txt"))
+// readRequest parses request.txt, failing on bad lines or duplicate keys.
+func readRequest(t *testing.T, root string) ([]string, map[string]string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "tc002boot", "provision", "request.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
 	var keys []string
 	kv := map[string]string{}
-	for _, l := range lines {
+	for _, l := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
 		k, v, ok := strings.Cut(l, "=")
 		if !ok {
 			t.Fatalf("bad line %q", l)
@@ -441,20 +456,42 @@ func TestStageHappyPath(t *testing.T) {
 		keys = append(keys, k)
 		kv[k] = v
 	}
-	wantKeys := "schema id app app_tag app_archive app_archive_sha256 app_archive_size app_files toolbox toolbox_tag toolbox_file toolbox_sha256 toolbox_size"
+	return keys, kv
+}
+
+func TestStageHappyPath(t *testing.T) {
+	f := newFixture(t)
+	root := supportedMedia(t)
+	var steps []string
+	s := f.stager(root, Selection{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxUSB})
+	s.Progress = func(step, _ string, _, _ int64) { steps = append(steps, step) }
+	if err := s.Stage(context.Background()); err != nil {
+		t.Fatalf("Stage: %v", err)
+	}
+	if len(steps) == 0 || steps[len(steps)-1] != "complete" {
+		t.Fatalf("progress steps %v", steps)
+	}
+	prov := filepath.Join(root, "tc002boot", "provision")
+	keys, kv := readRequest(t, root)
+	wantKeys := "schema id apps default_app awtrix_tag awtrix_archive awtrix_archive_sha256 awtrix_archive_size awtrix_files toolbox toolbox_tag toolbox_file toolbox_sha256 toolbox_size"
 	if strings.Join(keys, " ") != wantKeys {
 		t.Fatalf("keys = %v", keys)
 	}
-	if kv["schema"] != "tc002-provision/2" || !reqID.MatchString(kv["id"]) || kv["app"] != "awtrix" || kv["toolbox"] != "install" {
+	if kv["schema"] != "tc002-provision/3" || !reqID.MatchString(kv["id"]) || kv["apps"] != "awtrix" ||
+		kv["default_app"] != "awtrix" || kv["toolbox"] != "install" {
 		t.Fatalf("request = %v", kv)
 	}
-	archiveRaw, err := os.ReadFile(filepath.Join(prov, filepath.FromSlash(kv["app_archive"])))
+	archiveRaw, err := os.ReadFile(filepath.Join(prov, filepath.FromSlash(kv["awtrix_archive"])))
 	if err != nil {
 		t.Fatal(err)
 	}
 	archSum := shaHex(archiveRaw)
-	if kv["app_tag"] != fixtureTag || kv["app_archive"] != "pkg/"+archSum+".tar" || kv["app_archive_sha256"] != archSum ||
-		kv["app_archive_size"] != fmt.Sprint(len(archiveRaw)) || kv["app_files"] != "pkg/"+kv["id"]+".files" {
+	listRaw, err := os.ReadFile(filepath.Join(prov, filepath.FromSlash(kv["awtrix_files"])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kv["awtrix_tag"] != fixtureTag || kv["awtrix_archive"] != "pkg/"+archSum+".tar" || kv["awtrix_archive_sha256"] != archSum ||
+		kv["awtrix_archive_size"] != fmt.Sprint(len(archiveRaw)) || kv["awtrix_files"] != "pkg/"+shaHex(listRaw)+".files" {
 		t.Fatalf("app fields = %v", kv)
 	}
 	// The archive is plain ustar: directories first, then the listed files.
@@ -488,7 +525,7 @@ func TestStageHappyPath(t *testing.T) {
 		kv["toolbox_size"] != fmt.Sprint(len(f.nshbox)) || kv["toolbox_tag"] != packages.NshboxPinned.Tag {
 		t.Fatalf("toolbox fields = %v", kv)
 	}
-	for _, k := range []string{"app_archive", "app_files", "toolbox_file"} {
+	for _, k := range []string{"awtrix_archive", "awtrix_files", "toolbox_file"} {
 		if !pkgValue.MatchString(kv[k]) {
 			t.Errorf("%s=%q violates the pkg path rule", k, kv[k])
 		}
@@ -498,10 +535,7 @@ func TestStageHappyPath(t *testing.T) {
 		t.Fatalf("toolbox package: %v", err)
 	}
 	// File list format.
-	list, err := os.ReadFile(filepath.Join(prov, filepath.FromSlash(kv["app_files"])))
-	if err != nil {
-		t.Fatal(err)
-	}
+	list := listRaw
 	var want strings.Builder
 	for _, r := range f.files {
 		fmt.Fprintf(&want, "%s %d %s %s\n", r.SHA256, r.Size, r.Mode, r.Path)
@@ -527,12 +561,12 @@ func TestStageKeepsStockAppAndToolboxOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(filepath.Join(root, "tc002boot", "provision", "request.txt"))
-	if !strings.Contains(string(raw), "\napp=keep\ntoolbox=install\n") || strings.Contains(string(raw), "app_archive") {
+	if !strings.Contains(string(raw), "\napps=\ndefault_app=keep\ntoolbox=install\n") || strings.Contains(string(raw), "_archive") {
 		t.Fatalf("request:\n%s", raw)
 	}
 	for _, c := range f.doer.calls {
 		if c == awtrixURL {
-			t.Fatal("AWTRIX downloaded for app=keep")
+			t.Fatal("AWTRIX downloaded without being selected")
 		}
 	}
 }
@@ -541,7 +575,7 @@ func TestStageRefusesNothingToStage(t *testing.T) {
 	f := newFixture(t)
 	root := supportedMedia(t)
 	before := snapshot(t, root)
-	sel := Selection{USBApp: USBAppStock, InternalApp: InternalAppStock, Toolbox: ToolboxNeither}
+	sel := Selection{USBDefault: USBDefaultKeep, InternalApp: InternalAppStock, Toolbox: ToolboxNeither}
 	if err := f.stager(root, sel).Stage(context.Background()); !errors.Is(err, ErrInvalidSelection) {
 		t.Fatalf("error = %v", err)
 	}
@@ -563,7 +597,7 @@ func TestStageFailureRemovesCreatedFilesAndWritesNoRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.doer.failOn = nshboxURL // AWTRIX files are written first, then nshbox fails
-	err := f.stager(root, Selection{USBApp: USBAppAwtrix, InternalApp: InternalAppStock, Toolbox: ToolboxUSB}).Stage(context.Background())
+	err := f.stager(root, Selection{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxUSB}).Stage(context.Background())
 	if err == nil {
 		t.Fatal("want failure")
 	}

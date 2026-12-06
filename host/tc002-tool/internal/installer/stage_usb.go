@@ -28,7 +28,7 @@ import (
 
 // USBStager writes verified packages and a provisioning request onto the
 // TC002BOOT FAT32 partition. The USB image applies the request on the next
-// boot; see the tc002-provision/2 contract. Everything it writes lives under
+// boot; see the tc002-provision/3 contract. Everything it writes lives under
 // <volume>/tc002boot/provision/.
 type USBStager struct {
 	VolumeRoot  string // e.g. "/Volumes/TC002BOOT"
@@ -45,7 +45,7 @@ const (
 	provisionDirName = "provision"
 	pkgDirName       = "pkg"
 	requestFileName  = "request.txt"
-	provisionSchema  = "tc002-provision/2"
+	provisionSchema  = "tc002-provision/3"
 	stageHeadroom    = 8 << 20
 	releaseImgMember = "bundle/release.img"
 	// imageManifestName is the image's own root manifest: allowed inside
@@ -58,10 +58,19 @@ var tagPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,40}$`)
 
 // stageSpec is the validated set of things to stage.
 type stageSpec struct {
-	awtrix  *packages.Artifact // nil: app=keep
+	awtrix  *packages.Artifact // nil: AWTRIX not installed by this request
+	atomic  *packages.Artifact // nil: Atomicstack not installed by this request
 	nshbox  *packages.Artifact // nil: toolbox=keep
 	sshKey  []byte             // nil: no key; else the authorized_keys file
 	maxSize int64              // upper bound of bytes written to FAT
+}
+
+// appPayload is one app's verified archive and file list, ready to write.
+type appPayload struct {
+	app     USBAppChoice
+	tag     string
+	archive []byte
+	files   []byte
 }
 
 // Stage downloads, verifies and writes packages to the USB drive, then writes
@@ -119,6 +128,56 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 		return fmt.Errorf("insufficient space on TC002BOOT: need %d bytes, have %d", need, free)
 	}
 
+	// Download and build every app before writing anything, so a bad package
+	// leaves the drive untouched.
+	var apps []appPayload
+	if spec.awtrix != nil {
+		art := *spec.awtrix
+		s.progress("download", "Downloading AWTRIX NG "+art.Tag, 2, 4)
+		pkg, err := packages.FetchAwtrix(ctx, s.Client, art)
+		if err != nil {
+			return fmt.Errorf("download %s: %w", art.AssetName, err)
+		}
+		img, err := extractReleaseImage(pkg)
+		if err != nil {
+			return err
+		}
+		archive, err := buildArchive(img, pkg.Manifest.Files)
+		if err != nil {
+			return err
+		}
+		files, err := fileList(pkg.Manifest.Files)
+		if err != nil {
+			return err
+		}
+		apps = append(apps, appPayload{app: USBAppAwtrix, tag: art.Tag, archive: archive, files: files})
+	}
+	if spec.atomic != nil {
+		art := *spec.atomic
+		s.progress("download", "Downloading Atomicstack "+art.Tag, 2, 4)
+		tgz, err := packages.Fetch(ctx, s.Client, art)
+		if err != nil {
+			return fmt.Errorf("download %s: %w", art.AssetName, err)
+		}
+		archive, files, err := buildAtomicstackArchive(art, tgz)
+		if err != nil {
+			return err
+		}
+		apps = append(apps, appPayload{app: USBAppAtomic, tag: art.Tag, archive: archive, files: files})
+	}
+	if len(apps) > 0 {
+		// The archive sizes are only known now; re-check the space they need.
+		need := spec.nshboxSize() + int64(len(spec.sshKey)) + stageHeadroom
+		for _, a := range apps {
+			need += int64(len(a.archive) + len(a.files))
+		}
+		if free, ferr := freeSpace(s.VolumeRoot); ferr != nil {
+			return fmt.Errorf("free space check: %w", ferr)
+		} else if free < need {
+			return fmt.Errorf("insufficient space on TC002BOOT: need %d bytes, have %d", need, free)
+		}
+	}
+
 	id, err := newRequestID()
 	if err != nil {
 		return err
@@ -152,51 +211,40 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 	line := func(k, v string) { req.WriteString(k + "=" + v + "\n") }
 	line("schema", provisionSchema)
 	line("id", id)
+	var appNames []string
+	for _, a := range apps {
+		appNames = append(appNames, string(a.app))
+	}
+	line("apps", strings.Join(appNames, ","))
+	line("default_app", string(sel.USBDefault))
 
-	if spec.awtrix == nil {
-		line("app", "keep")
-	} else {
-		art := *spec.awtrix
-		s.progress("download", "Downloading AWTRIX NG "+art.Tag, 2, 4)
-		pkg, err := packages.FetchAwtrix(ctx, s.Client, art)
-		if err != nil {
-			return fmt.Errorf("download %s: %w", art.AssetName, err)
-		}
-		img, err := extractReleaseImage(pkg)
+	for _, a := range apps {
+		s.progress("write", "Writing "+USBAppName(a.app)+" to the USB drive", 3, 4)
+		archiveSum := sha256Hex(a.archive)
+		archiveName, err := put(archiveSum+".tar", a.archive)
 		if err != nil {
 			return err
 		}
-		archive, err := buildArchive(img, pkg.Manifest.Files)
+		// The list is named by its digest: the contract requires a hex name,
+		// and each app's list differs, so two apps never collide.
+		filesName, err := put(sha256Hex(a.files)+".files", a.files)
 		if err != nil {
 			return err
 		}
-		files, err := fileList(pkg.Manifest.Files)
-		if err != nil {
-			return err
+		k := string(a.app) + "_"
+		line(k+"tag", a.tag)
+		line(k+"archive", pkgDirName+"/"+archiveName)
+		line(k+"archive_sha256", archiveSum)
+		line(k+"archive_size", fmt.Sprint(len(a.archive)))
+		line(k+"files", pkgDirName+"/"+filesName)
+		if a.app == USBAppAtomic {
+			if sel.AtomicstackTimezone != "" {
+				line("atomicstack_timezone", sel.AtomicstackTimezone)
+			}
+			if sel.AtomicstackNTP != "" {
+				line("atomicstack_ntp", sel.AtomicstackNTP)
+			}
 		}
-		// The archive size is only known now; re-check the space it needs.
-		need := int64(len(archive)) + spec.nshboxSize() + int64(len(spec.sshKey)) + stageHeadroom
-		if free, ferr := freeSpace(s.VolumeRoot); ferr != nil {
-			return fmt.Errorf("free space check: %w", ferr)
-		} else if free < need {
-			return fmt.Errorf("insufficient space on TC002BOOT: need %d bytes, have %d", need, free)
-		}
-		s.progress("write", "Writing AWTRIX NG to the USB drive", 3, 4)
-		archiveSum := sha256Hex(archive)
-		archiveName, err := put(archiveSum+".tar", archive)
-		if err != nil {
-			return err
-		}
-		filesName, err := put(id+".files", files)
-		if err != nil {
-			return err
-		}
-		line("app", "awtrix")
-		line("app_tag", art.Tag)
-		line("app_archive", pkgDirName+"/"+archiveName)
-		line("app_archive_sha256", archiveSum)
-		line("app_archive_size", fmt.Sprint(len(archive)))
-		line("app_files", pkgDirName+"/"+filesName)
 	}
 
 	if wifiRec != nil {
@@ -277,8 +325,8 @@ func removeAppleDouble(dir string) {
 // specFor refuses out-of-scope selections and picks the artifacts to stage.
 func (s *USBStager) specFor(sel Selection) (*stageSpec, error) {
 	switch {
-	case sel.USBApp == USBAppAtomic || sel.InternalApp == InternalAppAtomic:
-		return nil, fmt.Errorf("%w: Atomicstack staging is not available", ErrNotImplemented)
+	case sel.InternalApp == InternalAppAtomic:
+		return nil, fmt.Errorf("%w: internal Atomicstack staging is not available", ErrNotImplemented)
 	case sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth:
 		return nil, fmt.Errorf("%w: placing nshbox on the stock system is not available", ErrNotImplemented)
 	case sel.MCUUpdate:
@@ -294,13 +342,23 @@ func (s *USBStager) specFor(sel Selection) (*stageSpec, error) {
 		}
 		return nil
 	}
-	if sel.USBApp == USBAppAwtrix {
+	if sel.HasUSBApp(USBAppAwtrix) {
 		if spec.awtrix = find(packages.AwtrixRepo); spec.awtrix == nil {
 			return nil, fmt.Errorf("%w: preview has no AWTRIX package", ErrInvalidSelection)
 		}
 		if sel.WifiSSID != "" && spec.awtrix.Tag != wifiReviewedTag {
 			return nil, fmt.Errorf("%w: Wi-Fi credentials can only be staged for the reviewed AWTRIX release %s, not %s",
 				ErrInvalidSelection, wifiReviewedTag, spec.awtrix.Tag)
+		}
+	}
+	if sel.HasUSBApp(USBAppAtomic) {
+		pin := atomicstackPinned
+		if spec.atomic = find(pin.Repo); spec.atomic == nil {
+			return nil, fmt.Errorf("%w: preview has no Atomicstack package", ErrInvalidSelection)
+		}
+		if a := spec.atomic; a.Tag != pin.Tag || a.AssetName != pin.AssetName || a.Size != pin.Size || a.SHA256 != pin.SHA256 {
+			return nil, fmt.Errorf("%w: Atomicstack package %s %s is not the reviewed %s %s",
+				packages.ErrDigestMismatch, a.Tag, a.AssetName, pin.Tag, pin.AssetName)
 		}
 	}
 	if sel.Toolbox == ToolboxUSB {
@@ -316,21 +374,21 @@ func (s *USBStager) specFor(sel Selection) (*stageSpec, error) {
 		spec.sshKey = []byte(k.Line + "\n")
 		spec.maxSize += int64(len(spec.sshKey))
 	}
-	if spec.awtrix == nil && spec.nshbox == nil && spec.sshKey == nil {
-		return nil, fmt.Errorf("%w: nothing to stage (the USB app and toolbox are both unchanged and no SSH key was given)", ErrInvalidSelection)
+	if len(sel.USBApps) == 0 && sel.USBDefault == USBDefaultKeep && spec.nshbox == nil && spec.sshKey == nil {
+		return nil, fmt.Errorf("%w: nothing to stage (no USB app, default app, toolbox or SSH key change)", ErrInvalidSelection)
 	}
-	for _, a := range []*packages.Artifact{spec.awtrix, spec.nshbox} {
+	for _, a := range []*packages.Artifact{spec.awtrix, spec.atomic, spec.nshbox} {
 		if a == nil {
 			continue
 		}
 		if !tagPattern.MatchString(a.Tag) {
 			return nil, fmt.Errorf("%w: release tag %q is not a safe token", packages.ErrManifestMismatch, a.Tag)
 		}
-		if a == spec.nshbox {
+		if a == spec.nshbox || a == spec.atomic {
 			spec.maxSize += a.Size
 		}
 	}
-	spec.maxSize += 1 << 20 // file list and request
+	spec.maxSize += 1 << 20 // file lists and request
 	return spec, nil
 }
 
