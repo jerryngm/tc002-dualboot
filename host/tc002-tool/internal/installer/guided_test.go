@@ -12,12 +12,14 @@ import (
 )
 
 type fakeResolver struct {
-	calls map[string]int
-	fail  error
+	calls   map[string]int
+	fail    error
+	lastTag string
 }
 
-func (f *fakeResolver) Awtrix(context.Context) (packages.Artifact, error) {
+func (f *fakeResolver) Awtrix(_ context.Context, tag string) (packages.Artifact, error) {
 	f.calls["awtrix"]++
+	f.lastTag = tag
 	if f.fail != nil {
 		return packages.Artifact{}, f.fail
 	}
@@ -278,5 +280,45 @@ func TestSelectionValidateUnknown(t *testing.T) {
 		if err := s.Validate(); err == nil {
 			t.Fatalf("want error for %+v", s)
 		}
+	}
+}
+
+func TestSelectionAwtrixVersionAndWebUpdate(t *testing.T) {
+	aw := []USBAppChoice{USBAppAwtrix}
+	cases := []struct {
+		name string
+		sel  Selection
+		ok   bool
+	}{
+		{"version", Selection{USBApps: aw, AwtrixVersion: "v1.2.3"}, true},
+		{"version without v", Selection{USBApps: aw, AwtrixVersion: "1.2.3"}, true},
+		{"version without app", Selection{AwtrixVersion: "v1.2.3"}, false},
+		{"version not semver", Selection{USBApps: aw, AwtrixVersion: "v1.2"}, false},
+		{"version with suffix", Selection{USBApps: aw, AwtrixVersion: "v1.2.3-rc1"}, false},
+		{"version path", Selection{USBApps: aw, AwtrixVersion: "../v1.2.3"}, false},
+		{"web update on needs experimental", Selection{USBApps: aw, AwtrixWebUpdate: "on"}, false},
+		{"web update on", Selection{USBApps: aw, AwtrixWebUpdate: "on", Experimental: true}, true},
+		{"web update off", Selection{AwtrixWebUpdate: "off"}, true},
+		{"web update bogus", Selection{AwtrixWebUpdate: "maybe"}, false},
+	}
+	for _, c := range cases {
+		err := c.sel.Normalize().Validate()
+		if (err == nil) != c.ok {
+			t.Errorf("%s: error = %v, want ok=%v", c.name, err, c.ok)
+		}
+	}
+	if v := (Selection{USBApps: aw, AwtrixVersion: "1.2.3"}).Normalize().AwtrixVersion; v != "v1.2.3" {
+		t.Errorf("normalized version = %q", v)
+	}
+}
+
+func TestPreviewPassesAwtrixVersionToResolver(t *testing.T) {
+	r := newFake()
+	sel := Selection{USBApps: []USBAppChoice{USBAppAwtrix}, AwtrixVersion: "1.2.3"}
+	if _, err := PreviewSetup(context.Background(), sel, r, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if r.lastTag != "v1.2.3" {
+		t.Fatalf("resolver tag = %q", r.lastTag)
 	}
 }

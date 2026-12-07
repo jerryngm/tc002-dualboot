@@ -92,7 +92,7 @@ func makeMedia(t *testing.T, archive []byte, digestOverride string) string {
 }
 
 // markerBody is what current media carry: every accepted schema, one per line.
-const markerBody = "tc002-provision/2\ntc002-provision/3\n"
+const markerBody = "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\n"
 
 func goodArchive() []byte {
 	return cpioArchive(
@@ -115,16 +115,17 @@ func TestDetectProvisioningSupport(t *testing.T) {
 		{"odd-length-data-alignment", cpioArchive(
 			newcEntry("etc/other", 0o100644, []byte("abc")),
 			newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody))), true},
-		{"only /3", marker("tc002-provision/3\n"), true},
-		{"/3 then a later schema", marker("tc002-provision/3\ntc002-provision/4\n"), true},
+		{"only /4", marker("tc002-provision/4\n"), true},
+		{"/4 then a later schema", marker("tc002-provision/4\ntc002-provision/5\n"), true},
+		{"/3 only", marker("tc002-provision/3\n"), false},
 		{"missing", cpioArchive(newcEntry("etc/other", 0o100644, []byte("x"))), false},
 		{"/1 only", marker("tc002-provision/1\n"), false},
 		{"/2 only", marker("tc002-provision/2\n"), false},
-		{"no newline", marker("tc002-provision/2\ntc002-provision/3"), false},
-		{"crlf", marker("tc002-provision/2\r\ntc002-provision/3\r\n"), false},
-		{"blank line", marker("tc002-provision/2\n\ntc002-provision/3\n"), false},
-		{"other text", marker("tc002-provision/3\nhello\n"), false},
-		{"prefix only", marker("tc002-provision/30\n"), false},
+		{"no newline", marker("tc002-provision/3\ntc002-provision/4"), false},
+		{"crlf", marker("tc002-provision/3\r\ntc002-provision/4\r\n"), false},
+		{"blank line", marker("tc002-provision/3\n\ntc002-provision/4\n"), false},
+		{"other text", marker("tc002-provision/4\nhello\n"), false},
+		{"prefix only", marker("tc002-provision/40\n"), false},
 		{"later entry wins", cpioArchive(
 			newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody)),
 			newcEntry("etc/tc002-provision", 0o100644, []byte("tc002-provision/2\n"))), false},
@@ -477,7 +478,7 @@ func TestStageHappyPath(t *testing.T) {
 	if strings.Join(keys, " ") != wantKeys {
 		t.Fatalf("keys = %v", keys)
 	}
-	if kv["schema"] != "tc002-provision/3" || !reqID.MatchString(kv["id"]) || kv["apps"] != "awtrix" ||
+	if kv["schema"] != "tc002-provision/4" || !reqID.MatchString(kv["id"]) || kv["apps"] != "awtrix" ||
 		kv["default_app"] != "awtrix" || kv["toolbox"] != "install" {
 		t.Fatalf("request = %v", kv)
 	}
@@ -515,6 +516,7 @@ func TestStageHappyPath(t *testing.T) {
 		fmt.Sprintf("5 bin/ 755 %s", shaHex(nil)),
 		fmt.Sprintf("5 share/ 755 %s", shaHex(nil)),
 		fmt.Sprintf("0 bin/awtrix-tc002d 755 %s", f.files[0].SHA256),
+		fmt.Sprintf("0 manifest.json 644 %s", shaHex([]byte("{}\n"))),
 		fmt.Sprintf("0 share/app.cfg 644 %s", f.files[1].SHA256),
 	}
 	if strings.Join(got, "\n") != strings.Join(wantEntries, "\n") {
@@ -537,9 +539,9 @@ func TestStageHappyPath(t *testing.T) {
 	// File list format.
 	list := listRaw
 	var want strings.Builder
-	for _, r := range f.files {
-		fmt.Fprintf(&want, "%s %d %s %s\n", r.SHA256, r.Size, r.Mode, r.Path)
-	}
+	fmt.Fprintf(&want, "%s %d %s %s\n", f.files[0].SHA256, f.files[0].Size, f.files[0].Mode, f.files[0].Path)
+	fmt.Fprintf(&want, "%s 3 0644 manifest.json\n", shaHex([]byte("{}\n")))
+	fmt.Fprintf(&want, "%s %d %s %s\n", f.files[1].SHA256, f.files[1].Size, f.files[1].Mode, f.files[1].Path)
 	if string(list) != want.String() {
 		t.Fatalf("files list:\n%s\nwant:\n%s", list, want.String())
 	}
@@ -675,5 +677,42 @@ func TestAvailableUSBBytes(t *testing.T) {
 	n, err := availableUSBBytes(t.TempDir())
 	if err != nil || n <= 0 {
 		t.Fatalf("availableUSBBytes = %d, %v", n, err)
+	}
+}
+
+func TestStageWritesAwtrixWebUpdate(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct {
+		name, choice, want string
+		experimental       bool
+		apps               []USBAppChoice
+	}{
+		{"on with app", "on", "on", true, awtrixOnly},
+		{"off alone", "off", "off", false, nil},
+		{"keep omits the key", "", "", false, awtrixOnly},
+	} {
+		root := supportedMedia(t)
+		sel := Selection{USBApps: tc.apps, InternalApp: InternalAppStock, Toolbox: ToolboxNeither,
+			AwtrixWebUpdate: tc.choice, Experimental: tc.experimental}
+		if err := f.stager(root, sel).Stage(context.Background()); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		_, kv := readRequest(t, root)
+		if kv["schema"] != "tc002-provision/4" {
+			t.Fatalf("%s: schema = %q", tc.name, kv["schema"])
+		}
+		got, present := kv["awtrix_web_update"]
+		if present != (tc.want != "") || got != tc.want {
+			t.Errorf("%s: awtrix_web_update = %q (present %v), want %q", tc.name, got, present, tc.want)
+		}
+	}
+}
+
+func TestStageRefusesWebUpdateOnWithoutExperimental(t *testing.T) {
+	f := newFixture(t)
+	root := supportedMedia(t)
+	sel := Selection{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxNeither, AwtrixWebUpdate: "on"}
+	if err := f.stager(root, sel).Stage(context.Background()); !errors.Is(err, ErrInvalidSelection) {
+		t.Fatalf("error = %v, want ErrInvalidSelection", err)
 	}
 }

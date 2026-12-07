@@ -40,6 +40,10 @@ var setupHomeDir = os.UserHomeDir
 // setupIsTerminal decides whether guided prompts are possible.
 var setupIsTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
 
+const awtrixWebUpdateWarning = "Warning: AWTRIX web update on the USB drive is experimental. .awup files are unsigned and this project does not review them; " +
+	"with LAN login off, anyone on your network can install a release that runs as root. " +
+	"Internal flash and the MCU are never written; a release that fails its health check rolls back."
+
 func runSetup(ctx context.Context, args []string) int {
 	return setupCmd(ctx, args, os.Stdin, os.Stdout, os.Stderr)
 }
@@ -66,6 +70,8 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	wifiOpen := fs.Bool("wifi-open", false, "The Wi-Fi network is open (no password)")
 	sshKey := fs.String("ssh-key", "", "Add this SSH public key (e.g. ~/.ssh/id_ed25519.pub) to the USB system's root login")
 	driveKey := fs.Bool("ssh-generate-drive-key", false, "Create a clock-only SSH key, save it in tc002boot/ssh on the drive and add it to the root login (an existing one is reused). Anyone with the drive can log in as root")
+	awtrixVersion := fs.String("awtrix-version", "", "Install this AWTRIX release (vX.Y.Z, older ones included) instead of the latest; needs AWTRIX in --usb-apps")
+	awtrixWebUpdate := fs.String("awtrix-web-update", "", "Let the AWTRIX web UI install .awup releases on the USB drive: on (needs --experimental) or off (default keeps the drive's choice)")
 	nonInteractive := fs.Bool("non-interactive", false, "Never prompt; use flags and defaults")
 	usbVolume := fs.String("usb-volume", "", "Mounted TC002BOOT drive to stage packages on (required unless --dry-run)")
 	debugLog := fs.String("debug-log", "", "Write a sanitized JSON Lines debug log to this new file")
@@ -91,7 +97,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	selectionFlags := explicit["usb-app"] || explicit["usb-apps"] || explicit["usb-default"] ||
 		explicit["atomicstack-timezone"] || explicit["atomicstack-ntp"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"] ||
 		explicit["wifi-ssid"] || explicit["wifi-replace"] || explicit["wifi-password-file"] || explicit["wifi-open"] ||
-		explicit["ssh-key"] || explicit["ssh-generate-drive-key"]
+		explicit["ssh-key"] || explicit["ssh-generate-drive-key"] || explicit["awtrix-version"] || explicit["awtrix-web-update"]
 	guided := !*nonInteractive && !selectionFlags && !*asJSON && setupIsTerminal()
 	mode := "unattended"
 	if guided {
@@ -113,6 +119,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, Experimental: *experimental,
 		AtomicstackTimezone: strings.TrimSpace(*atomicTZ), AtomicstackNTP: strings.TrimSpace(*atomicNTP),
 		WifiSSID: *wifiSSID, WifiReplace: *wifiReplace,
+		AwtrixWebUpdate: strings.TrimSpace(*awtrixWebUpdate), AwtrixVersion: strings.TrimSpace(*awtrixVersion),
 	}
 	// An unattended Atomicstack install defaults to this computer's zone.
 	if sel.HasUSBApp(installer.USBAppAtomic) && !explicit["atomicstack-timezone"] {
@@ -128,6 +135,9 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		sel.WifiPassword = pw
 	}
 	defer func() { sel.WifiPassword.Zero() }()
+	if sel.AwtrixWebUpdate == installer.AwtrixWebUpdateOn {
+		fmt.Fprintln(stderr, awtrixWebUpdateWarning)
+	}
 	var sshKeys []installer.SSHPublicKey
 	var drive *installer.DriveSSHKey
 	if *driveKey || (guided && *usbVolume != "") {
@@ -464,9 +474,9 @@ type loggingResolver struct {
 	rec *runlog.Recorder
 }
 
-func (l loggingResolver) Awtrix(ctx context.Context) (packages.Artifact, error) {
+func (l loggingResolver) Awtrix(ctx context.Context, tag string) (packages.Artifact, error) {
 	end := l.rec.Step("awtrix", "usb", "resolve")
-	a, err := l.r.Awtrix(ctx)
+	a, err := l.r.Awtrix(ctx, tag)
 	endWithArtifact(end, "awtrix", a, err)
 	return a, err
 }

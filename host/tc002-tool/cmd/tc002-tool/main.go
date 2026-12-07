@@ -57,7 +57,8 @@ Per-command flags:
                   --usb-app stock|awtrix|atomicstack (alias), --atomicstack-timezone <zone>,
                   --atomicstack-ntp <ipv4>, --internal-app stock|atomicstack,
                   --toolbox usb|stock|both|neither, --mcu-update, --experimental, --json,
-                  --usb-volume <TC002BOOT root>, --ssh-key <public key file>, --ssh-generate-drive-key
+                  --usb-volume <TC002BOOT root>, --ssh-key <public key file>, --ssh-generate-drive-key,
+                  --awtrix-version vX.Y.Z, --awtrix-web-update on|off (on needs --experimental)
   internal        install --image <res-atomicstack.bin> --stock-backup <mtd3-res.bin> --experimental,
                   restore --stock-backup <mtd3-res.bin>; both: --no-reboot, --yes
 

@@ -141,6 +141,12 @@ func ResolveAwtrixRelease(ctx context.Context, client Doer, tag string) (Artifac
 	return art, nil
 }
 
+// IsReviewedAwtrix reports whether this project qualified the release tag.
+func IsReviewedAwtrix(tag string) bool {
+	_, ok := reviewedAwtrix[normalizeTag(tag)]
+	return ok
+}
+
 // FetchAwtrix downloads a resolved artifact and verifies it. It performs no
 // device writes.
 func FetchAwtrix(ctx context.Context, client Doer, art Artifact) (*AwtrixPackage, error) {

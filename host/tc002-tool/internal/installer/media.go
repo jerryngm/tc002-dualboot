@@ -9,9 +9,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/awtrix-weather/tc002-tool/internal/releaseimg"
 )
 
 const (
@@ -27,21 +28,9 @@ const (
 	cpioMaxName         = 4096
 )
 
-// safeRelPath matches a relative path of safe components. "." and ".." are
-// rejected separately.
-var safeRelPath = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
-
-func isSafeRelPath(p string) bool {
-	if !safeRelPath.MatchString(p) {
-		return false
-	}
-	for _, c := range strings.Split(p, "/") {
-		if c == "." || c == ".." {
-			return false
-		}
-	}
-	return true
-}
+// isSafeRelPath matches a relative path of safe components; "." and ".." are
+// rejected.
+func isSafeRelPath(p string) bool { return releaseimg.IsSafePath(p) }
 
 func unsupportedMedia(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrUnsupportedMedia, fmt.Sprintf(format, args...))

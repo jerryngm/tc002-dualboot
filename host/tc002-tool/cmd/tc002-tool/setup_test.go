@@ -18,7 +18,7 @@ import (
 
 type offlineResolver struct{}
 
-func (offlineResolver) Awtrix(context.Context) (packages.Artifact, error) {
+func (offlineResolver) Awtrix(context.Context, string) (packages.Artifact, error) {
 	return packages.Artifact{Repo: packages.AwtrixRepo, Tag: "v1.3.0", AssetName: "usb-awtrix-ng-tc002.zip", Size: 4276279, SHA256: strings.Repeat("a", 64)}, nil
 }
 
@@ -440,5 +440,37 @@ func TestSetupStageBothAppsRefusesOldMedia(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(vol); len(entries) != 0 {
 		t.Fatalf("volume modified: %v", entries)
+	}
+}
+
+func TestSetupAwtrixWebUpdateFlags(t *testing.T) {
+	withOffline(t, false)
+	rc, out, errs := runSetupTest([]string{"--dry-run", "--json", "--usb-apps", "awtrix", "--awtrix-version", "1.2.3",
+		"--awtrix-web-update", "on", "--experimental"}, "")
+	if rc != 0 {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	if !strings.Contains(errs, "AWTRIX web update on the USB drive is experimental") || !strings.Contains(errs, "unsigned") {
+		t.Fatalf("warning missing: %q", errs)
+	}
+	var p installer.SetupPreview
+	if err := json.Unmarshal([]byte(out), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Selection.AwtrixWebUpdate != "on" || p.Selection.AwtrixVersion != "v1.2.3" {
+		t.Fatalf("selection = %+v", p.Selection)
+	}
+	for _, args := range [][]string{
+		{"--dry-run", "--usb-apps", "awtrix", "--awtrix-web-update", "on"},
+		{"--dry-run", "--awtrix-web-update", "maybe"},
+		{"--dry-run", "--awtrix-version", "v1.2.3"},
+		{"--dry-run", "--usb-apps", "awtrix", "--awtrix-version", "latest"},
+	} {
+		if rc, _, _ := runSetupTest(args, ""); rc != 2 {
+			t.Errorf("%v: rc=%d, want 2", args, rc)
+		}
+	}
+	if rc, _, errs := runSetupTest([]string{"--dry-run", "--awtrix-web-update", "off"}, ""); rc != 0 || strings.Contains(errs, "Warning") {
+		t.Errorf("off: rc=%d stderr=%q", rc, errs)
 	}
 }

@@ -90,7 +90,20 @@ type Selection struct {
 	// SSHKey, when set, is one canonical authorized_keys line the USB OS adds
 	// to Dropbear's root authorized_keys. It is public data.
 	SSHKey string `json:"sshKey,omitempty"`
+	// AwtrixWebUpdate is "" (keep), "on" or "off": whether the AWTRIX web UI
+	// may install .awup releases on the USB drive. "on" is experimental.
+	AwtrixWebUpdate string `json:"awtrixWebUpdate,omitempty"`
+	// AwtrixVersion installs this AWTRIX release (vX.Y.Z) instead of the latest.
+	AwtrixVersion string `json:"awtrixVersion,omitempty"`
 }
+
+// Accepted values of Selection.AwtrixWebUpdate.
+const (
+	AwtrixWebUpdateOn  = "on"
+	AwtrixWebUpdateOff = "off"
+)
+
+var awtrixVersionPattern = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
 
 // DefaultGuidedSelection is the preselection for a fresh guided setup.
 func DefaultGuidedSelection() Selection {
@@ -157,6 +170,9 @@ func (s Selection) Normalize() Selection {
 		if k, err := ParseSSHPublicKey([]byte(s.SSHKey)); err == nil {
 			s.SSHKey = k.Line
 		}
+	}
+	if s.AwtrixVersion != "" && awtrixVersionPattern.MatchString(s.AwtrixVersion) && !strings.HasPrefix(s.AwtrixVersion, "v") {
+		s.AwtrixVersion = "v" + s.AwtrixVersion
 	}
 	return s
 }
@@ -253,6 +269,23 @@ func (s Selection) validate() error {
 			return err
 		}
 	}
+	switch s.AwtrixWebUpdate {
+	case "", AwtrixWebUpdateOff:
+	case AwtrixWebUpdateOn:
+		if !s.Experimental {
+			return fmt.Errorf("AWTRIX web update on the USB drive is experimental; pass --experimental to enable it")
+		}
+	default:
+		return fmt.Errorf("unknown AWTRIX web update choice %q (on|off)", s.AwtrixWebUpdate)
+	}
+	if s.AwtrixVersion != "" {
+		if !s.HasUSBApp(USBAppAwtrix) {
+			return fmt.Errorf("an AWTRIX version applies only when USB AWTRIX is installed")
+		}
+		if !awtrixVersionPattern.MatchString(s.AwtrixVersion) {
+			return fmt.Errorf("the AWTRIX version must look like v1.2.3")
+		}
+	}
 	return nil
 }
 
@@ -283,15 +316,16 @@ type SetupPreview struct {
 
 // Resolver resolves package artifacts. Tests inject an offline fake.
 type Resolver interface {
-	Awtrix(ctx context.Context) (packages.Artifact, error)
+	// Awtrix resolves the release tagged tag; "" selects the latest stable one.
+	Awtrix(ctx context.Context, tag string) (packages.Artifact, error)
 	Pinned(ctx context.Context, p packages.Pinned) (packages.Artifact, error)
 }
 
 // GitHubResolver resolves against the GitHub releases API.
 type GitHubResolver struct{ Client packages.Doer }
 
-func (g GitHubResolver) Awtrix(ctx context.Context) (packages.Artifact, error) {
-	return packages.ResolveAwtrixRelease(ctx, g.Client, "")
+func (g GitHubResolver) Awtrix(ctx context.Context, tag string) (packages.Artifact, error) {
+	return packages.ResolveAwtrixRelease(ctx, g.Client, tag)
 }
 
 func (g GitHubResolver) Pinned(ctx context.Context, p packages.Pinned) (packages.Artifact, error) {
@@ -305,6 +339,7 @@ const (
 	usbToolboxPath    = "TC002DATA:/tc002/tools/bin/nshbox (mounted as /data/tc002/tools/bin/nshbox)"
 	stockToolboxPath  = "internal /data/bin/nshbox (JFFS2 data partition)"
 	usbSSHKeyPath     = "TC002DATA:/tc002/ssh/authorized_keys"
+	usbWebUpdatePath  = "TC002DATA:/tc002/apps/awtrix-web-update"
 	internalResPath   = "internal mtd3 res"
 	// SwitcherURL is where the USB boot switcher offers the installed apps.
 	SwitcherURL = "http://<clock-ip>:8088"
@@ -351,12 +386,15 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 		)
 		switch app {
 		case USBAppAwtrix:
-			if art, err = r.Awtrix(ctx); err != nil {
+			if art, err = r.Awtrix(ctx, sel.AwtrixVersion); err != nil {
 				return nil, fmt.Errorf("resolve AWTRIX NG: %w", err)
 			}
 			if sel.WifiSSID != "" && art.Tag != wifiReviewedTag {
 				return nil, fmt.Errorf("%w: Wi-Fi credentials can only be staged for the reviewed AWTRIX release %s, not %s",
 					ErrInvalidSelection, wifiReviewedTag, art.Tag)
+			}
+			if !packages.IsReviewedAwtrix(art.Tag) {
+				note = "not reviewed by this project; the zip and every file are still checked against its manifests"
 			}
 		case USBAppAtomic:
 			if art, err = r.Pinned(ctx, packages.AtomicstackPinned); err != nil {
@@ -455,6 +493,15 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbSSHKeyPath,
 			What: "SSH key: " + k.Type + " " + k.Fingerprint,
 			Note: "added for root when the clock boots from USB; existing keys are kept"})
+	}
+	switch sel.AwtrixWebUpdate {
+	case AwtrixWebUpdateOn:
+		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbWebUpdatePath,
+			What: "AWTRIX web update: on (experimental)",
+			Note: "the web UI stages an .awup on the drive; it boots as a trial and rolls back if unhealthy"})
+		p.Warnings = append(p.Warnings, "AWTRIX .awup files are unsigned and unreviewed; with LAN login off anyone on the network can install one. Internal flash and the MCU are never written.")
+	case AwtrixWebUpdateOff:
+		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbWebUpdatePath, What: "AWTRIX web update: off"})
 	}
 	if sel.InternalApp == InternalAppAtomic || sel.MCUUpdate ||
 		sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth {
