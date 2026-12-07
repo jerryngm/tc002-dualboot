@@ -112,7 +112,7 @@ tc002-tool ramlog-dump    --host <TC002_IP>
    ```sh
    tc002-tool ramlog-dump --host <TC002_IP>
    ```
-   *(You can also inspect `tc002boot/state.txt` and `tc002boot/logs/stage1.log` directly on the FAT32 `TC002BOOT` partition from any computer, or create `tc002boot/boot.once` for a single trial boot without incrementing `attempts`.)*
+   *(You can also inspect `tc002boot/state.txt` and `tc002boot/logs/stage1.log` directly on the FAT32 `TC002BOOT` partition from any computer, or create `tc002boot/boot.once` for a single trial boot without incrementing `attempts`. If a USB app update failed and the clock fell back to stock (`last=giveup`), that one trial boots the last working version of the app and, once it is healthy, resets `attempts` to 0.)*
 
 ---
 
