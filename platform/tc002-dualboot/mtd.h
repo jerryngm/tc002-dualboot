@@ -48,4 +48,21 @@ int mtd_write_block4(
     size_t errlen
 );
 
+/* The res partition (mtd3): an 8 MiB NOR SquashFS holding the panel app. */
+#define RES_SIZE 0x800000U
+
+int mtd_resolve_res_path(const char *root_prefix, char *out_path, size_t out_cap);
+
+/*
+ * Replace the whole res partition with new_img (RES_SIZE bytes). Only erase
+ * blocks that differ are erased and programmed. The result is read back; on
+ * a mismatch the previous contents are written back from a locked copy.
+ * Returns MTD_OK, MTD_ERR_PREFLIGHT (flash unchanged or restored) or
+ * MTD_ERR_FLASH_CORRUPT.
+ */
+int mtd_write_res(const char *mtd_path, const uint8_t *new_img, char *errbuf, size_t errlen);
+
+/* SHA-256 of the whole res partition, read from the device (or test image). */
+int mtd_res_sha256_hex(const char *mtd_path, char out_hex[65]);
+
 #endif /* TC002_MTD_H */

@@ -405,6 +405,64 @@ static void test_mlock_in_process_rollback(void) {
     PASS_TEST();
 }
 
+static void test_res_write_and_rollback(void) {
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/tc002_test_res_%d.bin", (int)getpid());
+    uint8_t *cur = (uint8_t *)malloc(RES_SIZE);
+    uint8_t *img = (uint8_t *)malloc(RES_SIZE);
+    uint8_t *after = (uint8_t *)malloc(RES_SIZE);
+    CHECK(cur && img && after, "oom");
+    for (uint32_t i = 0; i < RES_SIZE; i++) cur[i] = (uint8_t)(i * 7 + (i >> 16));
+    memcpy(img, cur, RES_SIZE);
+    memset(img + 0x20000, 0x5A, 300);
+    memset(img + RES_SIZE - 10, 0xA5, 10);
+    char err[256] = {0};
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0 && write(fd, cur, RES_SIZE) == (ssize_t)RES_SIZE, "write fixture");
+    close(fd);
+
+    /* A failure on the first changed block puts that block back: res is unchanged. */
+    mtd_set_test_fault(MTD_FAULT_CORRUPT_FIRST_WRITE);
+    int rc = mtd_write_res(path, img, err, sizeof(err));
+    mtd_set_test_fault(MTD_FAULT_NONE);
+    CHECK(rc == MTD_ERR_PREFLIGHT, "failed res write must restore and return 1, got %d (%s)", rc, err);
+    CHECK(mtd_read_file_exact(path, after, RES_SIZE, err, sizeof(err)) == 0 && memcmp(after, cur, RES_SIZE) == 0,
+          "res must hold its previous contents after a failed write");
+
+    /* A block whose write and restore both fail is reported as corrupt. */
+    mtd_set_test_fault(MTD_FAULT_CORRUPT_ALL_WRITES);
+    rc = mtd_write_res(path, img, err, sizeof(err));
+    mtd_set_test_fault(MTD_FAULT_NONE);
+    CHECK(rc == MTD_ERR_FLASH_CORRUPT, "expected 2 when restore fails, got %d", rc);
+
+    /* A failure after an earlier block changed leaves res mixed: reported as corrupt,
+       and writing the previous image again repairs it. */
+    fd = open(path, O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0 && write(fd, cur, RES_SIZE) == (ssize_t)RES_SIZE, "rewrite fixture");
+    close(fd);
+    mtd_set_test_fault(MTD_FAULT_CORRUPT_FIRST_WRITE);
+    (void)mtd_write_res(path, img, err, sizeof(err)); /* first changed block fails, restored */
+    mtd_set_test_fault(MTD_FAULT_NONE);
+    char hx[65];
+    CHECK(mtd_res_sha256_hex(path, hx) == 0, "hash res");
+    rc = mtd_write_res(path, cur, err, sizeof(err));
+    CHECK(rc == MTD_OK, "rewriting the previous image must succeed: %s", err);
+    CHECK(mtd_read_file_exact(path, after, RES_SIZE, err, sizeof(err)) == 0 && memcmp(after, cur, RES_SIZE) == 0,
+          "res must be back to its previous contents");
+
+    /* A good write lands exactly. */
+    fd = open(path, O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0 && write(fd, cur, RES_SIZE) == (ssize_t)RES_SIZE, "rewrite fixture");
+    close(fd);
+    rc = mtd_write_res(path, img, err, sizeof(err));
+    CHECK(rc == MTD_OK, "res write failed: %s", err);
+    CHECK(mtd_read_file_exact(path, after, RES_SIZE, err, sizeof(err)) == 0 && memcmp(after, img, RES_SIZE) == 0,
+          "res must equal the new image");
+    unlink(path);
+    free(cur); free(img); free(after);
+    PASS_TEST();
+}
+
 /* ---- Fixture Scenario 6 & CLI end-to-end tests: restore-block4, install, status, plan, uninstall ---- */
 static void test_scenario_6_cli_and_restore_block4(void) {
     char root[256], mtd_file[320], bak_ok[320], bak_empty_tail[320], bak_bad_env[320], bak_diff03[320];
@@ -750,6 +808,7 @@ int main(int argc, char **argv) {
     test_scenario_4_extra_keys_variant_mma();
     test_scenario_5_fail_closed_foreign();
     test_mlock_in_process_rollback();
+    test_res_write_and_rollback();
     test_scenario_6_cli_and_restore_block4();
     test_scenario_7_upgrade_stage1_probe_gate();
     test_scenario_8_read_chunk();

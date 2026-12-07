@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -677,6 +678,105 @@ static int parse_nonneg_ll(const char *s, long long *out) {
     return 0;
 }
 
+/* Replace the res partition with a verified SquashFS image. Stock boot only. */
+static int cmd_write_res(const char *mtd_opt, const char *root_prefix, const char *src_path, const char *sha_opt) {
+    if (!src_path || !sha_opt) {
+        fprintf(stderr, "ERROR: write-res requires --src <path> and --sha256 <hex>\n");
+        return 1;
+    }
+    char want_sha[65];
+    if (!is_valid_sha256_hex(sha_opt, want_sha)) {
+        fprintf(stderr, "ERROR: invalid --sha256 value\n");
+        return 1;
+    }
+    if (refuse_if_softboot(root_prefix, 1) != 0) {
+        return 1;
+    }
+    char mtd_path[512];
+    if (mtd_opt && mtd_opt[0]) {
+        if (snprintf(mtd_path, sizeof(mtd_path), "%s", mtd_opt) >= (int)sizeof(mtd_path)) return 1;
+    } else if (mtd_resolve_res_path(root_prefix, mtd_path, sizeof(mtd_path)) != 0) {
+        fprintf(stderr, "ERROR: MTD path too long\n");
+        return 1;
+    }
+    /* The image is grown in place to the partition size with 0xFF (erased NOR) and
+       mapped, so no 8 MiB heap copy is needed on the clock. */
+    int fd = open(src_path, O_RDWR);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > (uint64_t)RES_SIZE) {
+        fprintf(stderr, "ERROR: %s must be a regular file of at most %u bytes\n", src_path, RES_SIZE);
+        if (fd >= 0) close(fd);
+        return 1;
+    }
+    size_t img_len = (size_t)st.st_size;
+    uint8_t *img = mmap(NULL, RES_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (img_len < RES_SIZE) {
+        if (img != MAP_FAILED) munmap(img, RES_SIZE);
+        img = MAP_FAILED;
+    }
+    char got_sha[65];
+    if (img == MAP_FAILED) {
+        /* Hash the original bytes, then pad the file and map it. */
+        if (sha256_file_hex(src_path, got_sha) != 0) {
+            fprintf(stderr, "ERROR: failed to hash %s\n", src_path);
+            close(fd);
+            return 1;
+        }
+        if (strcmp(got_sha, want_sha) != 0) goto sha_mismatch;
+        static uint8_t ff[4096];
+        memset(ff, 0xFF, sizeof(ff));
+        for (size_t at = img_len; at < RES_SIZE; ) {
+            size_t n = RES_SIZE - at < sizeof(ff) ? RES_SIZE - at : sizeof(ff);
+            if (pwrite(fd, ff, n, (off_t)at) != (ssize_t)n) {
+                fprintf(stderr, "ERROR: pad %s: %s\n", src_path, strerror(errno));
+                close(fd);
+                return 1;
+            }
+            at += n;
+        }
+        img = mmap(NULL, RES_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+        if (img == MAP_FAILED) {
+            fprintf(stderr, "ERROR: mmap %s: %s\n", src_path, strerror(errno));
+            close(fd);
+            return 1;
+        }
+    } else {
+        sha256_hex(img, img_len, got_sha);
+        if (strcmp(got_sha, want_sha) != 0) {
+            munmap(img, RES_SIZE);
+            goto sha_mismatch;
+        }
+    }
+    close(fd);
+    /* SquashFS 4 little-endian magic "hsqs". */
+    if (memcmp(img, "hsqs", 4) != 0) {
+        fprintf(stderr, "ERROR: image is not a SquashFS filesystem\n");
+        munmap(img, RES_SIZE);
+        return 1;
+    }
+    char err[512] = {0};
+    int rc = mtd_write_res(mtd_path, img, err, sizeof(err));
+    munmap(img, RES_SIZE);
+    if (rc != MTD_OK) {
+        fprintf(stderr, "ERROR: %s\n", err);
+        return rc == MTD_ERR_FLASH_CORRUPT ? 2 : 1;
+    }
+    /* Final check: the whole partition, read back from flash. */
+    char res_sha[65];
+    if (mtd_res_sha256_hex(mtd_path, res_sha) != 0) {
+        fprintf(stderr, "ERROR: readback hash of %s failed\n", mtd_path);
+        return 2;
+    }
+    printf("RES_WRITE_OK image_sha256=%s res_sha256=%s\n", got_sha, res_sha);
+    return 0;
+
+sha_mismatch:
+    if (fd >= 0) close(fd);
+    fprintf(stderr, "ERROR: image SHA-256 mismatch\n  actual:   %s\n  expected: %s\n", got_sha, want_sha);
+    return 1;
+}
+
 static int cmd_read_chunk(const char *src_path, const char *offset_opt,
                           const char *len_opt, const char *out_path) {
     if (!src_path || !out_path || !len_opt) {
@@ -764,6 +864,7 @@ static void usage(const char *prog) {
         "  %s plan [--json] [--unlock-ram | --keep-ram]\n"
         "  %s install [--unlock-ram] --i-accept-uboot-erase-window\n"
         "  %s upgrade-stage1 --src <path> --sha256 <hex>\n"
+        "  %s write-res --src <path> --sha256 <hex>   (res, mtd3; --mtd0 overrides the target)\n"
         "  %s ram-unlock (--enable | --disable) --i-accept-uboot-erase-window\n"
         "  %s uninstall --backup <path> --i-accept-uboot-erase-window\n"
         "  %s restore-block4 --backup <path> --i-accept-uboot-erase-window\n"
@@ -772,7 +873,7 @@ static void usage(const char *prog) {
         "\nGlobal/test options (before or after subcommand):\n"
         "  --mtd0 <path>    Override MTD0 device/file (default: /dev/mtd/mtd0, fallback /dev/mtd0)\n"
         "  --root <prefix>  Prefix for /proc/cmdline, /data/tc002, /dev/mem, /dev/mtd*\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -886,6 +987,15 @@ int main(int argc, char **argv) {
             return 1;
         }
         return cmd_upgrade_stage1(root_prefix, src_opt, sha_opt);
+    }
+
+    if (strcmp(subcmd, "write-res") == 0) {
+        if (json_mode || unlock_ram || keep_ram || enable_ram || disable_ram ||
+            accepted_erase || backup_opt || offset_opt || len_opt || out_opt) {
+            fprintf(stderr, "ERROR: invalid flag for write-res\n");
+            return 1;
+        }
+        return cmd_write_res(mtd0_opt, root_prefix, src_opt, sha_opt);
     }
 
     if (strcmp(subcmd, "ram-unlock") == 0) {

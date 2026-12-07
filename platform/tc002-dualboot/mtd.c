@@ -454,3 +454,156 @@ int mtd_write_block4(
     free(readback);
     return MTD_ERR_FLASH_CORRUPT;
 }
+
+int mtd_resolve_res_path(const char *root_prefix, char *out_path, size_t out_cap) {
+    const char *pfx = (root_prefix && root_prefix[0] != '\0') ? root_prefix : "";
+    char primary[512];
+    if (snprintf(primary, sizeof(primary), "%s/dev/mtd/mtd3", pfx) >= (int)sizeof(primary)) return -1;
+    if (access(primary, F_OK) != 0) {
+        char fallback[512];
+        if (snprintf(fallback, sizeof(fallback), "%s/dev/mtd3", pfx) >= (int)sizeof(fallback)) return -1;
+        if (access(fallback, F_OK) == 0) {
+            return snprintf(out_path, out_cap, "%s", fallback) >= (int)out_cap ? -1 : 0;
+        }
+    }
+    return snprintf(out_path, out_cap, "%s", primary) >= (int)out_cap ? -1 : 0;
+}
+
+static int validate_open_res(int fd, const char *mtd_path, int *is_char_out, char *errbuf, size_t errlen) {
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        snprintf(errbuf, errlen, "fstat(%s) failed: %s", mtd_path, strerror(errno));
+        return -1;
+    }
+    if (S_ISCHR(st.st_mode)) {
+        struct mtd_info_user info;
+        memset(&info, 0, sizeof(info));
+        if (ioctl(fd, MEMGETINFO, &info) < 0) {
+            snprintf(errbuf, errlen, "MEMGETINFO(%s) failed: %s", mtd_path, strerror(errno));
+            return -1;
+        }
+        if (info.type != MTD_NORFLASH || info.size != RES_SIZE ||
+            info.erasesize != MTD_BLOCK_SIZE || info.writesize != 1U) {
+            snprintf(errbuf, errlen,
+                     "unexpected res geometry on %s: type=%u size=0x%x erasesize=0x%x writesize=0x%x",
+                     mtd_path, info.type, info.size, info.erasesize, info.writesize);
+            return -1;
+        }
+        *is_char_out = 1;
+        return 0;
+    }
+    if (S_ISREG(st.st_mode) && (uint64_t)st.st_size == (uint64_t)RES_SIZE) {
+        *is_char_out = 0; /* test image */
+        return 0;
+    }
+    snprintf(errbuf, errlen, "%s is not an 8 MiB NOR MTD device", mtd_path);
+    return -1;
+}
+
+/* Erase (or, for a test image, fill with 0xFF) and program one erase block. */
+static int program_block(int fd, int is_char, uint32_t off, const uint8_t *data,
+                         char *errbuf, size_t errlen) {
+    static uint8_t erased[MTD_BLOCK_SIZE];
+    if (is_char) {
+        struct erase_info_user eb = { .start = off, .length = MTD_BLOCK_SIZE };
+        if (ioctl(fd, MEMERASE, &eb) < 0) {
+            snprintf(errbuf, errlen, "MEMERASE(0x%06x) failed: %s", off, strerror(errno));
+            return -1;
+        }
+    } else {
+        g_test_write_calls++;
+        if (g_test_fault == MTD_FAULT_NOOP_WRITE) return 0;
+        memset(erased, 0xFF, sizeof(erased));
+        if (pwrite_exact(fd, erased, MTD_BLOCK_SIZE, (off_t)off) < 0) {
+            snprintf(errbuf, errlen, "simulated erase failed: %s", strerror(errno));
+            return -1;
+        }
+        if ((g_test_fault == MTD_FAULT_CORRUPT_FIRST_WRITE && g_test_write_calls == 1) ||
+            g_test_fault == MTD_FAULT_CORRUPT_ALL_WRITES) {
+            snprintf(errbuf, errlen, "simulated partial write at 0x%06x", off);
+            return -1;
+        }
+    }
+    if (pwrite_exact(fd, data, MTD_BLOCK_SIZE, (off_t)off) < 0) {
+        snprintf(errbuf, errlen, "pwrite(0x%06x) failed: %s", off, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * Block by block, so only two 64 KiB buffers are needed (the clock has about
+ * 26 MiB free): read the block, skip it when it already matches, else erase,
+ * program and read it back. A block that does not verify is written back from
+ * its saved copy. A failure after earlier blocks were replaced leaves res mixed;
+ * that is reported as MTD_ERR_FLASH_CORRUPT and is repaired by writing the
+ * stock backup with the same command.
+ */
+int mtd_write_res(const char *mtd_path, const uint8_t *new_img, char *errbuf, size_t errlen) {
+    int fd = open(mtd_path, O_RDWR | O_SYNC);
+    if (fd < 0) {
+        snprintf(errbuf, errlen, "open(%s, O_RDWR) failed: %s", mtd_path, strerror(errno));
+        return MTD_ERR_PREFLIGHT;
+    }
+    int is_char = 0;
+    if (validate_open_res(fd, mtd_path, &is_char, errbuf, errlen) < 0) {
+        close(fd);
+        return MTD_ERR_PREFLIGHT;
+    }
+    static uint8_t old[MTD_BLOCK_SIZE], rb[MTD_BLOCK_SIZE];
+    int changed = 0;
+    for (uint32_t off = 0; off < RES_SIZE; off += MTD_BLOCK_SIZE) {
+        const uint8_t *want = new_img + off;
+        if (pread_exact(fd, old, MTD_BLOCK_SIZE, (off_t)off) < 0) {
+            snprintf(errbuf, errlen, "read 0x%06x failed: %s", off, strerror(errno));
+            close(fd);
+            return changed ? MTD_ERR_FLASH_CORRUPT : MTD_ERR_PREFLIGHT;
+        }
+        if (memcmp(old, want, MTD_BLOCK_SIZE) == 0) continue;
+        char werr[256] = {0};
+        int ok = program_block(fd, is_char, off, want, werr, sizeof(werr)) == 0 &&
+                 pread_exact(fd, rb, MTD_BLOCK_SIZE, (off_t)off) == 0 &&
+                 memcmp(rb, want, MTD_BLOCK_SIZE) == 0;
+        if (ok) {
+            changed = 1;
+            continue;
+        }
+        /* Put this block back as it was. */
+        char berr[256] = {0};
+        int back = program_block(fd, is_char, off, old, berr, sizeof(berr)) == 0 &&
+                   pread_exact(fd, rb, MTD_BLOCK_SIZE, (off_t)off) == 0 &&
+                   memcmp(rb, old, MTD_BLOCK_SIZE) == 0;
+        close(fd);
+        if (back && !changed) {
+            snprintf(errbuf, errlen, "write failed at 0x%06x (%s); res is unchanged", off, werr[0] ? werr : "verify mismatch");
+            return MTD_ERR_PREFLIGHT;
+        }
+        snprintf(errbuf, errlen, "CRITICAL: write failed at 0x%06x (%s); res is partly written: write the stock backup with write-res now",
+                 off, werr[0] ? werr : "verify mismatch");
+        return MTD_ERR_FLASH_CORRUPT;
+    }
+    (void)fsync(fd);
+    close(fd);
+    sync();
+    return MTD_OK;
+}
+
+int mtd_res_sha256_hex(const char *mtd_path, char out_hex[65]) {
+    int fd = open(mtd_path, O_RDONLY);
+    if (fd < 0) return -1;
+    static uint8_t buf[MTD_BLOCK_SIZE];
+    sha256_ctx_t ctx;
+    sha256_init(&ctx);
+    for (uint32_t off = 0; off < RES_SIZE; off += MTD_BLOCK_SIZE) {
+        if (pread_exact(fd, buf, MTD_BLOCK_SIZE, (off_t)off) < 0) {
+            close(fd);
+            return -1;
+        }
+        sha256_update(&ctx, buf, MTD_BLOCK_SIZE);
+    }
+    close(fd);
+    uint8_t d[32];
+    sha256_final(&ctx, d);
+    for (int i = 0; i < 32; i++) snprintf(out_hex + 2 * i, 3, "%02x", d[i]);
+    return 0;
+}
