@@ -1,0 +1,310 @@
+#!/bin/sh
+# tc002-rootfs: chooses the overlay upper layer of the USB OS root (busybox ash).
+#
+#   tc002-rootfs boot   initramfs, after /mnt/ovl holds the final project layer
+#                       and right before the overlay mount. Prints one line,
+#                       "<upperdir> <workdir>", on stdout; everything else goes
+#                       to the log. Never fails the boot: any problem with the
+#                       persistent layer selects the tmpfs upper for this boot.
+#   tc002-rootfs demote <reason>
+#                       initramfs, when the persistent overlay did not mount:
+#                       records rootfs=safe with that reason for this boot.
+#
+# Modes (TC002DATA tc002/rootfs/mode, written by tc002-provision):
+#   clean (or absent)  tmpfs upper, root changes are lost at reboot (default).
+#   persistent         upper/ and work/ on ext4, so root changes are kept.
+#                      Falls back to tmpfs ("safe") for one boot when the
+#                      previous persistent boot never confirmed (pending), when
+#                      FAT tc002boot/rootfs.safe exists, or when the ext4 layer
+#                      cannot be prepared. Safe mode keeps the changes on disk.
+# FAT tc002boot/rootfs.reset moves upper/ and work/ into trash/ (two renames);
+# tc002-softboot-confirm.sh empties trash/ and deletes pending after a
+# confirmed healthy boot.
+#
+# Project files always win: every upper entry at a path that the project layer
+# provides (a file, a symlink, a whiteout or another type over a directory) is
+# moved to shadowed/<n>/ before the mount, and the opaque flag of an upper
+# directory over a project directory is cleared. Only the newest few shadowed
+# sets are kept; older ones go to trash/.
+#
+# The boot state goes to tc002/rootfs/status ("rootfs=clean|persistent|safe
+# rootfs_reason=<word> rootfs_shadowed=<n>"). The same line is appended to FAT
+# provision/result.txt when a marker was used or the line differs from the
+# previous boot's, so a clean install never writes anything and a repeating
+# state is reported once.
+#
+# Path/command overrides (all optional, used by the host test):
+#   TC002_ROOTFS_DATA     ext4 TC002DATA root           (/mnt/data)
+#   TC002_ROOTFS_BOOT     FAT tc002boot dir, empty=none (/mnt/usb1/tc002boot)
+#   TC002_ROOTFS_PROJECT  project overlay layer         (/mnt/ovl)
+#   TC002_ROOTFS_TMPFS    tmpfs holding upper/ and work/ (/mnt/rw)
+#   TC002_ROOTFS_BB       busybox                       (/bin/busybox)
+#   TC002_ROOTFS_PET      watchdog pet command          (/bin/tc002-ramlog-tool --pet-wdt)
+#   TC002_ROOTFS_OPAQUE   opaque flag clearer           (/bin/tc002-ovl-opaque)
+#   TC002_ROOTFS_LOGDEV   log device                    (/dev/kmsg)
+#   TC002_ROOTFS_KEEP     shadowed sets kept            (3)
+#   TC002_ROOTFS_MAX      project entries examined      (20000)
+
+if [ -n "${KSH_VERSION:-}" ] && [ -x /usr/local/bin/busybox ]; then
+    exec /usr/local/bin/busybox sh "$0" "$@"
+fi
+
+BB="${TC002_ROOTFS_BB:-/bin/busybox}"
+DATA="${TC002_ROOTFS_DATA:-/mnt/data}"
+BOOT="${TC002_ROOTFS_BOOT-/mnt/usb1/tc002boot}"
+PROJECT="${TC002_ROOTFS_PROJECT:-/mnt/ovl}"
+TMPFS="${TC002_ROOTFS_TMPFS:-/mnt/rw}"
+PET="${TC002_ROOTFS_PET-/bin/tc002-ramlog-tool --pet-wdt}"
+OPAQUE="${TC002_ROOTFS_OPAQUE:-/bin/tc002-ovl-opaque}"
+LOGDEV="${TC002_ROOTFS_LOGDEV:-/dev/kmsg}"
+KEEP="${TC002_ROOTFS_KEEP:-3}"
+MAX="${TC002_ROOTFS_MAX:-20000}"
+
+R="$DATA/tc002/rootfs"
+UPPER="$R/upper"
+WORKD="$R/work"
+SHADOW="$R/shadowed"
+TRASH="$R/trash"
+
+log() {
+    { echo "[tc002-rootfs] $*" > "$LOGDEV"; } 2>/dev/null || true
+    echo "[tc002-rootfs] $*" >&2
+}
+
+pet() {
+    [ -n "$PET" ] || return 0
+    $PET >/dev/null 2>&1 || true
+}
+
+# Next free number among the numeric entries <prefix><n> of a directory.
+next_num() { # dir prefix
+    nn_max=0
+    for nn_e in "$1/$2"*; do
+        [ -e "$nn_e" ] || [ -L "$nn_e" ] || continue
+        nn_n="${nn_e##*/}"
+        nn_n="${nn_n#"$2"}"
+        case "$nn_n" in ''|*[!0-9]*) continue ;; esac
+        [ "$nn_n" -gt "$nn_max" ] && nn_max="$nn_n"
+    done
+    echo $((nn_max + 1))
+}
+
+to_trash() { # path name
+    "$BB" mkdir -p "$TRASH" 2>/dev/null || return 1
+    tt_n="$(next_num "$TRASH" "$2.")"
+    "$BB" mv "$1" "$TRASH/$2.$tt_n" 2>/dev/null
+}
+
+do_reset() {
+    dr_ok=0
+    for dr_d in upper work; do
+        [ -e "$R/$dr_d" ] || [ -L "$R/$dr_d" ] || continue
+        to_trash "$R/$dr_d" "$dr_d" || dr_ok=1
+    done
+    [ "$dr_ok" = 0 ] && "$BB" rm -f "$R/pending" 2>/dev/null
+    "$BB" sync
+    return $dr_ok
+}
+
+prepare_dirs() {
+    "$BB" mkdir -p "$UPPER" "$WORKD" 2>/dev/null || return 1
+    [ -d "$UPPER" ] && [ ! -L "$UPPER" ] && [ -d "$WORKD" ] && [ ! -L "$WORKD" ] || return 1
+    "$BB" chmod 0755 "$UPPER" 2>/dev/null || return 1
+    "$BB" rm -f "$R/.probe" 2>/dev/null
+    { echo probe > "$R/.probe"; } 2>/dev/null || return 1
+    "$BB" rm -f "$R/.probe" 2>/dev/null || return 1
+    return 0
+}
+
+# Moves user entries that would hide project paths into shadowed/<n>/.
+# Sets SHADOWED; returns non-zero if an entry could not be moved aside.
+shadow_project() {
+    SHADOWED=0
+    sp_set=
+    sp_count=0
+    sp_list="$R/.project.list"
+    if ! ( cd "$PROJECT" && "$BB" find . -mindepth 1 ) > "$sp_list" 2>/dev/null; then
+        "$BB" rm -f "$sp_list"
+        return 1
+    fi
+    while IFS= read -r sp_rel; do
+        sp_count=$((sp_count + 1))
+        if [ "$sp_count" -gt "$MAX" ]; then
+            log "WARN: more than $MAX project entries; not using the persistent layer"
+            "$BB" rm -f "$sp_list"
+            return 1
+        fi
+        [ $((sp_count % 64)) = 0 ] && pet
+        sp_rel="${sp_rel#./}"
+        sp_u="$UPPER/$sp_rel"
+        [ -e "$sp_u" ] || [ -L "$sp_u" ] || continue
+        sp_p="$PROJECT/$sp_rel"
+        if [ -d "$sp_p" ] && [ ! -L "$sp_p" ] && [ -d "$sp_u" ] && [ ! -L "$sp_u" ]; then
+            "$OPAQUE" clear "$sp_u" 2>/dev/null
+            case $? in
+                0) ;;
+                1) continue ;;
+                *) "$BB" rm -f "$sp_list"; return 1 ;;
+            esac
+            sp_what=opaque
+        else
+            sp_what=moved
+        fi
+        if [ -z "$sp_set" ]; then
+            "$BB" mkdir -p "$SHADOW" 2>/dev/null || { "$BB" rm -f "$sp_list"; return 1; }
+            sp_set="$SHADOW/$(next_num "$SHADOW" "")"
+            "$BB" mkdir -p "$sp_set/root" 2>/dev/null || { "$BB" rm -f "$sp_list"; return 1; }
+        fi
+        if [ "$sp_what" = moved ]; then
+            case "$sp_rel" in */*) "$BB" mkdir -p "$sp_set/root/${sp_rel%/*}" 2>/dev/null ;; esac
+            if ! "$BB" mv "$sp_u" "$sp_set/root/$sp_rel" 2>/dev/null; then
+                log "WARN: could not move /$sp_rel aside"
+                "$BB" rm -f "$sp_list"
+                return 1
+            fi
+        fi
+        echo "$sp_what /$sp_rel" >> "$sp_set/list" 2>/dev/null
+        SHADOWED=$((SHADOWED + 1))
+    done < "$sp_list"
+    "$BB" rm -f "$sp_list"
+    [ "$SHADOWED" -gt 0 ] && log "moved $SHADOWED user entries over project paths to $sp_set"
+    prune_shadowed
+    return 0
+}
+
+prune_shadowed() {
+    [ -d "$SHADOW" ] || return 0
+    ps_sets="$(for ps_e in "$SHADOW"/*; do
+        ps_n="${ps_e##*/}"
+        case "$ps_n" in ''|*[!0-9]*) continue ;; esac
+        echo "$ps_n"
+    done | "$BB" sort -rn)"
+    ps_i=0
+    for ps_n in $ps_sets; do
+        ps_i=$((ps_i + 1))
+        [ "$ps_i" -le "$KEEP" ] && continue
+        to_trash "$SHADOW/$ps_n" shadowed || log "WARN: could not retire shadowed set $ps_n"
+    done
+}
+
+report() { # line
+    [ -n "$BOOT" ] && [ -d "$BOOT/provision" ] || return 0
+    rp_f="$BOOT/provision/result.txt"
+    rp_tmp="$rp_f.tmp.$$"
+    if {
+        [ -f "$rp_f" ] && "$BB" cat "$rp_f" 2>/dev/null
+        echo "$1"
+    } | "$BB" tail -n 20 > "$rp_tmp" 2>/dev/null && "$BB" sync && "$BB" mv -f "$rp_tmp" "$rp_f" 2>/dev/null; then
+        "$BB" sync
+    else
+        "$BB" rm -f "$rp_tmp" 2>/dev/null
+        log "WARN: could not write result.txt"
+    fi
+}
+
+# Records the boot state; reports it on an event or when it differs from the
+# previous boot, so a repeating state costs one result.txt line, not one per boot.
+finish() { # line
+    if [ -d "$R" ]; then
+        printf '%s\n' "$1" > "$R/status.tmp" 2>/dev/null && "$BB" mv -f "$R/status.tmp" "$R/status" 2>/dev/null
+    fi
+    "$BB" sync
+    log "$1"
+    if [ "$event" = 1 ] || { [ "$1" != "$prev_line" ] && { [ -n "$prev_line" ] || [ "$1" != "rootfs=clean rootfs_reason=ok rootfs_shadowed=0" ]; }; }; then
+        report "$1"
+    fi
+}
+
+# init calls this when the selected persistent layer could not be used after
+# all (the overlay mount failed); this boot runs on the tmpfs upper.
+do_demote() { # reason
+    event=0
+    prev_line=
+    [ -f "$R/status" ] && read -r prev_line < "$R/status" 2>/dev/null
+    "$BB" rm -f "$R/pending" 2>/dev/null
+    finish "rootfs=safe rootfs_reason=${1:-overlay_failed} rootfs_shadowed=0"
+}
+
+do_boot() {
+    status=clean
+    reason=ok
+    SHADOWED=0
+    event=0
+    want_reset=0
+    want_safe=0
+    if [ -n "$BOOT" ] && [ -d "$BOOT" ]; then
+        [ -e "$BOOT/rootfs.reset" ] && want_reset=1
+        [ -e "$BOOT/rootfs.safe" ] && want_safe=1
+    fi
+
+    [ -d "$R" ] && "$BB" chmod 0700 "$R" 2>/dev/null
+    mode=clean
+    if [ -f "$R/mode" ]; then
+        read -r mode < "$R/mode" 2>/dev/null
+        case "$mode" in
+            persistent|clean) ;;
+            *) mode=clean; reason=bad_mode ;;
+        esac
+    fi
+    prev_line=
+    [ -f "$R/status" ] && read -r prev_line < "$R/status" 2>/dev/null
+
+    # The marker goes first: a reset that ran but whose marker stayed would
+    # discard every later persistent layer too. A failed reset re-creates it.
+    if [ "$want_reset" = 1 ]; then
+        event=1
+        "$BB" rm -rf "$BOOT/rootfs.reset" 2>/dev/null
+        "$BB" sync
+        if [ -e "$BOOT/rootfs.reset" ] || [ -L "$BOOT/rootfs.reset" ]; then
+            reason=reset_failed
+            log "WARN: rootfs.reset cannot be removed; not resetting"
+        elif [ -d "$R" ]; then
+            if do_reset; then
+                log "reset: upper layer moved to trash"
+            else
+                reason=reset_failed
+                log "WARN: reset incomplete; retrying on the next boot"
+                : > "$BOOT/rootfs.reset" 2>/dev/null
+                "$BB" sync
+            fi
+        fi
+    fi
+    if [ "$want_safe" = 1 ]; then
+        event=1
+        "$BB" rm -rf "$BOOT/rootfs.safe" 2>/dev/null
+    fi
+
+    if [ "$mode" = persistent ]; then
+        if [ "$reason" = reset_failed ]; then
+            status=safe
+        elif [ "$want_safe" = 1 ]; then
+            status=safe; reason=safe_marker
+        elif [ -e "$R/pending" ]; then
+            status=safe; reason=unconfirmed_boot
+        elif [ ! -f "$DATA/.tc002data-ready" ] || ! prepare_dirs; then
+            status=safe; reason=data_unusable
+        elif ! shadow_project; then
+            status=safe; reason=shadow_failed
+        elif ! { echo boot > "$R/pending"; } 2>/dev/null; then
+            status=safe; reason=pending_failed
+        else
+            status=persistent
+        fi
+    elif [ -e "$R/pending" ]; then
+        "$BB" rm -f "$R/pending" 2>/dev/null
+    fi
+
+    finish "rootfs=$status rootfs_reason=$reason rootfs_shadowed=$SHADOWED"
+
+    if [ "$status" = persistent ]; then
+        echo "$UPPER $WORKD"
+    else
+        echo "$TMPFS/upper $TMPFS/work"
+    fi
+}
+
+case "${1:-}" in
+    boot) do_boot ;;
+    demote) do_demote "${2:-}" ;;
+    *) echo "usage: tc002-rootfs boot | demote <reason>" >&2; exit 2 ;;
+esac

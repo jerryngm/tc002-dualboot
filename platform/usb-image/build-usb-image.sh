@@ -90,6 +90,10 @@ zig cc -target arm-linux-musleabihf -static -Os -s -Wall -Wextra \
     -o "${OUT_DIR}/staging/bins/mbr-add-p2"
 
 zig cc -target arm-linux-musleabihf -static -Os -s -Wall -Wextra \
+    "${SCRIPT_DIR}/initramfs/tc002-ovl-opaque.c" \
+    -o "${OUT_DIR}/staging/bins/tc002-ovl-opaque"
+
+zig cc -target arm-linux-musleabihf -static -Os -s -Wall -Wextra \
     "${REPO_ROOT}/scripts/tc002-kernel/tc002_ramlog_tool.c" \
     -o "${OUT_DIR}/staging/bins/tc002-ramlog-tool"
 
@@ -103,7 +107,7 @@ docker run --rm -v "${REPO_ROOT}/host/tc002-tool:/src:ro" -v "${OUT_DIR}/staging
     -v tc002-gomod:/go/pkg/mod -w /src -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=arm -e GOARM=7 -e GOFLAGS=-buildvcs=false \
     "${GO_IMAGE}" go build -trimpath -ldflags "-s -w" -o /outbin/tc002-awup-unpack ./cmd/tc002-awup-unpack
 
-for bin in mbr-add-p2 tc002-ramlog-tool tc002-stage1 tc002-awup-unpack; do
+for bin in mbr-add-p2 tc002-ovl-opaque tc002-ramlog-tool tc002-stage1 tc002-awup-unpack; do
     info="$(file "${OUT_DIR}/staging/bins/${bin}")"
     echo "    ${info}"
     case "$info" in
@@ -207,19 +211,25 @@ docker run --rm \
         cp -a /opt/armv7/mke2fs-libs/. "$WORK/initrd/lib/"
 
         # The provisioner extracts a ustar archive with the initrd busybox tar applet,
-        # reads the Wi-Fi record with od/cmp and checks its SHA-1 with sha1sum.
-        for applet in tar od cmp sha1sum tr head tail unshare mountpoint dd; do
+        # reads the Wi-Fi record with od/cmp and checks its SHA-1 with sha1sum;
+        # tc002-rootfs lists the project layer with find and orders sets with sort.
+        for applet in tar od cmp sha1sum tr head tail unshare mountpoint dd find sort; do
             if ! grep -qx "$applet" /opt/armv7/busybox-applets.txt; then
                 echo "ERROR: initrd busybox lacks the $applet applet" >&2
                 exit 1
             fi
         done
 
+        # Root filesystem mode helper (persistent overlay upper, shadowing, reset)
+        cp /src/initramfs/tc002-rootfs "$WORK/initrd/bin/tc002-rootfs"
+        cp /out/staging/bins/tc002-ovl-opaque "$WORK/initrd/bin/tc002-ovl-opaque"
+        chmod 0755 "$WORK/initrd/bin/tc002-rootfs" "$WORK/initrd/bin/tc002-ovl-opaque"
+
         # Provisioning helper + capability marker read by the host stager
         cp /src/initramfs/tc002-provision "$WORK/initrd/bin/tc002-provision"
         cp /out/staging/bins/tc002-awup-unpack "$WORK/initrd/bin/tc002-awup-unpack"
         chmod 0755 "$WORK/initrd/bin/tc002-provision" "$WORK/initrd/bin/tc002-awup-unpack"
-        printf "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\ntc002-provision/5\n" > "$WORK/initrd/etc/tc002-provision"
+        printf "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\ntc002-provision/5\ntc002-provision/6\n" > "$WORK/initrd/etc/tc002-provision"
         chmod 0644 "$WORK/initrd/etc/tc002-provision"
 
         (

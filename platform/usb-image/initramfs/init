@@ -308,15 +308,64 @@ done
 "$BB" chmod 0600 /mnt/ovl/etc/dropbear/* 2>/dev/null || true
 "$BB" sync
 
+# Root filesystem mode: tc002-rootfs picks the overlay upper layer (tmpfs, or a
+# persistent one on TC002DATA) once /mnt/ovl is final, after consuming the FAT
+# rootfs.reset/rootfs.safe markers and moving user entries off project paths.
+# Any problem keeps the tmpfs upper, so this step never blocks the boot. p1 stays
+# mounted until the overlay is up so a fallback can still be reported.
+OVL_UPPER=/mnt/rw/upper
+OVL_WORK=/mnt/rw/work
+RFS=0
+RFS_BOOT=
+if [ -x /bin/tc002-rootfs ] && \
+   "$BB" awk '{for (i=1; i<=NF; i++) if ($i == "softboot=1") f=1} END {exit !f}' /proc/cmdline 2>/dev/null; then
+    RFS=1
+    if "$BB" mount -t vfat -o rw,noatime "${BOOT_P1}" /mnt/usb1 2>/dev/null; then
+        RFS_BOOT=/mnt/usb1/tc002boot
+    else
+        log "WARN: unable to mount ${BOOT_P1} rw for the root filesystem markers"
+    fi
+    RFS_SEL="$(TC002_ROOTFS_DATA=/mnt/data TC002_ROOTFS_BOOT="$RFS_BOOT" /bin/tc002-rootfs boot)" || \
+        log "WARN: tc002-rootfs boot returned non-zero"
+    set -- $RFS_SEL
+    if [ "$#" = 2 ] && [ "$1" != /mnt/rw/upper ]; then
+        if [ -d "$1" ] && [ -d "$2" ]; then
+            OVL_UPPER="$1"
+            OVL_WORK="$2"
+        else
+            TC002_ROOTFS_DATA=/mnt/data TC002_ROOTFS_BOOT="$RFS_BOOT" /bin/tc002-rootfs demote layer_missing >/dev/null
+        fi
+    fi
+    pet_wdt
+fi
+
 if ! "$BB" mount -t overlay overlay \
-    -o lowerdir=/mnt/ovl:/mnt/mtd2,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work \
+    -o "lowerdir=/mnt/ovl:/mnt/mtd2,upperdir=${OVL_UPPER},workdir=${OVL_WORK}" \
     /mnt/newroot; then
-    fail_boot "OVERLAYFS_MOUNT_FAILED" "unable to mount overlayfs on /mnt/newroot"
+    if [ "$OVL_UPPER" = /mnt/rw/upper ] || ! "$BB" mount -t overlay overlay \
+        -o lowerdir=/mnt/ovl:/mnt/mtd2,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work \
+        /mnt/newroot; then
+        [ -n "$RFS_BOOT" ] && { "$BB" sync; "$BB" umount /mnt/usb1 2>/dev/null; }
+        fail_boot "OVERLAYFS_MOUNT_FAILED" "unable to mount overlayfs on /mnt/newroot"
+    fi
+    log "WARN: persistent root layer did not mount; using the tmpfs upper for this boot"
+    TC002_ROOTFS_DATA=/mnt/data TC002_ROOTFS_BOOT="$RFS_BOOT" /bin/tc002-rootfs demote overlay_mount_failed >/dev/null
+    OVL_UPPER=/mnt/rw/upper
+fi
+if [ "$RFS" = 1 ]; then
+    "$BB" sync
+    if [ -n "$RFS_BOOT" ]; then
+        "$BB" umount /mnt/usb1 2>/dev/null || log "WARN: unable to unmount ${BOOT_P1} after tc002-rootfs"
+    fi
 fi
 
 "$BB" mkdir -p /mnt/newroot/data
 if ! "$BB" mount --move /mnt/data /mnt/newroot/data; then
-    fail_boot "DATA_MOVE_FAILED" "unable to move /mnt/data to /mnt/newroot/data"
+    # The persistent upper layer lives on /mnt/data; a bind still exposes it.
+    if [ "$OVL_UPPER" = /mnt/rw/upper ] || ! "$BB" mount --bind /mnt/data /mnt/newroot/data; then
+        fail_boot "DATA_MOVE_FAILED" "unable to move /mnt/data to /mnt/newroot/data"
+    fi
+    log "WARN: --move of /mnt/data failed with a persistent root; bound it instead"
 fi
 
 pet_wdt

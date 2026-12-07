@@ -282,6 +282,17 @@ if [ -n "$PROV_TOOL" ]; then
         echo "SOFTBOOT_CONFIRM_WARN: tc002-provision commit failed"
 fi
 
+# Root filesystem: this boot is confirmed, so the next one may use the persistent
+# upper layer again; a reset or retired shadowed sets are deleted in the background.
+ROOTFS_DIR=/data/tc002/rootfs
+if [ -d "$ROOTFS_DIR" ]; then
+    "$BB" rm -f "$ROOTFS_DIR/pending" 2>/dev/null || echo "SOFTBOOT_CONFIRM_WARN: could not clear rootfs pending"
+    "$BB" sync
+    if [ -d "$ROOTFS_DIR/trash" ]; then
+        ( "$BB" rm -rf "$ROOTFS_DIR/trash" && "$BB" sync ) </dev/null >/dev/null 2>&1 &
+    fi
+fi
+
 # Report the AWTRIX microphone MCU state for setup and end a fulfilled MCU
 # consent. Facts only; never blocks last=ok.
 if [ -x /usr/local/bin/tc002-mcu-report.sh ]; then

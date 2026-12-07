@@ -80,6 +80,12 @@ target == "ssd_init.sh" {
         print "        /bin/mkdir -p /tmp/log 2>/dev/null || true"
         print "        /usr/local/bin/tc002-softboot-confirm.sh >/tmp/log/softboot-confirm.log 2>&1 &"
         print "    fi"
+        print "    # User startup scripts, after the project services, in name order and in the background."
+        print "    # A failing script is logged and never fails the boot; a root filesystem safe boot skips them."
+        print "    if [ -d /data/etc/rc.local.d ] && ! /usr/local/bin/busybox grep -q '^rootfs=safe ' /data/tc002/rootfs/status 2>/dev/null; then"
+        print "        /bin/mkdir -p /tmp/log 2>/dev/null || true"
+        print "        ( for f in /data/etc/rc.local.d/*; do [ -f \"$f\" ] && [ -x \"$f\" ] || continue; echo \"rc.local.d: start $f\"; \"$f\" </dev/null || echo \"rc.local.d: $f exited $?\"; done ) >/tmp/log/rc.local.d.log 2>&1 &"
+        print "    fi"
         print "fi"
         next
     }

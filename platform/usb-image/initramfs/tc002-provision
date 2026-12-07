@@ -1,5 +1,5 @@
 #!/bin/sh
-# tc002-provision/5 device side (busybox ash, no bash-isms). Also applies /2, /3 and /4 requests.
+# tc002-provision/6 device side (busybox ash, no bash-isms). Also applies /2 to /5 requests.
 #
 #   tc002-provision boot    initramfs, after TC002DATA is verified and mounted.
 #                           Rolls back unconfirmed trials and an unconfirmed app
@@ -20,7 +20,8 @@
 # /data/awtrix-ng/release. Other writes: the optional AWTRIX network/wifi.cred,
 # misc/wifi/wpa_supplicant.conf, the Atomicstack config.json seed and
 # <data>/tc002/ssh/authorized_keys and the AWTRIX MCU consent record
-# (tc002/apps/awtrix-mcu-consent; the launcher acts on it, never this script).
+# (tc002/apps/awtrix-mcu-consent; the launcher acts on it, never this script)
+# and the root filesystem mode (tc002/rootfs/mode; tc002-rootfs acts on it).
 #
 # Path/command overrides (all optional, used by the host test):
 #   TC002_PROV_DATA        data root                (boot: /mnt/data, commit: /data)
@@ -75,6 +76,7 @@ AS_STATE="$APPS/atomicstack-state"
 WPA_CONF="$DATA/misc/wifi/wpa_supplicant.conf"
 WEB_UPDATE_FLAG="$APPS/awtrix-web-update"
 MCU_CONSENT="$APPS/awtrix-mcu-consent"
+ROOTFS_DIR="$DATA/tc002/rootfs"
 INCOMING="$APPS/incoming"
 PROV_DIR=""
 [ -n "$BOOT" ] && PROV_DIR="$BOOT/provision"
@@ -175,13 +177,16 @@ put_file() { # dest ; content on stdin. tmp + sync + rename in the same director
     return 1
 }
 
-# AR_MCU, when set, adds mcu=<state> to the lines of the request being answered.
+# AR_MCU, when set, adds mcu=<state> to the lines of the request being answered;
+# AR_ROOTFS adds rootfs_mode=<clean|persistent|failed> the same way.
 AR_MCU=
+AR_ROOTFS=
 add_result() { # id gen status reason toolbox wifi ssh [unpack_rc]
     ar_rc=""
     [ -n "${8:-}" ] && ar_rc=" unpack_rc=$8"
     ar_mcu=""
     [ -n "$AR_MCU" ] && ar_mcu=" mcu=$AR_MCU"
+    [ -n "$AR_ROOTFS" ] && ar_mcu="$ar_mcu rootfs_mode=$AR_ROOTFS"
     RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5 wifi=$6 ssh=$7${ar_rc}${ar_mcu}${NL}"
 }
 
@@ -360,6 +365,7 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
     R_SSH=keep; R_SSH_FILE=; R_SSH_SHA=; R_SSH_SIZE=
     R_WEBUPD=keep
     R_MCU=keep; R_MCU_FILE=; R_MCU_SHA=; R_MCU_SIZE=
+    R_ROOTFS=keep
     pr_size="$("$BB" wc -c < "$1" 2>/dev/null)" || return 1
     [ "${pr_size:-0}" -gt 0 ] && [ "$pr_size" -le 4096 ] || return 1
     SEEN=
@@ -376,12 +382,13 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
         case "$SEEN" in *" $key "*) return 1 ;; esac
         SEEN="$SEEN $key "
         # Version-specific keys: /2 uses app/app_*, /3 and /4 use apps/default_app/<app>_*;
-        # awtrix_web_update is /4 and later; awtrix_mcu* is /5 only.
+        # awtrix_web_update is /4 and later; awtrix_mcu* is /5 and later; rootfs is /6.
         case "$R_SCHEMA:$key" in
             2:app_tag|2:app_archive|2:app_archive_sha256|2:app_archive_size|2:app_files)
                 key="awtrix_${key#app_}" ;;
-            2:apps|2:default_app|2:awtrix_*|2:atomicstack_*|3:app|3:app_*|4:app|4:app_*|5:app|5:app_*) return 1 ;;
+            2:apps|2:default_app|2:awtrix_*|2:atomicstack_*|3:app|3:app_*|4:app|4:app_*|5:app|5:app_*|6:app|6:app_*) return 1 ;;
             3:awtrix_web_update|3:awtrix_mcu|3:awtrix_mcu_*|4:awtrix_mcu|4:awtrix_mcu_*) return 1 ;;
+            2:rootfs|3:rootfs|4:rootfs|5:rootfs) return 1 ;;
         esac
         case "$key" in
             schema)
@@ -390,6 +397,7 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
                     tc002-provision/3) R_SCHEMA=3 ;;
                     tc002-provision/4) R_SCHEMA=4 ;;
                     tc002-provision/5) R_SCHEMA=5 ;;
+                    tc002-provision/6) R_SCHEMA=6 ;;
                     *) return 1 ;;
                 esac ;;
             id) is_id "$val" || return 1; R_ID="$val" ;;
@@ -418,6 +426,7 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
             awtrix_mcu_file) is_pkg "$val" mcu || return 1; R_MCU_FILE="$val" ;;
             awtrix_mcu_sha256) is_hex "$val" 64 64 || return 1; R_MCU_SHA="$val" ;;
             awtrix_mcu_size) is_digits "$val" && [ "$val" -ge 100 ] && [ "$val" -le 512 ] || return 1; R_MCU_SIZE="$val" ;;
+            rootfs) case "$val" in keep|clean|persistent) R_ROOTFS="$val" ;; *) return 1 ;; esac ;;
             atomicstack_timezone) is_tz "$val" || return 1; R_AS_TZ="$val" ;;
             atomicstack_ntp) is_ipv4 "$val" || return 1; R_AS_NTP="$val" ;;
             toolbox) case "$val" in keep|install) R_TB="$val" ;; *) return 1 ;; esac ;;
@@ -1050,6 +1059,14 @@ apply_mcu_consent() {
     put_file "$MCU_CONSENT" < "$am_f"
 }
 
+# Records the root filesystem mode; tc002-rootfs reads it later in this boot.
+# Switching to clean keeps an existing upper layer on disk, unused.
+apply_rootfs_mode() {
+    "$BB" mkdir -p "$ROOTFS_DIR" 2>/dev/null || return 1
+    "$BB" chmod 0700 "$ROOTFS_DIR" 2>/dev/null || return 1
+    printf '%s\n' "$R_ROOTFS" | put_file "$ROOTFS_DIR/mode"
+}
+
 finish_request() { # rename request, drop named packages
     "$BB" mv -f "$PROV_DIR/request.txt" "$PROV_DIR/request.done" 2>/dev/null || log "WARN: could not rename request"
     drop_packages
@@ -1130,7 +1147,7 @@ step_request() {
             if [ "$sr_tb" = failed ]; then
                 sr_status=failed
                 sr_reason="$TB_REASON"
-            elif [ "$sr_tb" = keep ] && [ "$R_SSH" = keep ] && [ "$R_DEFAULT" = keep ] && [ "$R_WEBUPD" = keep ] && [ "$R_MCU" = keep ]; then
+            elif [ "$sr_tb" = keep ] && [ "$R_SSH" = keep ] && [ "$R_DEFAULT" = keep ] && [ "$R_WEBUPD" = keep ] && [ "$R_MCU" = keep ] && [ "$R_ROOTFS" = keep ]; then
                 sr_status=noop
             fi
         fi
@@ -1159,6 +1176,16 @@ step_request() {
         sr_reason=mcu_failed
     fi
     [ -n "$sr_mcu" ] && log "AWTRIX MCU consent $sr_mcu"
+    sr_rootfs=
+    case "$R_ROOTFS" in
+        clean|persistent)
+            if apply_rootfs_mode; then sr_rootfs="$R_ROOTFS"; else sr_rootfs=failed; fi
+            log "root filesystem mode $sr_rootfs" ;;
+    esac
+    if [ "$sr_rootfs" = failed ] && [ -z "$R_APPS" ] && [ "$sr_tb" != failed ] && [ "$sr_ssh" != failed ] && [ "$sr_mcu" != failed ]; then
+        sr_status=failed
+        sr_reason=rootfs_failed
+    fi
     # The pick goes last and only names something that can boot now (a listed
     # app whose generation failed to stage is not written).
     case "$R_DEFAULT" in
@@ -1174,6 +1201,7 @@ step_request() {
     WORK=""
 
     AR_MCU="$sr_mcu"
+    AR_ROOTFS="$sr_rootfs"
     if [ -n "$sr_lines" ]; then
         while read -r sl_gen sl_status sl_reason sl_rc; do
             [ -n "$sl_gen" ] || continue
@@ -1186,6 +1214,7 @@ SR_EOF
         add_result "$R_ID" - "$sr_status" "$sr_reason" "$sr_tb" "$sr_wifi" "$sr_ssh"
     fi
     AR_MCU=
+    AR_ROOTFS=
     flush_result
     finish_request
     log "request processed"
