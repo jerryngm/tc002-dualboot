@@ -12,7 +12,7 @@ import (
 // rootfsVerifyVolume is replaced in tests to skip OS volume identity checks.
 var rootfsVerifyVolume func(root string) error
 
-// runRootfs implements `tc002-tool rootfs <reset|safe-boot> --usb-volume PATH [--dry-run]`.
+// runRootfs implements `tc002-tool rootfs <reset|safe-boot|resume> --usb-volume PATH [--dry-run]`.
 func runRootfs(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("rootfs", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -20,7 +20,7 @@ func runRootfs(args []string, stdout, stderr io.Writer) int {
 	dryRun := fs.Bool("dry-run", false, "Print the files that would be written and write nothing")
 	// The action comes first; flags after it are still parsed.
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "error: usage: tc002-tool rootfs <reset|safe-boot> --usb-volume PATH [--dry-run]")
+		fmt.Fprintln(stderr, "error: usage: tc002-tool rootfs <reset|safe-boot|resume> --usb-volume PATH [--dry-run]")
 		return 2
 	}
 	action := installer.RootfsAction(args[0])
@@ -32,7 +32,7 @@ func runRootfs(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if _, err := installer.RootfsFiles(action); err != nil {
-		fmt.Fprintf(stderr, "error: unknown rootfs action %q (reset|safe-boot)\n", args[0])
+		fmt.Fprintf(stderr, "error: unknown rootfs action %q (reset|safe-boot|resume)\n", args[0])
 		return 2
 	}
 	if *volume == "" {
@@ -63,6 +63,8 @@ func runRootfs(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "Next: eject the drive and boot the clock from USB. The USB system discards the persistent root filesystem layer on that boot.")
 	case installer.RootfsSafeBoot:
 		fmt.Fprintln(stdout, "Next: eject the drive and boot the clock from USB. It boots once without the persistent layer.")
+	case installer.RootfsResume:
+		fmt.Fprintln(stdout, "Next: eject the drive and boot the clock from USB. The USB system releases the hold on the persistent layer and uses it again on that boot.")
 	}
 	fmt.Fprintln(stdout, "The result appears as a rootfs= line in tc002boot/provision/result.txt.")
 	return 0

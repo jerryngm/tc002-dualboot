@@ -16,6 +16,9 @@ const (
 	RootfsReset RootfsAction = "reset"
 	// RootfsSafeBoot asks the USB OS to boot once without the persistent layer.
 	RootfsSafeBoot RootfsAction = "safe-boot"
+	// RootfsResume releases the hold that a failed persistent boot left, so the
+	// next boot uses the persistent layer again.
+	RootfsResume RootfsAction = "resume"
 )
 
 // RootfsFile is one control file the recovery writes under TC002BOOT.
@@ -36,8 +39,11 @@ func RootfsFiles(action RootfsAction) ([]RootfsFile, error) {
 			{Path: "tc002boot/rootfs.safe", Data: []byte("safe\n")},
 			{Path: "tc002boot/boot.once", Data: []byte{}},
 		}, nil
+	case RootfsResume:
+		// No boot.once: a resume is for a clock that already boots.
+		return []RootfsFile{{Path: "tc002boot/rootfs.resume", Data: []byte("resume\n")}}, nil
 	}
-	return nil, fmt.Errorf("%w: unknown rootfs action %q (reset|safe-boot)", ErrInvalidSelection, action)
+	return nil, fmt.Errorf("%w: unknown rootfs action %q (reset|safe-boot|resume)", ErrInvalidSelection, action)
 }
 
 // RootfsRecovery writes the root filesystem recovery control files to a

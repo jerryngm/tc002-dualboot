@@ -15,6 +15,7 @@ func TestRootfsRecoveryWritesControlFiles(t *testing.T) {
 	}{
 		{RootfsReset, map[string]string{"tc002boot/rootfs.reset": "reset\n"}, []string{"tc002boot/rootfs.safe", "tc002boot/boot.once"}},
 		{RootfsSafeBoot, map[string]string{"tc002boot/rootfs.safe": "safe\n", "tc002boot/boot.once": ""}, []string{"tc002boot/rootfs.reset"}},
+		{RootfsResume, map[string]string{"tc002boot/rootfs.resume": "resume\n"}, []string{"tc002boot/rootfs.reset", "tc002boot/rootfs.safe", "tc002boot/boot.once"}},
 	} {
 		root := supportedMedia(t)
 		paths, err := RootfsRecovery{VolumeRoot: root, Action: tc.action, VerifyVolume: okVolume}.Run()

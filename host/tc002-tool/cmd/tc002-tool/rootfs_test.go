@@ -27,6 +27,8 @@ func TestRootfsCmdRejectsBadArgs(t *testing.T) {
 		{"reset", "extra", "--usb-volume", vol},
 		{"reset", "--usb-volume", vol, "extra"},
 		{"--usb-volume", vol, "reset"},
+		{"resume"},
+		{"resume", "extra", "--usb-volume", vol},
 	} {
 		if rc, _, _ := runRootfsTest(t, args...); rc != 2 {
 			t.Errorf("%v: rc=%d, want 2", args, rc)
@@ -40,6 +42,17 @@ func TestRootfsCmdRejectsBadArgs(t *testing.T) {
 func TestRootfsCmdRefusesOldMedia(t *testing.T) {
 	vol := t.TempDir() // no manifest: the media cannot apply the request
 	rc, _, errs := runRootfsTest(t, "reset", "--usb-volume", vol)
+	if rc != 1 || !strings.Contains(errs, "tc002-usb-boot.img.xz") {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	if _, err := os.Lstat(filepath.Join(vol, "tc002boot")); err == nil {
+		t.Fatal("tc002boot created")
+	}
+}
+
+func TestRootfsCmdResumeRefusesOldMedia(t *testing.T) {
+	vol := t.TempDir()
+	rc, _, errs := runRootfsTest(t, "resume", "--usb-volume", vol)
 	if rc != 1 || !strings.Contains(errs, "tc002-usb-boot.img.xz") {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
