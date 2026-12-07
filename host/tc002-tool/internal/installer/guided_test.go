@@ -186,6 +186,8 @@ func TestSelectionValidationMatrix(t *testing.T) {
 		{"default only stock", Selection{USBDefault: USBDefaultStock}, true},
 		{"default app not installed", Selection{USBDefault: USBDefaultAtomic}, false},
 		{"default other app", Selection{USBApps: []USBAppChoice{aw}, USBDefault: USBDefaultAtomic}, false},
+		{"default already on the drive", Selection{USBDefault: USBDefaultAtomic, InstalledUSBApps: []USBAppChoice{aw, at}}, true},
+		{"default installed elsewhere only", Selection{USBDefault: USBDefaultAtomic, InstalledUSBApps: []USBAppChoice{aw}}, false},
 		{"unknown default", Selection{USBDefault: "nshbox"}, false},
 		{"stock is not installable", Selection{USBApps: []USBAppChoice{USBAppStock}}, false},
 		{"unknown app", Selection{USBApps: []USBAppChoice{"x"}}, false},

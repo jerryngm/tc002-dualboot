@@ -38,6 +38,7 @@ Commands:
   restore-block4  H1 recovery: restore mtd0 block 4 from verified backup
   ramlog-dump     Dump persistent kernel ramlog from Factory Mode
   setup           Choose USB apps, toolbox, Wi-Fi and SSH key; stage them on TC002BOOT (no device access)
+  internal        Experimental: install Atomicstack on internal storage, or restore the stock res (stock mode, ADB)
 
 Common flags (the IP may also be given as a positional argument):
   --host <ip[:port]>   Device address (all commands except switcher-password)
@@ -56,7 +57,9 @@ Per-command flags:
                   --usb-app stock|awtrix|atomicstack (alias), --atomicstack-timezone <zone>,
                   --atomicstack-ntp <ipv4>, --internal-app stock|atomicstack,
                   --toolbox usb|stock|both|neither, --mcu-update, --experimental, --json,
-                  --usb-volume <TC002BOOT root>, --ssh-key <public key file>
+                  --usb-volume <TC002BOOT root>, --ssh-key <public key file>, --ssh-generate-drive-key
+  internal        install --image <res-atomicstack.bin> --stock-backup <mtd3-res.bin> --experimental,
+                  restore --stock-backup <mtd3-res.bin>; both: --no-reboot, --yes
 
 Wi-Fi ADB (:5555) Note:
   Stock factory firmware exposes Wi-Fi ADB on TCP :5555.
@@ -365,6 +368,9 @@ func run(args []string) int {
 
 	case "setup":
 		return runSetup(ctx, rest)
+
+	case "internal":
+		return runInternal(ctx, rest)
 
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown command %q\n\n", cmd)

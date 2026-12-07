@@ -571,6 +571,43 @@ func TestStageKeepsStockAppAndToolboxOnly(t *testing.T) {
 	}
 }
 
+func TestStageDefaultAppAlreadyOnDrive(t *testing.T) {
+	f := newFixture(t)
+	root := supportedMedia(t)
+	sel := Selection{USBDefault: USBDefaultAtomic, InternalApp: InternalAppStock, Toolbox: ToolboxNeither}
+	// Without the clock's app list, the drive is not known to have Atomicstack.
+	if err := f.stager(root, sel).Stage(context.Background()); !errors.Is(err, ErrInvalidSelection) {
+		t.Fatalf("error = %v", err)
+	}
+	state := "schema=1\ncurrent=awtrix\navailable=awtrix,atomicstack,stock\n"
+	if err := os.WriteFile(filepath.Join(root, "tc002boot", "usb.apps"), []byte(state), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.stager(root, sel).Stage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(root, "tc002boot", "provision", "request.txt"))
+	if !strings.Contains(string(raw), "\napps=\ndefault_app=atomicstack\n") || strings.Contains(string(raw), "_archive") {
+		t.Fatalf("request:\n%s", raw)
+	}
+	if len(f.doer.calls) != 0 {
+		t.Fatalf("downloaded %v for an app already on the drive", f.doer.calls)
+	}
+}
+
+func TestParseUSBAppsState(t *testing.T) {
+	got, err := parseUSBAppsState("schema=1\r\ncurrent=awtrix\r\navailable=stock,atomicstack,bogus,awtrix\r\nreverted=atomicstack\r\n")
+	if err != nil || fmt.Sprint(got) != "[awtrix atomicstack]" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if _, err := parseUSBAppsState("schema=2\navailable=awtrix\n"); err == nil {
+		t.Fatal("unknown schema accepted")
+	}
+	if got, err := ReadInstalledUSBApps(t.TempDir()); err != nil || len(got) != 0 {
+		t.Fatalf("missing file: %v, %v", got, err)
+	}
+}
+
 func TestStageRefusesNothingToStage(t *testing.T) {
 	f := newFixture(t)
 	root := supportedMedia(t)

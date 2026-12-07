@@ -339,3 +339,77 @@ func TestGuidedSSHKeyQuestion(t *testing.T) {
 		}
 	}
 }
+
+func TestDriveSSHKeyGenerateSaveAndReuse(t *testing.T) {
+	root := t.TempDir()
+	k, err := PrepareDriveSSHKey(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.Reused() || !k.Public.ClockOnly || k.Public.Type != "ssh-ed25519" {
+		t.Fatalf("new key %+v", k.Public)
+	}
+	if _, err := os.Stat(DriveKeyPath(root)); !os.IsNotExist(err) {
+		t.Fatal("key written before Save")
+	}
+	if err := k.Save(); err != nil {
+		t.Fatal(err)
+	}
+	priv, err := os.ReadFile(DriveKeyPath(root))
+	if err != nil || !strings.HasPrefix(string(priv), "-----BEGIN OPENSSH PRIVATE KEY-----") {
+		t.Fatalf("private key file: %v", err)
+	}
+	signer, err := ssh.ParsePrivateKey(priv)
+	if err != nil || ssh.FingerprintSHA256(signer.PublicKey()) != k.Public.Fingerprint {
+		t.Fatalf("private key does not match public: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "tc002boot", "ssh", "README.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if k.Reused() {
+		t.Fatal("a saved new key must not report reuse")
+	}
+	again, err := PrepareDriveSSHKey(root)
+	if err != nil || !again.Reused() || again.Public.Line != k.Public.Line {
+		t.Fatalf("reuse: %v %+v", err, again)
+	}
+	if err := again.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(DriveKeyPath(root)); string(after) != string(priv) {
+		t.Fatal("existing key overwritten")
+	}
+	if err := os.Remove(DriveKeyPath(root) + ".pub"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareDriveSSHKey(root); err == nil {
+		t.Fatal("half a key pair must be refused")
+	}
+}
+
+func TestSSHKeyQuestionNeverPreselectsClockOnlyKey(t *testing.T) {
+	root := t.TempDir()
+	k, err := PrepareDriveSSHKey(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := SSHKeyQuestion([]SSHPublicKey{k.Public}, Selection{}, true)
+	if q.Default != sshKeyNone || !strings.Contains(q.Options[0].Description, "anyone holding the drive") {
+		t.Fatalf("question %+v", q)
+	}
+}
+
+func TestDriveSSHKeyRefusesMismatchedPair(t *testing.T) {
+	root := t.TempDir()
+	k, _ := PrepareDriveSSHKey(root)
+	if err := k.Save(); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := PrepareDriveSSHKey(t.TempDir())
+	if err := os.WriteFile(DriveKeyPath(root)+".pub", []byte(other.Public.Line+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareDriveSSHKey(root); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("mismatched pair: %v", err)
+	}
+}

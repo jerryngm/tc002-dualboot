@@ -20,22 +20,24 @@ import (
 )
 
 type mockTransport struct {
-	pushed           map[string][]byte
-	pushedPaths      []string
-	commands         []string
-	mtdData          map[string][]byte
-	procMTD          string
-	statusBefore     StatusResult
-	statusAfter      StatusResult
-	planRes          PlanResult
-	rebooted         bool
-	corruptRemoteSHA string // if non-empty, return wrong sha256sum for this path
-	missingSha256sum bool   // simulate stock busybox without sha256sum
-	corruptPullData  bool   // corrupt bytes returned by Pull()
-	installExitCode  int
-	restoreCalled    bool
-	restoreCmd       string
-	ramlogOut        string
+	pushed              map[string][]byte
+	pushedPaths         []string
+	commands            []string
+	mtdData             map[string][]byte
+	procMTD             string
+	statusBefore        StatusResult
+	statusAfter         StatusResult
+	planRes             PlanResult
+	rebooted            bool
+	corruptRemoteSHA    string // if non-empty, return wrong sha256sum for this path
+	missingSha256sum    bool   // simulate stock busybox without sha256sum
+	corruptPullData     bool   // corrupt bytes returned by Pull()
+	installExitCode     int
+	restoreCalled       bool
+	restoreCmd          string
+	ramlogOut           string
+	resWriteFails       bool
+	servicesKeepRunning bool
 }
 
 func newMockTransport() *mockTransport {
@@ -187,6 +189,23 @@ func (m *mockTransport) Shell(_ context.Context, cmd string) (string, int, error
 
 	case strings.HasPrefix(cmd, remoteDualbootPath+" uninstall "):
 		return "UNINSTALL_OK", 0, nil
+
+	case strings.HasPrefix(cmd, "setprop ctl.stop zkdaemon"):
+		if m.servicesKeepRunning {
+			return "zkdaemon=running zkswe=running", 0, nil
+		}
+		return "zkdaemon=stopped zkswe=stopped", 0, nil
+
+	case strings.HasPrefix(cmd, remoteDualbootPath+" write-res "):
+		img, ok := m.pushed[remoteResPath]
+		if !ok || m.resWriteFails {
+			return "ERROR: write failed; res is unchanged\nrc=1", 0, nil
+		}
+		return "RES_WRITE_OK image_sha256=x res_sha256=" + ResDigest(img) + "\nrc=0", 0, nil
+
+	case cmd == "rm -f "+remoteResPath:
+		delete(m.pushed, remoteResPath)
+		return "", 0, nil
 
 	case cmd == remoteDualbootPath+" ramlog-dump":
 		return m.ramlogOut, 0, nil

@@ -33,6 +33,8 @@ type ConfirmKind string
 const (
 	// ConfirmPower asks the user to confirm the TC002 is on stable mains/dock power (C3).
 	ConfirmPower ConfirmKind = "power"
+	// ConfirmResWrite precedes replacing the internal res partition.
+	ConfirmResWrite ConfirmKind = "res_write"
 	// ConfirmUBootEraseWindow asks for explicit C3 acknowledgement before erasing mtd0 block 4.
 	ConfirmUBootEraseWindow ConfirmKind = "uboot_erase_window"
 )

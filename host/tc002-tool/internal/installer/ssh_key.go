@@ -31,6 +31,8 @@ type SSHPublicKey struct {
 	// FromPrivate reports that a private key path was given and its .pub
 	// sibling was used instead.
 	FromPrivate bool `json:"fromPrivate,omitempty"`
+	// ClockOnly marks the clock-only key whose private half is on the drive.
+	ClockOnly bool `json:"clockOnly,omitempty"`
 }
 
 // SSHKeySummary is the public identity of a staged key shown in previews.
@@ -296,12 +298,18 @@ func SSHKeyQuestion(keys []SSHPublicKey, sel Selection, preselect bool) Question
 		if k.Comment != "" {
 			desc += " (" + k.Comment + ")"
 		}
-		q.Options = append(q.Options, Option{Value: k.Path, Label: filepath.Base(k.Path) + " (" + k.TypeLabel() + ")", Description: desc})
+		label := filepath.Base(k.Path) + " (" + k.TypeLabel() + ")"
+		if k.ClockOnly {
+			label = "Clock-only key saved on the USB drive (" + k.TypeLabel() + ")"
+			desc += ". " + DriveKeyWarning
+		}
+		q.Options = append(q.Options, Option{Value: k.Path, Label: label, Description: desc})
 		if sel.SSHKey != "" && k.Line == sel.SSHKey && q.Default == sshKeyNone {
 			q.Default = k.Path
 		}
 	}
-	if sel.SSHKey == "" && preselect && len(keys) > 0 {
+	// The clock-only key is never preselected: it is an explicit opt-in.
+	if sel.SSHKey == "" && preselect && len(keys) > 0 && !keys[0].ClockOnly {
 		q.Default = keys[0].Path
 	}
 	q.Options = append(q.Options, Option{Value: sshKeyNone, Label: "Don't add a key", Description: "No SSH key is written."})

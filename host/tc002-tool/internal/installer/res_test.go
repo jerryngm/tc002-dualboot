@@ -1,0 +1,143 @@
+package installer
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func resFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "res-"+name+".sqsh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// padded makes a partition-sized dump: the filesystem followed by erased flash.
+func padded(b []byte) []byte {
+	return append(append([]byte(nil), b...), bytes.Repeat([]byte{0xFF}, ResSize-len(b))...)
+}
+
+func TestCheckResImage(t *testing.T) {
+	if k, err := CheckResImage(padded(resFixture(t, "stock"))); err != nil || k != ResStock {
+		t.Fatalf("stock: %v %v", k, err)
+	}
+	if k, err := CheckResImage(resFixture(t, "atomic")); err != nil || k != ResAtomicstack {
+		t.Fatalf("atomicstack: %v %v", k, err)
+	}
+	for name, img := range map[string][]byte{
+		"foreign":   resFixture(t, "other"),
+		"not fs":    bytes.Repeat([]byte{0x11}, 4096),
+		"too large": make([]byte, ResSize+1),
+		"empty":     nil,
+	} {
+		if _, err := CheckResImage(img); !errors.Is(err, ErrResImage) {
+			t.Errorf("%s: error = %v", name, err)
+		}
+	}
+}
+
+func TestResDigestMatchesPaddedImage(t *testing.T) {
+	img := resFixture(t, "stock")
+	full := padded(img)
+	if ResDigest(trimErased(full)) != ResDigest(full) || len(trimErased(full)) > len(img) {
+		t.Fatal("digest of the trimmed image must equal the full partition's")
+	}
+}
+
+func resInstaller(mock *mockTransport, confirm ConfirmCallback) *Installer {
+	mock.procMTD = "dev:    size   erasesize  name\nmtd3: 00800000 00010000 \"res\"\n"
+	return New(Config{Addr: "192.168.1.50", LoadAssets: fakeAssetLoader, Confirm: confirm,
+		Dial: func(context.Context, string) (Transport, error) { return mock, nil }})
+}
+
+func TestWriteResHappyPathStopsWatchdogFirst(t *testing.T) {
+	mock := newMockTransport()
+	img := padded(resFixture(t, "atomic"))
+	res, err := resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true, Reboot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Kind != ResAtomicstack || res.ResSHA256 != ResDigest(img) {
+		t.Fatalf("result %+v", res)
+	}
+	stop, write := -1, -1
+	for i, c := range mock.commands {
+		if strings.HasPrefix(c, "setprop ctl.stop zkdaemon; setprop ctl.stop zkswe") {
+			stop = i
+		}
+		if strings.Contains(c, " write-res ") {
+			write = i
+		}
+	}
+	if stop < 0 || write < stop {
+		t.Fatalf("the watchdog and UI must stop before the write: %v", mock.commands)
+	}
+	if len(mock.pushed[remoteResPath]) != 0 && !mock.rebooted {
+		t.Fatal("staged image not removed")
+	}
+	if !mock.rebooted {
+		t.Fatal("no reboot")
+	}
+}
+
+func TestWriteResRefusals(t *testing.T) {
+	img := padded(resFixture(t, "stock"))
+
+	// Declined consent: no device access at all.
+	mock := newMockTransport()
+	_, err := resInstaller(mock, func(ConfirmRequest) (bool, error) { return false, nil }).
+		WriteRes(context.Background(), WriteResOptions{Image: img})
+	if !errors.Is(err, ErrConfirmationDeclined) || len(mock.commands) != 0 {
+		t.Fatalf("declined: %v, commands %v", err, mock.commands)
+	}
+
+	// Softboot (USB mode): refused before staging the image.
+	mock = newMockTransport()
+	mock.statusBefore.Softboot = true
+	_, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true})
+	if !errors.Is(err, ErrSoftbootActive) || mock.pushed[remoteResPath] != nil {
+		t.Fatalf("softboot: %v", err)
+	}
+
+	// Unexpected partition layout.
+	mock = newMockTransport()
+	inst := resInstaller(mock, nil)
+	mock.procMTD = "mtd3: 00400000 00010000 \"res\"\n"
+	if _, err = inst.WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true}); !errors.Is(err, ErrUnsupportedState) {
+		t.Fatalf("layout: %v", err)
+	}
+
+	// A failed write reports res unchanged and restarts the clock cleanly.
+	mock = newMockTransport()
+	mock.resWriteFails = true
+	_, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true, Reboot: false})
+	if err == nil || !strings.Contains(err.Error(), "unchanged") || !mock.rebooted {
+		t.Fatalf("failed write: %v rebooted=%v", err, mock.rebooted)
+	}
+
+	// Services that do not stop: nothing is written, the clock restarts.
+	mock = newMockTransport()
+	mock.servicesKeepRunning = true
+	_, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true})
+	for _, c := range mock.commands {
+		if strings.Contains(c, " write-res ") {
+			t.Fatal("wrote while the stock UI was still running")
+		}
+	}
+	if err == nil || !mock.rebooted {
+		t.Fatalf("services running: %v rebooted=%v", err, mock.rebooted)
+	}
+
+	// A foreign image never reaches the device.
+	mock = newMockTransport()
+	if _, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: resFixture(t, "other"), Accept: true}); !errors.Is(err, ErrResImage) || len(mock.commands) != 0 {
+		t.Fatalf("foreign: %v", err)
+	}
+}

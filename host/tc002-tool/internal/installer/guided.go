@@ -65,11 +65,14 @@ type Selection struct {
 	// USBApps are installed on the drive now, each as a new trial generation.
 	// Empty keeps the drive's apps unchanged.
 	USBApps []USBAppChoice `json:"usbApps"`
-	// USBDefault is the app the USB boot starts; it must be keep, stock or
-	// one of USBApps.
-	USBDefault  USBDefaultChoice  `json:"usbDefault"`
-	InternalApp InternalAppChoice `json:"internalApp"`
-	Toolbox     ToolboxTarget     `json:"toolbox"`
+	// USBDefault is the app the USB boot starts; it must be keep, stock, one
+	// of USBApps or one of InstalledUSBApps.
+	USBDefault USBDefaultChoice `json:"usbDefault"`
+	// InstalledUSBApps are the apps the drive already has, as the clock last
+	// reported them in tc002boot/usb.apps. Read from the drive; never a flag.
+	InstalledUSBApps []USBAppChoice    `json:"installedUsbApps,omitempty"`
+	InternalApp      InternalAppChoice `json:"internalApp"`
+	Toolbox          ToolboxTarget     `json:"toolbox"`
 	// MCUUpdate opts into the persistent shared microphone MCU update. Only an
 	// explicit, separate choice sets it; hook consent never implies it.
 	MCUUpdate    bool `json:"mcuUpdate"`
@@ -97,6 +100,15 @@ func DefaultGuidedSelection() Selection {
 // HasUSBApp reports whether app is installed on the drive by this selection.
 func (s Selection) HasUSBApp(app USBAppChoice) bool {
 	for _, a := range s.USBApps {
+		if a == app {
+			return true
+		}
+	}
+	return false
+}
+
+func (s Selection) hasInstalledUSBApp(app USBAppChoice) bool {
+	for _, a := range s.InstalledUSBApps {
 		if a == app {
 			return true
 		}
@@ -193,8 +205,8 @@ func (s Selection) validate() error {
 	switch s.USBDefault {
 	case USBDefaultKeep, USBDefaultStock:
 	case USBDefaultAwtrix, USBDefaultAtomic:
-		if !s.HasUSBApp(USBAppChoice(s.USBDefault)) {
-			return fmt.Errorf("the default USB app %q must also be installed (add it to the USB apps, or use keep or stock)", s.USBDefault)
+		if !s.HasUSBApp(USBAppChoice(s.USBDefault)) && !s.hasInstalledUSBApp(USBAppChoice(s.USBDefault)) {
+			return fmt.Errorf("the default USB app %q is not on the drive and not being installed (add it to the USB apps, or use keep or stock)", s.USBDefault)
 		}
 	default:
 		return fmt.Errorf("unknown default USB app %q (keep|stock|awtrix|atomicstack)", s.USBDefault)
@@ -470,6 +482,9 @@ func usbBootText(sel Selection, tags map[USBAppChoice]string) string {
 		return "Ulanzi UI from the USB root" + switcher
 	default:
 		app := USBAppChoice(sel.USBDefault)
+		if !sel.HasUSBApp(app) {
+			return USBAppName(app) + " (already on the drive)" + switcher
+		}
 		return label(app) + " (the previous app returns if the first boot is unhealthy)" + switcher
 	}
 }

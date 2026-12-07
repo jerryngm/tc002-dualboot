@@ -103,6 +103,20 @@ func GuidedQuestion(id QuestionID, sel Selection) Question {
 				{Value: usbAppsNone, Label: "None", Description: "Keep what is on the drive."},
 			}}
 	case QuestionUSBDefault:
+		if len(sel.USBApps) == 0 {
+			// Nothing new is installed: choose among the drive's apps, or keep.
+			def := string(sel.USBDefault)
+			if def == "" {
+				def = string(USBDefaultKeep)
+			}
+			opts := []Option{{Value: string(USBDefaultKeep), Label: "Keep the current choice"}}
+			for _, a := range sel.InstalledUSBApps {
+				opts = append(opts, Option{Value: string(a), Label: USBAppName(a), Description: "Already on the drive."})
+			}
+			return Question{ID: id, Title: "Which installed app should start when the clock boots from USB?",
+				Help:    "The other apps can be started from the boot switcher at " + SwitcherURL + ".",
+				Default: def, Options: opts}
+		}
 		def := string(sel.USBDefault)
 		if def != string(USBDefaultAtomic) {
 			def = string(USBDefaultAwtrix)
@@ -341,6 +355,9 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 func skippedQuestion(id QuestionID, sel Selection) bool {
 	switch id {
 	case QuestionUSBDefault:
+		if len(sel.USBApps) == 0 {
+			return len(sel.InstalledUSBApps) < 2
+		}
 		return len(sel.USBApps) < 2
 	case QuestionTimezone:
 		return !sel.HasUSBApp(USBAppAtomic)

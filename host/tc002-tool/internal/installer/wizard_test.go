@@ -269,3 +269,22 @@ func TestGuidedResolveFailureClassified(t *testing.T) {
 		t.Fatal("want error")
 	}
 }
+
+func TestGuidedNoneAsksWhichInstalledAppStarts(t *testing.T) {
+	base := DefaultGuidedSelection()
+	base.InstalledUSBApps = []USBAppChoice{USBAppAwtrix, USBAppAtomic}
+	p := &scripted{answers: []any{"none", "atomicstack", "stock", "neither", "yes"}}
+	sel, prev, err := RunGuided(context.Background(), p, base, newFake(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sel.USBDefault != USBDefaultAtomic || len(sel.USBApps) != 0 {
+		t.Fatalf("sel %+v", sel)
+	}
+	if !strings.HasPrefix(prev.USBBoot, "Atomicstack (already on the drive)") {
+		t.Fatalf("usb boot %q", prev.USBBoot)
+	}
+	if q := p.asked[1]; q.ID != QuestionUSBDefault || len(q.Options) != 3 || q.Default != string(USBDefaultKeep) {
+		t.Fatalf("default question %+v", q)
+	}
+}

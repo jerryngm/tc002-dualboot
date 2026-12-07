@@ -87,6 +87,11 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 		return err
 	}
 	sel := s.Preview.Selection.Normalize()
+	// The drive itself decides which apps are already installed.
+	// An unreadable list only matters when the default relies on it: Validate
+	// then refuses that default. The device also refuses a default it lacks.
+	installed, _ := ReadInstalledUSBApps(s.VolumeRoot)
+	sel.InstalledUSBApps = installed
 	if err := sel.Validate(); err != nil {
 		return err
 	}

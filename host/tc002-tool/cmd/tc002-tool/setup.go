@@ -65,6 +65,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	wifiPwFile := fs.String("wifi-password-file", "", "Read the Wi-Fi password from the first line of this file (unattended use)")
 	wifiOpen := fs.Bool("wifi-open", false, "The Wi-Fi network is open (no password)")
 	sshKey := fs.String("ssh-key", "", "Add this SSH public key (e.g. ~/.ssh/id_ed25519.pub) to the USB system's root login")
+	driveKey := fs.Bool("ssh-generate-drive-key", false, "Create a clock-only SSH key, save it in tc002boot/ssh on the drive and add it to the root login (an existing one is reused). Anyone with the drive can log in as root")
 	nonInteractive := fs.Bool("non-interactive", false, "Never prompt; use flags and defaults")
 	usbVolume := fs.String("usb-volume", "", "Mounted TC002BOOT drive to stage packages on (required unless --dry-run)")
 	debugLog := fs.String("debug-log", "", "Write a sanitized JSON Lines debug log to this new file")
@@ -90,7 +91,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	selectionFlags := explicit["usb-app"] || explicit["usb-apps"] || explicit["usb-default"] ||
 		explicit["atomicstack-timezone"] || explicit["atomicstack-ntp"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"] ||
 		explicit["wifi-ssid"] || explicit["wifi-replace"] || explicit["wifi-password-file"] || explicit["wifi-open"] ||
-		explicit["ssh-key"]
+		explicit["ssh-key"] || explicit["ssh-generate-drive-key"]
 	guided := !*nonInteractive && !selectionFlags && !*asJSON && setupIsTerminal()
 	mode := "unattended"
 	if guided {
@@ -128,7 +129,30 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 	defer func() { sel.WifiPassword.Zero() }()
 	var sshKeys []installer.SSHPublicKey
-	if explicit["ssh-key"] {
+	var drive *installer.DriveSSHKey
+	if *driveKey || (guided && *usbVolume != "") {
+		if *usbVolume == "" {
+			fmt.Fprintln(stderr, "error: --ssh-generate-drive-key needs --usb-volume (the key is saved on the drive)")
+			_ = rec.Close()
+			return 2
+		}
+		if explicit["ssh-key"] {
+			fmt.Fprintln(stderr, "error: --ssh-key and --ssh-generate-drive-key cannot be combined")
+			_ = rec.Close()
+			return 2
+		}
+		d, err := installer.PrepareDriveSSHKey(*usbVolume)
+		if err != nil && *driveKey {
+			fmt.Fprintf(stderr, "error: --ssh-generate-drive-key: %v\n", err)
+			_ = rec.Close()
+			return 2
+		}
+		drive = d // guided: offered as a choice only when it could be prepared
+	}
+	if *driveKey {
+		sel.SSHKey, sshKeys = drive.Public.Line, []installer.SSHPublicKey{drive.Public}
+		fmt.Fprintln(stderr, "Warning: "+installer.DriveKeyWarning)
+	} else if explicit["ssh-key"] {
 		k, err := installer.LoadSSHPublicKey(*sshKey)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: --ssh-key: %v\n", err)
@@ -143,10 +167,21 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		if home, err := setupHomeDir(); err == nil {
 			sshKeys, _ = installer.FindSSHPublicKeys(home)
 		}
+		if drive != nil {
+			sshKeys = append(sshKeys, drive.Public)
+		}
+	}
+	// A default app that is already on the drive needs the drive's app list.
+	if *usbVolume != "" {
+		if installed, err := installer.ReadInstalledUSBApps(*usbVolume); err != nil {
+			fmt.Fprintf(stderr, "warning: %v; only apps installed in this run can be the default\n", err)
+		} else {
+			sel.InstalledUSBApps = installed
+		}
 	}
 	rc := runSetupFlow(ctx, rec, setupFlow{
 		guided: guided, dryRun: *dryRun, volume: *usbVolume, asJSON: *asJSON, read: read, stdout: stdout, stderr: stderr,
-		sel: sel, sshKeys: sshKeys, timezone: setupHostTimezone(),
+		sel: sel, sshKeys: sshKeys, driveKey: drive, timezone: setupHostTimezone(),
 	})
 
 	if err := rec.Close(); err != nil {
@@ -168,6 +203,9 @@ type setupFlow struct {
 	// sshKeys are the keys offered in guided mode, or the --ssh-key key; they
 	// map a selected key back to its private key for the next-step hint.
 	sshKeys []installer.SSHPublicKey
+	// driveKey is the clock-only key offered or chosen; it is saved on the
+	// drive only when the selection uses it and staging goes ahead.
+	driveKey *installer.DriveSSHKey
 	// timezone is the suggested Atomicstack time zone in guided mode.
 	timezone string
 }
@@ -226,7 +264,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 	defer func() { sel.WifiPassword.Zero() }()
 	if f.guided {
 		end := rec.Step("setup", "host", "guided")
-		sel, p, err = installer.RunGuidedWith(ctx, &cliPrompter{in: f.read, out: f.stderr}, withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), loggingResolver{setupResolver, rec}, time.Now,
+		sel, p, err = installer.RunGuidedWith(ctx, &cliPrompter{in: f.read, out: f.stderr}, withInstalled(withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), f.sel.InstalledUSBApps), loggingResolver{setupResolver, rec}, time.Now,
 			installer.GuidedOptions{OfferSSHKey: true, SSHKeys: f.sshKeys, PreselectSSHKey: true, Timezone: f.timezone})
 		end(err)
 	} else {
@@ -303,6 +341,21 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 
 // stageToVolume writes the verified packages and the provisioning request.
 func stageToVolume(ctx context.Context, rec *runlog.Recorder, f setupFlow, p *installer.SetupPreview) int {
+	if f.driveKey != nil && p.Selection.SSHKey == f.driveKey.Public.Line {
+		end := rec.Step("sshkey", "usb", "drive-key")
+		err := f.driveKey.Save()
+		end(err)
+		if err != nil {
+			fmt.Fprintf(f.stderr, "error: clock-only SSH key: %v\n", err)
+			return 1
+		}
+		verb := "Created"
+		if f.driveKey.Reused() {
+			verb = "Reusing"
+		}
+		fmt.Fprintf(f.stderr, "%s the clock-only SSH key %s (%s %s). %s\n", verb,
+			installer.DriveKeyPath(f.volume), f.driveKey.Public.TypeLabel(), f.driveKey.Public.Fingerprint, installer.DriveKeyWarning)
+	}
 	st := &installer.USBStager{
 		VolumeRoot: f.volume, ToolVersion: toolVersion, Preview: p,
 		Client: setupStageClient, VerifyVolume: setupVerifyVolume,
@@ -393,6 +446,11 @@ func usbAppsValue(apps []installer.USBAppChoice) string {
 		parts[i] = string(a)
 	}
 	return strings.Join(parts, "+")
+}
+
+func withInstalled(s installer.Selection, apps []installer.USBAppChoice) installer.Selection {
+	s.InstalledUSBApps = apps
+	return s
 }
 
 func withExperimental(s installer.Selection, on bool) installer.Selection {
