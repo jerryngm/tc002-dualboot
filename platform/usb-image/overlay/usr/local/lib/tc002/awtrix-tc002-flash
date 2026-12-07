@@ -1,0 +1,119 @@
+#!/usr/local/bin/busybox sh
+# Stand-in for AWTRIX NG's flash helper on the USB drive. The AWTRIX daemon
+# copies it to /tmp/awtrix-update and execs it after a verified web upload:
+#   write-slot <pkg> --offset N --length N --sha256 HEX --release NAME
+#              --counter N --mount PATH --result PATH --reboot
+# Instead of writing the internal res partition, it checks the release image
+# and stages it on ext4 TC002DATA (<apps>/incoming/). tc002-provision unpacks
+# it at the next boot as a new AWTRIX trial generation. It never opens an MTD
+# device. It reboots in every outcome: the daemon has already stopped every
+# service before exec'ing it.
+#
+# Overrides (host test only): TC002_AWUP_APPS, TC002_AWUP_PKGDIR,
+# TC002_AWUP_BB, TC002_AWUP_REBOOT.
+BB="${TC002_AWUP_BB:-/usr/local/bin/busybox}"
+APPS="${TC002_AWUP_APPS:-/data/tc002/apps}"
+PKGDIR="${TC002_AWUP_PKGDIR:-/tmp/awtrix-update}"
+REBOOT_CMD="${TC002_AWUP_REBOOT:-/bin/reboot}"
+MAX_LEN=16777216
+
+RESULT=
+REBOOT=0
+PART="$APPS/incoming.partial"
+
+log() { { echo "awtrix-tc002-flash: $*" > /dev/kmsg; } 2>/dev/null || true; echo "awtrix-tc002-flash: $*" >&2; }
+
+finish() { # line
+    if [ -n "$RESULT" ]; then
+        ( umask 077; printf '%s\n' "$1" > "$RESULT.tmp" ) 2>/dev/null \
+            && "$BB" mv -f "$RESULT.tmp" "$RESULT" 2>/dev/null || "$BB" rm -f "$RESULT.tmp" 2>/dev/null
+    fi
+    log "$1"
+    "$BB" sync
+    if [ "$REBOOT" = 1 ]; then
+        $REBOOT_CMD
+        "$BB" sleep 5
+        "$BB" reboot -f
+    fi
+    case "$1" in done:*) exit 0 ;; esac
+    exit 1
+}
+
+fail() { # stage error
+    "$BB" rm -rf "$PART" 2>/dev/null
+    finish "$1: $2"
+}
+
+is_digits() { case "$1" in ''|*[!0123456789]*) return 1 ;; esac; [ "${#1}" -le 19 ]; }
+
+[ "${1:-}" = write-slot ] || { echo "usage: awtrix-tc002-flash write-slot <pkg> --offset N --length N --sha256 HEX --release NAME --counter N --mount PATH --result PATH [--reboot]" >&2; exit 2; }
+shift
+PKG="${1:-}"
+[ $# -gt 0 ] && shift
+OFFSET=; LENGTH=; SHA=; RELEASE=; COUNTER=; MOUNT=; SEEN=" "; ARGERR=
+while [ $# -gt 0 ]; do
+    opt="$1"; shift
+    case "$SEEN" in *" $opt "*) ARGERR="duplicate option"; break ;; esac
+    SEEN="$SEEN$opt "
+    case "$opt" in
+        --reboot) REBOOT=1; continue ;;
+        --offset|--length|--sha256|--release|--counter|--mount|--result) ;;
+        *) ARGERR="unknown option"; break ;;
+    esac
+    [ $# -gt 0 ] || { ARGERR="missing value"; break; }
+    val="$1"; shift
+    case "$opt" in
+        --offset) OFFSET="$val" ;;
+        --length) LENGTH="$val" ;;
+        --sha256) SHA="$val" ;;
+        --release) RELEASE="$val" ;;
+        --counter) COUNTER="$val" ;;
+        --mount) MOUNT="$val" ;;
+        --result) RESULT="$val" ;;
+    esac
+done
+# The result file is written only where AWTRIX keeps its state.
+case "$RESULT" in /data/*|"$APPS"/*) ;; *) RESULT= ;; esac
+case "$RESULT" in *..*) RESULT= ;; esac
+[ -z "$ARGERR" ] || fail args "$ARGERR"
+
+is_digits "$OFFSET" && is_digits "$LENGTH" && is_digits "$COUNTER" || fail args "offset, length and counter must be decimal"
+[ "$LENGTH" -ge 1 ] && [ "$LENGTH" -le "$MAX_LEN" ] || fail args "length out of range"
+[ "$COUNTER" -ge 1 ] || fail args "counter must be positive"
+[ "${#SHA}" -eq 64 ] && case "$SHA" in *[!0123456789abcdef]*) false ;; esac || fail args "sha256 must be 64 lowercase hex"
+case "$RELEASE" in
+    ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*|*.partial) fail args "invalid release name" ;;
+esac
+[ "${#RELEASE}" -le 64 ] || fail args "invalid release name"
+
+case "$PKG" in "$PKGDIR"/*) ;; *) fail source "package outside the update directory" ;; esac
+case "$PKG" in *..*) fail source "package outside the update directory" ;; esac
+[ -f "$PKG" ] && [ ! -L "$PKG" ] || fail source "package is not a regular file"
+PKG_SIZE="$("$BB" stat -c %s "$PKG" 2>/dev/null)" || fail source "cannot stat package"
+[ "$OFFSET" -le "$PKG_SIZE" ] && [ $((PKG_SIZE - OFFSET)) -ge "$LENGTH" ] || fail source "package does not hold the image"
+
+range() { "$BB" dd if="$PKG" iflag=skip_bytes,count_bytes skip="$OFFSET" count="$LENGTH" bs=65536 2>/dev/null; }
+
+MAGIC="$("$BB" dd if="$PKG" iflag=skip_bytes,count_bytes skip="$OFFSET" count=4 bs=4 2>/dev/null)"
+[ "$MAGIC" = hsqs ] || fail verify "the image is not SquashFS"
+GOT="$(range | "$BB" sha256sum)"
+[ "${GOT%% *}" = "$SHA" ] || fail verify "image sha256 mismatch"
+
+"$BB" mkdir -p "$APPS" 2>/dev/null || fail write "cannot create the staging directory"
+FREE_KB="$("$BB" df -P -k "$APPS" 2>/dev/null | "$BB" awk 'NR == 2 { print $4 }')"
+is_digits "$FREE_KB" || FREE_KB=0
+[ "$FREE_KB" -ge $(( (3 * LENGTH + 8388608) / 1024 )) ] || fail space "not enough free space on TC002DATA"
+
+"$BB" rm -rf "$PART"
+"$BB" mkdir -p "$PART" && "$BB" chmod 700 "$PART" || fail write "cannot create the staging directory"
+range > "$PART/payload.img" || fail write "cannot copy the image"
+GOT="$("$BB" sha256sum "$PART/payload.img" 2>/dev/null)"
+[ "${GOT%% *}" = "$SHA" ] || fail write "staged image differs"
+ID="$("$BB" od -An -N8 -tx1 /dev/urandom 2>/dev/null | "$BB" tr -d ' \n')"
+[ "${#ID}" -eq 16 ] || fail write "cannot generate an id"
+printf 'id=%s\nrelease=%s\ncounter=%s\nsha256=%s\nsize=%s\n' "$ID" "$RELEASE" "$COUNTER" "$SHA" "$LENGTH" > "$PART/request" \
+    || fail write "cannot write the request"
+"$BB" sync
+"$BB" rm -rf "$APPS/incoming" && "$BB" mv "$PART" "$APPS/incoming" || fail write "cannot publish the request"
+"$BB" sync
+finish "done: $RELEASE"

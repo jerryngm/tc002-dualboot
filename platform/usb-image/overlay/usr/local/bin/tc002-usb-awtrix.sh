@@ -6,7 +6,9 @@
 #
 # Path overrides (host test only): TC002_LAUNCH_BOOT_ACTIVE, TC002_LAUNCH_MOUNTS,
 # TC002_LAUNCH_SYS_INPUT, TC002_LAUNCH_DEV_INPUT, TC002_LAUNCH_ZKGUI,
-# TC002_LAUNCH_RUNDIR, TC002_LAUNCH_BB.
+# TC002_LAUNCH_RUNDIR, TC002_LAUNCH_BB, TC002_LAUNCH_WEBUPDATE,
+# TC002_LAUNCH_AWUP_HELPER, TC002_LAUNCH_AWUP_DIR, TC002_LAUNCH_RELMNT,
+# TC002_LAUNCH_DEVMTD, TC002_LAUNCH_PROCMTD.
 # The running USB system's /bin/sh is mksh, which lacks printf and expands
 # some patterns differently; always run under BusyBox ash, as in the tests.
 # mksh sets KSH_VERSION; BusyBox ash does not, so this cannot loop.
@@ -14,7 +16,7 @@ if [ -n "${KSH_VERSION:-}" ] && [ -x /usr/local/bin/busybox ]; then
     exec /usr/local/bin/busybox sh "$0" "$@"
 fi
 REL_SRC="/data/awtrix-ng/release"
-REL_MNT="/tmp/awtrix-release"
+REL_MNT="${TC002_LAUNCH_RELMNT:-/tmp/awtrix-release}"
 BOOT_ACTIVE="${TC002_LAUNCH_BOOT_ACTIVE:-/data/tc002/apps/boot-active}"
 MOUNTS="${TC002_LAUNCH_MOUNTS:-/proc/mounts}"
 SYS_INPUT="${TC002_LAUNCH_SYS_INPUT:-/sys/class/input}"
@@ -22,6 +24,11 @@ DEV_INPUT="${TC002_LAUNCH_DEV_INPUT:-/dev/input}"
 ZKGUI="${TC002_LAUNCH_ZKGUI:-/bin/zkgui}"
 RUN_DIR="${TC002_LAUNCH_RUNDIR:-/tmp/tc002}"
 BB="${TC002_LAUNCH_BB:-/usr/local/bin/busybox}"
+WEB_UPDATE_FLAG="${TC002_LAUNCH_WEBUPDATE:-/data/tc002/apps/awtrix-web-update}"
+AWUP_HELPER="${TC002_LAUNCH_AWUP_HELPER:-/usr/local/lib/tc002/awtrix-tc002-flash}"
+AWUP_DIR="${TC002_LAUNCH_AWUP_DIR:-/tmp/tc002-awup}"
+DEV_MTD="${TC002_LAUNCH_DEVMTD:-/dev/mtd}"
+PROC_MTD="${TC002_LAUNCH_PROCMTD:-/proc/mtd}"
 
 otg_role_protected() {
     "$BB" grep -q ' /sys/devices/soc0/soc/soc:usbotg/otg_role ' "$MOUNTS" 2>/dev/null
@@ -127,8 +134,50 @@ if [ -r "$BOOT_ACTIVE" ]; then
     esac
 fi
 
+# AWTRIX web update on the USB drive. AWTRIX offers it only when /proc/mtd
+# names a "res" partition whose head is SquashFS with room for a release slot
+# and <root>/bin/awtrix-tc002-flash exists. In a private mount namespace seen
+# only by the daemon and its children, this shows it a synthetic res
+# partition, hides the real MTD devices behind an empty tmpfs, and lays the
+# stand-in helper (which stages the release on ext4, never on flash) over the
+# generation. Any failure falls back to the plain read-only bind, where AWTRIX
+# keeps web update off.
+web_update_wanted() {
+    [ "$BA_APP" = awtrix ] && [ -n "$BA_GEN" ] && [ "$BA_GEN" != legacy ] || return 1
+    [ -x "$AWUP_HELPER" ] || return 1
+    wu_v=""
+    [ -r "$WEB_UPDATE_FLAG" ] && IFS= read -r wu_v < "$WEB_UPDATE_FLAG"
+    [ "$wu_v" = on ]
+}
+
+# Inside the namespace: fake slot, then the release root with the helper on top.
+web_update_mounts() {
+    "$BB" mount -t tmpfs -o mode=755,size=64k tmpfs "$DEV_MTD" || return 1
+    # 96-byte SquashFS superblock head: magic "hsqs", bytes_used=96 at offset 40.
+    { printf 'hsqs'; "$BB" head -c 36 /dev/zero; printf '\140'; "$BB" head -c 55 /dev/zero; } > "$DEV_MTD/mtd9ro" || return 1
+    "$BB" mkdir -p "$AWUP_DIR/shim/bin" || return 1
+    printf 'mtd9: 01000000 00010000 "res"\n' > "$AWUP_DIR/mtd" || return 1
+    "$BB" mount --bind "$AWUP_DIR/mtd" "$PROC_MTD" || return 1
+    "$BB" cp "$AWUP_HELPER" "$AWUP_DIR/shim/bin/awtrix-tc002-flash" && "$BB" chmod 755 "$AWUP_DIR/shim/bin/awtrix-tc002-flash" || return 1
+    /bin/mkdir -p "${REL_MNT}" 2>/dev/null || true
+    "$BB" mount -t overlay overlay -o "lowerdir=$AWUP_DIR/shim:${REL_SRC}" "${REL_MNT}"
+}
+
+if [ -x "${REL_SRC}/bin/awtrix-tc002d" ] && [ -z "${TC002_LAUNCH_NS:-}" ] && web_update_wanted; then
+    TC002_LAUNCH_NS=1 exec "$BB" unshare -m --propagation private "$BB" sh "$0" "$@"
+fi
+
 if [ -x "${REL_SRC}/bin/awtrix-tc002d" ]; then
     /bin/mkdir -p "${REL_MNT}" 2>/dev/null || true
+    if [ "${TC002_LAUNCH_NS:-}" = 1 ]; then
+        if web_update_mounts; then
+            echo "tc002-usb-launcher: awtrix web update staged to the USB drive" > /dev/kmsg 2>/dev/null || true
+        else
+            echo "tc002-usb-launcher: web update setup failed; continuing without it" > /dev/kmsg 2>/dev/null || true
+            "$BB" mountpoint -q "$PROC_MTD" 2>/dev/null && "$BB" umount "$PROC_MTD"
+            "$BB" mountpoint -q "$DEV_MTD" 2>/dev/null && "$BB" umount "$DEV_MTD"
+        fi
+    fi
     if ! "$BB" grep -q " ${REL_MNT} " "$MOUNTS" 2>/dev/null; then
         "$BB" mount --bind "${REL_SRC}" "${REL_MNT}" && \
         "$BB" mount -o remount,ro,bind "${REL_MNT}" 2>/dev/null || true

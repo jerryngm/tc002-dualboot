@@ -96,7 +96,14 @@ zig cc -target arm-linux-musleabihf -static -Os -s -Wall -Wextra \
 make -C "${REPO_ROOT}/platform/tc002-stage1" arm
 cp "${REPO_ROOT}/platform/tc002-stage1/tc002-stage1" "${OUT_DIR}/staging/bins/tc002-stage1"
 
-for bin in mbr-add-p2 tc002-ramlog-tool tc002-stage1; do
+# Static ARMv7 unpacker for AWTRIX web updates (release image -> ustar + file
+# list), built in the pinned Go toolchain image; the output leaves the source tree.
+GO_IMAGE="golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34"
+docker run --rm -v "${REPO_ROOT}/host/tc002-tool:/src:ro" -v "${OUT_DIR}/staging/bins:/outbin" \
+    -v tc002-gomod:/go/pkg/mod -w /src -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=arm -e GOARM=7 -e GOFLAGS=-buildvcs=false \
+    "${GO_IMAGE}" go build -trimpath -ldflags "-s -w" -o /outbin/tc002-awup-unpack ./cmd/tc002-awup-unpack
+
+for bin in mbr-add-p2 tc002-ramlog-tool tc002-stage1 tc002-awup-unpack; do
     info="$(file "${OUT_DIR}/staging/bins/${bin}")"
     echo "    ${info}"
     case "$info" in
@@ -201,7 +208,7 @@ docker run --rm \
 
         # The provisioner extracts a ustar archive with the initrd busybox tar applet,
         # reads the Wi-Fi record with od/cmp and checks its SHA-1 with sha1sum.
-        for applet in tar od cmp sha1sum tr head tail; do
+        for applet in tar od cmp sha1sum tr head tail unshare mountpoint dd; do
             if ! grep -qx "$applet" /opt/armv7/busybox-applets.txt; then
                 echo "ERROR: initrd busybox lacks the $applet applet" >&2
                 exit 1
@@ -210,8 +217,9 @@ docker run --rm \
 
         # Provisioning helper + capability marker read by the host stager
         cp /src/initramfs/tc002-provision "$WORK/initrd/bin/tc002-provision"
-        chmod 0755 "$WORK/initrd/bin/tc002-provision"
-        printf "tc002-provision/2\ntc002-provision/3\n" > "$WORK/initrd/etc/tc002-provision"
+        cp /out/staging/bins/tc002-awup-unpack "$WORK/initrd/bin/tc002-awup-unpack"
+        chmod 0755 "$WORK/initrd/bin/tc002-provision" "$WORK/initrd/bin/tc002-awup-unpack"
+        printf "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\n" > "$WORK/initrd/etc/tc002-provision"
         chmod 0644 "$WORK/initrd/etc/tc002-provision"
 
         (
@@ -220,7 +228,7 @@ docker run --rm \
         )
 
         # --- 4b. Build project-only overlay.tar.gz ---
-        mkdir -p "$WORK/overlay/etc" "$WORK/overlay/usr/local/bin" \
+        mkdir -p "$WORK/overlay/etc" "$WORK/overlay/usr/local/bin" "$WORK/overlay/usr/local/lib/tc002" \
                  "$WORK/overlay/usr/local/sbin" "$WORK/overlay/usr/local/lib/dropbear" \
                  "$WORK/overlay/usr/local/share/tc002"
         cp /src/overlay/etc/usb-booted "$WORK/overlay/etc/usb-booted"
@@ -230,6 +238,8 @@ docker run --rm \
         cp /src/overlay/usr/local/bin/tc002-ssh-keysave "$WORK/overlay/usr/local/bin/tc002-ssh-keysave"
         cp /src/overlay/usr/local/bin/tc002-ssh-diag "$WORK/overlay/usr/local/bin/tc002-ssh-diag"
         cp /src/initramfs/tc002-provision "$WORK/overlay/usr/local/bin/tc002-provision"
+        cp /src/overlay/usr/local/lib/tc002/awtrix-tc002-flash "$WORK/overlay/usr/local/lib/tc002/awtrix-tc002-flash"
+        chmod 0755 "$WORK/overlay/usr/local/lib/tc002/awtrix-tc002-flash"
         cp /src/overlay/usr/local/share/tc002/rc.patch.awk "$WORK/overlay/usr/local/share/tc002/rc.patch.awk"
         chmod 0644 "$WORK/overlay/etc/usb-booted" "$WORK/overlay/usr/local/share/tc002/rc.patch.awk"
         chmod 0444 "$WORK/overlay/etc/otg_role_usb_device"

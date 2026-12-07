@@ -1,5 +1,5 @@
 #!/bin/sh
-# tc002-provision/3 device side (busybox ash, no bash-isms). Also applies /2 requests.
+# tc002-provision/4 device side (busybox ash, no bash-isms). Also applies /2 and /3 requests.
 #
 #   tc002-provision boot    initramfs, after TC002DATA is verified and mounted.
 #                           Rolls back unconfirmed trials and an unconfirmed app
@@ -31,6 +31,7 @@
 #   TC002_PROV_TMP         scratch directory        (/tmp)
 #   TC002_PROV_LOGDEV      log device               (/dev/kmsg)
 #   TC002_PROV_UNPACK_CAP  unpack time cap seconds  (180)
+#   TC002_PROV_AWUP        web update unpacker      (/bin/tc002-awup-unpack)
 # The running USB system's /bin/sh is mksh, which lacks printf and expands
 # some patterns differently; always run under BusyBox ash, as in the tests.
 # mksh sets KSH_VERSION; BusyBox ash does not, so this cannot loop.
@@ -63,6 +64,7 @@ CMDLINE="${TC002_PROV_CMDLINE:-/proc/cmdline}"
 TMPBASE="${TC002_PROV_TMP:-/tmp}"
 LOGDEV="${TC002_PROV_LOGDEV:-/dev/kmsg}"
 CAP="${TC002_PROV_UNPACK_CAP:-180}"
+AWUP="${TC002_PROV_AWUP:-/bin/tc002-awup-unpack}"
 
 APPS="$DATA/tc002/apps"
 STATE="$APPS/state.txt"
@@ -70,8 +72,13 @@ BOOT_ACTIVE="$APPS/boot-active"
 APP_LIST="awtrix atomicstack"
 AS_STATE="$APPS/atomicstack-state"
 WPA_CONF="$DATA/misc/wifi/wpa_supplicant.conf"
+WEB_UPDATE_FLAG="$APPS/awtrix-web-update"
+INCOMING="$APPS/incoming"
 PROV_DIR=""
 [ -n "$BOOT" ] && PROV_DIR="$BOOT/provision"
+# Directory that app archive and list paths are relative to: the FAT
+# provision directory for requests, $INCOMING for a web update.
+PKG_BASE="$PROV_DIR"
 
 CR="$(printf '\r')"
 NL='
@@ -345,6 +352,7 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
     R_TB=; R_TB_TAG=; R_TB_FILE=; R_TB_SHA=; R_TB_SIZE=
     R_WIFI=keep; R_WIFI_REPLACE=0; R_WIFI_FILE=; R_WIFI_SHA=; R_WIFI_SIZE=
     R_SSH=keep; R_SSH_FILE=; R_SSH_SHA=; R_SSH_SIZE=
+    R_WEBUPD=keep
     pr_size="$("$BB" wc -c < "$1" 2>/dev/null)" || return 1
     [ "${pr_size:-0}" -gt 0 ] && [ "$pr_size" -le 4096 ] || return 1
     SEEN=
@@ -360,17 +368,20 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
         fi
         case "$SEEN" in *" $key "*) return 1 ;; esac
         SEEN="$SEEN $key "
-        # Version-specific keys: /2 uses app/app_*, /3 uses apps/default_app/<app>_*.
+        # Version-specific keys: /2 uses app/app_*, /3 and /4 use apps/default_app/<app>_*;
+        # awtrix_web_update is /4 only.
         case "$R_SCHEMA:$key" in
             2:app_tag|2:app_archive|2:app_archive_sha256|2:app_archive_size|2:app_files)
                 key="awtrix_${key#app_}" ;;
-            2:apps|2:default_app|2:awtrix_*|2:atomicstack_*|3:app|3:app_*) return 1 ;;
+            2:apps|2:default_app|2:awtrix_*|2:atomicstack_*|3:app|3:app_*|4:app|4:app_*) return 1 ;;
+            3:awtrix_web_update) return 1 ;;
         esac
         case "$key" in
             schema)
                 case "$val" in
                     tc002-provision/2) R_SCHEMA=2 ;;
                     tc002-provision/3) R_SCHEMA=3 ;;
+                    tc002-provision/4) R_SCHEMA=4 ;;
                     *) return 1 ;;
                 esac ;;
             id) is_id "$val" || return 1; R_ID="$val" ;;
@@ -394,6 +405,7 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
             awtrix_archive_sha256|atomicstack_archive_sha256) is_hex "$val" 64 64 || return 1; rset "${key%_archive_sha256}" SHA "$val" ;;
             awtrix_archive_size|atomicstack_archive_size) is_digits "$val" || return 1; rset "${key%_archive_size}" SIZE "$val" ;;
             awtrix_files|atomicstack_files) is_pkg "$val" files || return 1; rset "${key%_files}" FILES "$val" ;;
+            awtrix_web_update) case "$val" in keep|on|off) R_WEBUPD="$val" ;; *) return 1 ;; esac ;;
             atomicstack_timezone) is_tz "$val" || return 1; R_AS_TZ="$val" ;;
             atomicstack_ntp) is_ipv4 "$val" || return 1; R_AS_NTP="$val" ;;
             toolbox) case "$val" in keep|install) R_TB="$val" ;; *) return 1 ;; esac ;;
@@ -430,8 +442,8 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
         if in_list "$pr_a" "$R_APPS"; then
             [ -n "$(rget "$pr_a" TAG)" ] && [ -n "$(rget "$pr_a" ARC)" ] && [ -n "$(rget "$pr_a" SHA)" ] \
                 && [ -n "$(rget "$pr_a" SIZE)" ] && [ -n "$(rget "$pr_a" FILES)" ] || return 1
-        elif [ "$R_SCHEMA" = 3 ]; then
-            # /3: per app keys only for listed apps (/2 ignored app_* unless app=awtrix).
+        elif [ "$R_SCHEMA" != 2 ]; then
+            # /3 and /4: per app keys only for listed apps (/2 ignored app_* unless app=awtrix).
             [ -z "$(rget "$pr_a" TAG)$(rget "$pr_a" ARC)$(rget "$pr_a" SHA)$(rget "$pr_a" SIZE)$(rget "$pr_a" FILES)" ] || return 1
         fi
     done
@@ -805,18 +817,22 @@ check_members() { # archive
     ' "$WORK/list" "$WORK/members"
 }
 
-# Returns 0 ok, 1 failed, 2 timed out. Sets RUN_RC to the extractor exit status.
-run_unpack() { # archive dest
+# Runs a command in the background, petting the watchdog every 5 s and killing
+# it after $CAP seconds. Returns its exit status, or 254 when it timed out
+# (RUN_TIMEOUT=1). Sets RUN_RC to the exit status.
+run_capped() { # command...
     RUN_RC=
+    RUN_TIMEOUT=0
     pet
-    "$BB" tar -x -f "$1" -C "$2" >/dev/null 2>&1 &
+    "$@" >/dev/null 2>&1 &
     ru_pid=$!
     ru_t=0
     while kill -0 "$ru_pid" 2>/dev/null; do
         if [ "$ru_t" -ge "$CAP" ]; then
             kill -9 "$ru_pid" 2>/dev/null
             wait "$ru_pid" 2>/dev/null
-            return 2
+            RUN_TIMEOUT=1
+            return 254
         fi
         "$BB" sleep 1
         ru_t=$((ru_t + 1))
@@ -827,6 +843,14 @@ run_unpack() { # archive dest
     wait "$ru_pid"
     RUN_RC=$?
     return "$RUN_RC"
+}
+
+# Returns 0 ok, 1 failed, 2 timed out. Sets RUN_RC to the extractor exit status.
+run_unpack() { # archive dest
+    run_capped "$BB" tar -x -f "$1" -C "$2"
+    [ "$RUN_TIMEOUT" = 1 ] && return 2
+    [ "$RUN_RC" -eq 0 ] && return 0
+    return 1
 }
 
 free_kb() {
@@ -846,7 +870,7 @@ apply_app() { # app
     gens="$APPS/gens"
     part="$gens/$APP_GEN.partial"
     final="$gens/$APP_GEN"
-    archive="$PROV_DIR/$R_ARC"
+    archive="$PKG_BASE/$R_ARC"
     APP_RC=
 
     "$BB" mkdir -p "$gens" 2>/dev/null || { APP_REASON=unpack_failed; return 1; }
@@ -854,7 +878,7 @@ apply_app() { # app
         [ -e "$ap_p" ] && "$BB" rm -rf "$ap_p"
     done
 
-    if ! check_list "$PROV_DIR/$R_FILES"; then
+    if ! check_list "$PKG_BASE/$R_FILES"; then
         APP_REASON=bad_request
         return 1
     fi
@@ -888,7 +912,7 @@ apply_app() { # app
         return 1
     elif [ "$ap_rc" -ne 0 ] || [ ! -d "$part/runtime" ]; then
         APP_REASON=unpack_failed
-        APP_RC="$ap_rc"
+        APP_RC="$RUN_RC"
         "$BB" rm -rf "$part"
         return 1
     fi
@@ -1057,7 +1081,7 @@ step_request() {
             if [ "$sr_tb" = failed ]; then
                 sr_status=failed
                 sr_reason="$TB_REASON"
-            elif [ "$sr_tb" = keep ] && [ "$R_SSH" = keep ] && [ "$R_DEFAULT" = keep ]; then
+            elif [ "$sr_tb" = keep ] && [ "$R_SSH" = keep ] && [ "$R_DEFAULT" = keep ] && [ "$R_WEBUPD" = keep ]; then
                 sr_status=noop
             fi
         fi
@@ -1072,6 +1096,10 @@ step_request() {
             sr_reason=ssh_failed
         fi
     fi
+    case "$R_WEBUPD" in
+        on)  if printf 'on\n' | put_file "$WEB_UPDATE_FLAG"; then log "AWTRIX web update on"; else log "WARN: could not turn AWTRIX web update on"; fi ;;
+        off) "$BB" rm -f "$WEB_UPDATE_FLAG" 2>/dev/null; "$BB" sync; log "AWTRIX web update off" ;;
+    esac
     # The pick goes last and only names something that can boot now (a listed
     # app whose generation failed to stage is not written).
     case "$R_DEFAULT" in
@@ -1100,6 +1128,126 @@ SR_EOF
     flush_result
     finish_request
     log "request processed"
+}
+
+# --- AWTRIX web update --------------------------------------------------------
+
+# Parses $INCOMING/request (written by the stand-in flash helper). Sets W_ID,
+# W_REL, W_CNT, W_SHA, W_SIZE. Non-zero on any violation.
+parse_incoming() { # file
+    W_ID=; W_REL=; W_CNT=; W_SHA=; W_SIZE=
+    pi_size="$("$BB" wc -c < "$1" 2>/dev/null)" || return 1
+    [ "${pi_size:-0}" -gt 0 ] && [ "$pi_size" -le 512 ] || return 1
+    pi_seen=" "
+    pi_n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in *"$CR"*|*=*=*) return 1 ;; *=*) ;; *) return 1 ;; esac
+        key="${line%%=*}"
+        val="${line#*=}"
+        case "$pi_seen" in *" $key "*) return 1 ;; esac
+        pi_seen="$pi_seen$key "
+        pi_n=$((pi_n + 1))
+        case "$key" in
+            id) is_id "$val" || return 1; W_ID="$val" ;;
+            release)
+                case "$val" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._+-]*|*.partial) return 1 ;; esac
+                [ "${#val}" -le 64 ] || return 1
+                W_REL="$val" ;;
+            counter)
+                case "$val" in ''|0*|*[!0123456789]*) return 1 ;; esac
+                [ "${#val}" -le 18 ] || return 1
+                W_CNT="$val" ;;
+            sha256) is_hex "$val" 64 64 || return 1; W_SHA="$val" ;;
+            size) is_digits "$val" && [ "${#val}" -le 9 ] && [ "$val" -ge 1 ] && [ "$val" -le 16777216 ] || return 1; W_SIZE="$val" ;;
+            *) return 1 ;;
+        esac
+    done < "$1"
+    [ "$pi_n" = 5 ]
+}
+
+# Turns a release image staged by the stand-in flash helper into a new AWTRIX
+# trial generation <id>-awtrix through the same checks as a host request: the
+# unpacker writes the archive and file list, apply_app verifies and installs
+# them. $INCOMING is removed in every outcome.
+step_incoming() {
+    "$BB" rm -rf "$APPS/incoming.partial" 2>/dev/null
+    [ -d "$INCOMING" ] || return 0
+    si_req="$INCOMING/request"
+    if [ ! -f "$si_req" ] || ! parse_incoming "$si_req"; then
+        si_id=-
+        is_id "$W_ID" && si_id="$W_ID"
+        add_result "$si_id" - failed awup_bad keep keep keep
+        "$BB" rm -rf "$INCOMING"; "$BB" sync
+        log "web update rejected (awup_bad)"
+        return 0
+    fi
+    if [ "$W_ID" = "$S_LAST" ]; then
+        add_result "$W_ID" - noop duplicate keep keep keep
+        "$BB" rm -rf "$INCOMING"; "$BB" sync
+        return 0
+    fi
+    S_LAST="$W_ID"
+    if ! save_state; then
+        add_result "$W_ID" - failed unpack_failed keep keep keep
+        "$BB" rm -rf "$INCOMING"; "$BB" sync
+        log "WARN: could not record web update id; not applying"
+        return 0
+    fi
+    R_ID="$W_ID"
+    si_gen="$W_ID-awtrix"
+    si_reason=
+    si_rc=
+    WORK="$TMPBASE/tc002-prov.$$"
+    "$BB" rm -rf "$WORK"
+    "$BB" mkdir -p "$WORK" 2>/dev/null
+    if ! verify_file "$INCOMING/payload.img" "$W_SIZE" "$W_SHA"; then
+        si_reason="$VF_REASON"
+    else
+        si_free="$(free_kb "$DATA")"
+        case "$si_free" in ''|*[!0123456789]*) si_free=0 ;; esac
+        if [ "$si_free" -lt $(( (3 * W_SIZE + 8388608) / 1024 )) ]; then
+            si_reason=no_space
+        else
+            run_capped "$AWUP" "$INCOMING/payload.img" "$INCOMING/runtime.tar" "$INCOMING/runtime.files" \
+                --release "$W_REL" --counter "$W_CNT"
+            if [ "$RUN_TIMEOUT" = 1 ]; then
+                si_reason=unpack_timeout
+            elif [ "$RUN_RC" -eq 3 ]; then
+                si_reason=awup_bad
+            elif [ "$RUN_RC" -ne 0 ]; then
+                si_reason=unpack_failed
+                si_rc="$RUN_RC"
+            fi
+        fi
+    fi
+    pet
+    "$BB" rm -f "$INCOMING/payload.img"
+    if [ -z "$si_reason" ]; then
+        si_sum="$("$BB" sha256sum "$INCOMING/runtime.tar" 2>/dev/null)"
+        rset awtrix ARC runtime.tar
+        rset awtrix SHA "${si_sum%% *}"
+        rset awtrix SIZE "$("$BB" stat -c %s "$INCOMING/runtime.tar" 2>/dev/null)"
+        rset awtrix FILES runtime.files
+        PKG_BASE="$INCOMING"
+        if apply_app awtrix; then
+            si_reason=ok
+        else
+            si_reason="$APP_REASON"
+            [ "$APP_REASON" = unpack_failed ] && si_rc="$APP_RC"
+        fi
+        PKG_BASE="$PROV_DIR"
+        rset awtrix ARC ""; rset awtrix SHA ""; rset awtrix SIZE ""; rset awtrix FILES ""
+    fi
+    "$BB" rm -rf "$WORK" "$INCOMING"
+    WORK=""
+    "$BB" sync
+    if [ "$si_reason" = ok ]; then
+        add_result "$W_ID" "$si_gen" staged ok keep keep keep
+        log "web update $W_REL staged as AWTRIX trial"
+    else
+        add_result "$W_ID" "$si_gen" failed "$si_reason" keep keep keep $si_rc
+        log "web update $W_REL failed ($si_reason)"
+    fi
 }
 
 # Picks the USB app S and its generation. Sets ACT_APP and ACT_GEN.
@@ -1214,6 +1362,7 @@ do_boot() {
     [ "$S_MIGRATED" = 1 ] && { save_state || log "WARN: could not migrate state"; }
     step_rollback
     step_request
+    step_incoming
     step_choose
     flush_result
     write_boot_active

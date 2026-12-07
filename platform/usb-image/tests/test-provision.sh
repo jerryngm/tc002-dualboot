@@ -10,6 +10,7 @@ DOCKER_IMAGE="${TC002_TEST_IMAGE:-debian:bookworm-slim}"
 
 for f in "${USB_IMG_DIR}/initramfs/tc002-provision" "${USB_IMG_DIR}/initramfs/init" \
          "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-usb-awtrix.sh" \
+         "${USB_IMG_DIR}/overlay/usr/local/lib/tc002/awtrix-tc002-flash" \
          "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-softboot-confirm.sh"; do
     sh -n "$f"
 done
@@ -540,6 +541,142 @@ HTTP
     grep -q "cat .*ah_req.*| .*nc -w 5" "$C" || fail "the request must reach nc on stdin"
     [ ! -e "$T/as/credentials/tokens" ] && ! ls /tmp/.tc002-health-req.* >/dev/null 2>&1 || fail "request file left behind"
     pass "health needs the control token, Atomicstack JSON and its own supervisor; the Ulanzi UI on port 80 fails"
+
+    echo "==> /4 web update flag, incoming web update (stub unpacker), stand-in helper"
+    export TC002_PROV_AWUP="$T/awup-stub"
+    cat > "$T/awup-stub" <<STUB
+#!/bin/sh
+echo "\$*" > "$T/awup-args"
+[ -n "\${STUB_RC:-}" ] && exit "\$STUB_RC"
+cp "$T/release.tar" "\$2" && cp "$T/files.list" "\$3"
+STUB
+    chmod 755 "$T/awup-stub"
+    newenv
+    printf "schema=tc002-provision/4\nid=%s\napps=\ndefault_app=keep\ntoolbox=keep\nawtrix_web_update=on\n" $ID1 > "$T/boot/provision/request.txt"
+    prov boot
+    [ "$(cat "$T/data/tc002/apps/awtrix-web-update")" = on ] || fail "/4 awtrix_web_update=on must write the flag"
+    res | grep -q "id=$ID1 gen=- status=staged reason=ok" || fail "flag-only request must be staged: $(res)"
+    printf "schema=tc002-provision/4\nid=%s\napps=\ndefault_app=keep\ntoolbox=keep\nawtrix_web_update=off\n" $ID2 > "$T/boot/provision/request.txt"
+    prov boot
+    [ ! -e "$T/data/tc002/apps/awtrix-web-update" ] || fail "awtrix_web_update=off must remove the flag"
+    printf "schema=tc002-provision/3\nid=%s\napps=\ndefault_app=keep\ntoolbox=keep\nawtrix_web_update=on\n" cccccccccccccccc > "$T/boot/provision/request.txt"
+    prov boot
+    res | grep -q "id=cccccccccccccccc gen=- status=failed reason=bad_request" || fail "/3 must refuse awtrix_web_update"
+
+    # Incoming release staged by the helper -> trial generation.
+    W=dddddddddddddddd
+    stage_incoming() { # id [sha-override]
+        local inc="$T/data/tc002/apps/incoming" sha
+        rm -rf "$inc"; mkdir -p "$inc"
+        { printf hsqs; head -c 5000 /dev/urandom; } > "$inc/payload.img"
+        sha="$(sha256sum "$inc/payload.img" | cut -d" " -f1)"
+        printf "id=%s\nrelease=1.3.0-gabc-def\ncounter=1795821053\nsha256=%s\nsize=%s\n" "$1" "${2:-$sha}" "$(stat -c %s "$inc/payload.img")" > "$inc/request"
+    }
+    newenv; stage_incoming $W
+    prov boot
+    [ "$(st awtrix_trial)" = "$W-awtrix" ] && [ "$(st awtrix_attempted)" = 1 ] || fail "incoming must become the attempted trial"
+    [ "$(ba gen)" = "$W-awtrix" ] || fail "incoming trial must be active"
+    [ ! -e "$T/data/tc002/apps/incoming" ] || fail "incoming must be removed"
+    [ -e "$T/data/tc002/apps/gens/$W-awtrix/withheld/bin/awtrix-tc002-flash" ] && [ ! -e "$T/data/tc002/apps/gens/$W-awtrix/runtime/share/mcu" ] || fail "withheld rules must apply"
+    grep -q -- "--release 1.3.0-gabc-def --counter 1795821053" "$T/awup-args" || fail "unpacker args: $(cat "$T/awup-args")"
+    res | grep -q "id=$W gen=$W-awtrix status=staged reason=ok" || fail "incoming result: $(res)"
+    stage_incoming $W; prov boot
+    res | grep -q "id=$W gen=- status=noop reason=duplicate" || fail "duplicate incoming id"
+    [ ! -e "$T/data/tc002/apps/incoming" ] || fail "duplicate incoming must be removed"
+    newenv; stage_incoming eeeeeeeeeeeeeeee "$(printf "%064d" 0)"; prov boot
+    res | grep -q "id=eeeeeeeeeeeeeeee gen=eeeeeeeeeeeeeeee-awtrix status=failed reason=digest_mismatch" || fail "bad digest: $(res)"
+    [ -z "$(st awtrix_trial)" ] && [ ! -e "$T/data/tc002/apps/incoming" ] || fail "bad digest must leave no trial and no incoming"
+    newenv; stage_incoming ffffffffffffffff; STUB_RC=3 prov boot
+    res | grep -q "id=ffffffffffffffff gen=ffffffffffffffff-awtrix status=failed reason=awup_bad" || fail "unpacker exit 3: $(res)"
+    newenv; stage_incoming 1111111111111111; echo "extra=1" >> "$T/data/tc002/apps/incoming/request"; prov boot
+    res | grep -q "id=1111111111111111 gen=- status=failed reason=awup_bad" || fail "bad incoming request: $(res)"
+    [ ! -e "$T/data/tc002/apps/incoming" ] || fail "bad request must be removed"
+
+    # Stand-in flash helper.
+    H=/src/overlay/usr/local/lib/tc002/awtrix-tc002-flash
+    cat > "$T/hbb" <<HBB
+#!/bin/sh
+case "\$1" in sleep) exit 0 ;; reboot) echo "REBOOT \$*" >> "$T/hlog"; exit 0 ;; esac
+exec /bin/busybox "\$@"
+HBB
+    chmod 755 "$T/hbb"
+    newenv; rm -rf "$T/upd" "$T/hlog"; mkdir -p "$T/upd" "$T/data/awtrix-ng/state"
+    { head -c 147 /dev/urandom; printf hsqs; head -c 70000 /dev/urandom; } > "$T/upd/package.awup"
+    HLEN=70004; HSHA="$(tail -c +148 "$T/upd/package.awup" | sha256sum | cut -d" " -f1)"
+    helper() { TC002_AWUP_APPS="$T/data/tc002/apps" TC002_AWUP_PKGDIR="$T/upd" TC002_AWUP_BB="$T/hbb" \
+        TC002_AWUP_REBOOT="echo REBOOTCMD" sh "$H" write-slot "$T/upd/package.awup" "$@" 2>/dev/null; }
+    RESF="$T/data/awtrix-ng/state/update-result"
+    TC002_AWUP_APPS="$T/data/tc002/apps" TC002_AWUP_PKGDIR="$T/upd" TC002_AWUP_BB="$T/hbb" TC002_AWUP_REBOOT="echo REBOOTCMD" \
+        sh "$H" write-slot "$T/upd/package.awup" --offset 147 --length $HLEN --sha256 "$HSHA" --release 1.3.0-gabc-def \
+        --counter 1795821053 --mount /tmp/awtrix-release --result "/data/awtrix-ng/state/update-result" --reboot > "$T/hout" 2>/dev/null \
+        || fail "helper must succeed"
+    grep -q REBOOTCMD "$T/hout" || fail "helper must reboot after success"
+    I="$T/data/tc002/apps/incoming"
+    [ "$(sha256sum "$I/payload.img" | cut -d" " -f1)" = "$HSHA" ] || fail "staged payload differs"
+    grep -qx "release=1.3.0-gabc-def" "$I/request" && grep -qx "sha256=$HSHA" "$I/request" && grep -qx "size=$HLEN" "$I/request" \
+        && grep -qx "counter=1795821053" "$I/request" && grep -Eqx "id=[0-9a-f]{16}" "$I/request" && [ "$(wc -l < "$I/request")" = 5 ] \
+        || fail "helper request: $(cat "$I/request")"
+    # The helper request is accepted by the provisioner (real format round trip).
+    HID="$(sed -n "s/^id=//p" "$I/request")"
+    prov boot
+    [ "$(st awtrix_trial)" = "$HID-awtrix" ] && [ "$(st last_request)" = "$HID" ] || fail "helper request must stage a trial: $(res)"
+    rm -rf "$T/hlog"
+    helper --offset 147 --length $HLEN --sha256 "$(printf "%064d" 0)" --release 1.3.0-gabc-def --counter 5 --mount /x --result "$RESF" --reboot > "$T/hout" \
+        && fail "bad sha must fail"
+    grep -q REBOOTCMD "$T/hout" || fail "helper must reboot after a failure too"
+    [ ! -e "$T/data/tc002/apps/incoming" ] && [ ! -e "$T/data/tc002/apps/incoming.partial" ] || fail "failed helper must leave no incoming"
+    helper --offset 147 --length $HLEN --sha256 "$HSHA" --release "../x" --counter 5 --mount /x --result "$RESF" >/dev/null && fail "bad release name must fail"
+    helper --offset 146 --length $HLEN --sha256 "$HSHA" --release r1 --counter 5 --mount /x --result "$RESF" >/dev/null && fail "non-SquashFS offset must fail"
+    helper --offset 147 --length $HLEN --sha256 "$HSHA" --release r1 --counter 5 --bogus 1 --result "$RESF" >/dev/null && fail "unknown option must fail"
+    ! grep -n "/dev/mtd\|mtdblock\|flash_erase\|nandwrite" "$H" | grep -v "^[0-9]*:#" || fail "helper must never reference an MTD device"
+    pass "/4 web update flag; helper stages verified releases and reboots; incoming becomes a trial, bad input is refused and cleaned up"
+
+    echo "==> launcher web update namespace (stubbed busybox)"
+    L=/src/overlay/usr/local/bin/tc002-usb-awtrix.sh
+    LG=bbbbbbbbbbbbbbbb-awtrix
+    LR=/data/tc002/apps/gens/$LG/runtime
+    rm -rf /data "$T/lw"; mkdir -p "$LR/bin" "$T/lw/rel/bin" "$T/lw/devmtd" "$T/lw/helper"
+    printf "#!/bin/sh\n" > "$LR/bin/awtrix-tc002d"; chmod 755 "$LR/bin/awtrix-tc002d"
+    printf "#!/bin/sh\necho \"DAEMON \$*\"\n" > "$T/lw/rel/bin/awtrix-tc002d"; chmod 755 "$T/lw/rel/bin/awtrix-tc002d"
+    printf "#!/bin/sh\n" > "$T/lw/helper/flash"; chmod 755 "$T/lw/helper/flash"
+    printf "x /sys/devices/soc0/soc/soc:usbotg/otg_role none rw 0 0\n" > "$T/lw/mounts"
+    printf "gen=%s\napp=awtrix\nroot=%s\n" $LG "$LR" > "$T/lw/ba"
+    cat > "$T/lbb" <<LBB
+#!/bin/sh
+case "\$1" in
+    unshare) echo "UNSHARE \$2 \$3 \$4" >> "$T/lw/log"; shift 4; exec "\$@" ;;
+    mount) shift; echo "MOUNT \$*" >> "$T/lw/log"
+        [ "\$2" = overlay ] && echo "overlay $T/lw/rel overlay ro 0 0" >> "$T/lw/mounts"
+        exit 0 ;;
+    mountpoint) exit 1 ;;
+esac
+exec /bin/busybox "\$@"
+LBB
+    chmod 755 "$T/lbb"
+    wlaunch() { TC002_LAUNCH_BOOT_ACTIVE="$T/lw/ba" TC002_LAUNCH_MOUNTS="$T/lw/mounts" TC002_LAUNCH_BB="$T/lbb" \
+        TC002_LAUNCH_WEBUPDATE="$T/lw/flag" TC002_LAUNCH_AWUP_HELPER="$T/lw/helper/flash" TC002_LAUNCH_AWUP_DIR="$T/lw/awup" \
+        TC002_LAUNCH_RELMNT="$T/lw/rel" TC002_LAUNCH_DEVMTD="$T/lw/devmtd" TC002_LAUNCH_PROCMTD="$T/lw/procmtd" \
+        TC002_LAUNCH_FAIL_DELAY=0 TC002_LAUNCH_REBOOT="echo REBOOT" timeout 3 sh "$L"; }
+    out="$(wlaunch)"
+    [ "$out" = "DAEMON --root $T/lw/rel --data /data/awtrix-ng --boot" ] || fail "web update off: daemon args: $out"
+    ! grep -q "UNSHARE\|MOUNT -t overlay" "$T/lw/log" || fail "web update off must not unshare: $(cat "$T/lw/log")"
+    grep -q "MOUNT --bind $LR $T/lw/rel" "$T/lw/log" || fail "web update off keeps the read-only bind"
+    echo on > "$T/lw/flag"; : > "$T/lw/log"; printf "x /sys/devices/soc0/soc/soc:usbotg/otg_role none rw 0 0\n" > "$T/lw/mounts"
+    out="$(wlaunch)"
+    [ "$out" = "DAEMON --root $T/lw/rel --data /data/awtrix-ng --boot" ] || fail "web update on: daemon args: $out"
+    grep -qx "UNSHARE -m --propagation private" "$T/lw/log" || fail "must unshare a private mount namespace: $(cat "$T/lw/log")"
+    grep -q "MOUNT -t tmpfs -o mode=755,size=64k tmpfs $T/lw/devmtd" "$T/lw/log" || fail "must hide /dev/mtd"
+    grep -q "MOUNT --bind $T/lw/awup/mtd $T/lw/procmtd" "$T/lw/log" || fail "must bind the fake /proc/mtd"
+    grep -q "MOUNT -t overlay overlay -o lowerdir=$T/lw/awup/shim:$LR $T/lw/rel" "$T/lw/log" || fail "must overlay the helper"
+    ! grep -q "MOUNT --bind $LR" "$T/lw/log" || fail "overlay replaces the plain bind"
+    [ "$(cat "$T/lw/awup/mtd")" = "mtd9: 01000000 00010000 \"res\"" ] || fail "fake /proc/mtd line"
+    [ "$(stat -c %s "$T/lw/devmtd/mtd9ro")" = 96 ] && [ "$(head -c 4 "$T/lw/devmtd/mtd9ro")" = hsqs ] \
+        && [ "$(od -An -tu1 -j40 -N8 "$T/lw/devmtd/mtd9ro" | tr -s " ")" = " 96 0 0 0 0 0 0 0" ] || fail "fake superblock"
+    [ -x "$T/lw/awup/shim/bin/awtrix-tc002-flash" ] || fail "helper shim"
+    : > "$T/lw/log"; printf "gen=legacy\napp=awtrix\nroot=%s\n" "$LR" > "$T/lw/ba"; wlaunch >/dev/null
+    ! grep -q UNSHARE "$T/lw/log" || fail "legacy must never get web update"
+    rm -rf /data
+    pass "launcher: web update off keeps todays bind; on runs the daemon in a private namespace with a fake slot and the helper overlay"
 
     echo "ALL TC002-PROVISION TESTS PASSED"
 '
