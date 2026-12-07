@@ -282,6 +282,12 @@ if [ -n "$PROV_TOOL" ]; then
         echo "SOFTBOOT_CONFIRM_WARN: tc002-provision commit failed"
 fi
 
+# Report the AWTRIX microphone MCU state for setup and end a fulfilled MCU
+# consent. Facts only; never blocks last=ok.
+if [ -x /usr/local/bin/tc002-mcu-report.sh ]; then
+    /usr/local/bin/tc002-mcu-report.sh "$STATE_DIR" || echo "SOFTBOOT_CONFIRM_WARN: MCU report failed"
+fi
+
 printf "attempts=0\nlast=ok\n" > "$STATE_TMP"
 "$BB" fsync "$STATE_TMP" 2>/dev/null || "$BB" sync
 mv "$STATE_TMP" "$STATE_FILE"

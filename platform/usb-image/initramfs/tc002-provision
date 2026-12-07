@@ -1,5 +1,5 @@
 #!/bin/sh
-# tc002-provision/4 device side (busybox ash, no bash-isms). Also applies /2 and /3 requests.
+# tc002-provision/5 device side (busybox ash, no bash-isms). Also applies /2, /3 and /4 requests.
 #
 #   tc002-provision boot    initramfs, after TC002DATA is verified and mounted.
 #                           Rolls back unconfirmed trials and an unconfirmed app
@@ -19,7 +19,8 @@
 # usb.app, usb.apps). It never writes NOR/mtd and never touches
 # /data/awtrix-ng/release. Other writes: the optional AWTRIX network/wifi.cred,
 # misc/wifi/wpa_supplicant.conf, the Atomicstack config.json seed and
-# <data>/tc002/ssh/authorized_keys.
+# <data>/tc002/ssh/authorized_keys and the AWTRIX MCU consent record
+# (tc002/apps/awtrix-mcu-consent; the launcher acts on it, never this script).
 #
 # Path/command overrides (all optional, used by the host test):
 #   TC002_PROV_DATA        data root                (boot: /mnt/data, commit: /data)
@@ -73,6 +74,7 @@ APP_LIST="awtrix atomicstack"
 AS_STATE="$APPS/atomicstack-state"
 WPA_CONF="$DATA/misc/wifi/wpa_supplicant.conf"
 WEB_UPDATE_FLAG="$APPS/awtrix-web-update"
+MCU_CONSENT="$APPS/awtrix-mcu-consent"
 INCOMING="$APPS/incoming"
 PROV_DIR=""
 [ -n "$BOOT" ] && PROV_DIR="$BOOT/provision"
@@ -173,10 +175,14 @@ put_file() { # dest ; content on stdin. tmp + sync + rename in the same director
     return 1
 }
 
+# AR_MCU, when set, adds mcu=<state> to the lines of the request being answered.
+AR_MCU=
 add_result() { # id gen status reason toolbox wifi ssh [unpack_rc]
     ar_rc=""
     [ -n "${8:-}" ] && ar_rc=" unpack_rc=$8"
-    RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5 wifi=$6 ssh=$7${ar_rc}${NL}"
+    ar_mcu=""
+    [ -n "$AR_MCU" ] && ar_mcu=" mcu=$AR_MCU"
+    RESULT="${RESULT}id=$1 gen=$2 status=$3 reason=$4 toolbox=$5 wifi=$6 ssh=$7${ar_rc}${ar_mcu}${NL}"
 }
 
 # Appends the pending lines to result.txt and keeps the last 20 lines.
@@ -353,6 +359,7 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
     R_WIFI=keep; R_WIFI_REPLACE=0; R_WIFI_FILE=; R_WIFI_SHA=; R_WIFI_SIZE=
     R_SSH=keep; R_SSH_FILE=; R_SSH_SHA=; R_SSH_SIZE=
     R_WEBUPD=keep
+    R_MCU=keep; R_MCU_FILE=; R_MCU_SHA=; R_MCU_SIZE=
     pr_size="$("$BB" wc -c < "$1" 2>/dev/null)" || return 1
     [ "${pr_size:-0}" -gt 0 ] && [ "$pr_size" -le 4096 ] || return 1
     SEEN=
@@ -369,12 +376,12 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
         case "$SEEN" in *" $key "*) return 1 ;; esac
         SEEN="$SEEN $key "
         # Version-specific keys: /2 uses app/app_*, /3 and /4 use apps/default_app/<app>_*;
-        # awtrix_web_update is /4 only.
+        # awtrix_web_update is /4 and later; awtrix_mcu* is /5 only.
         case "$R_SCHEMA:$key" in
             2:app_tag|2:app_archive|2:app_archive_sha256|2:app_archive_size|2:app_files)
                 key="awtrix_${key#app_}" ;;
-            2:apps|2:default_app|2:awtrix_*|2:atomicstack_*|3:app|3:app_*|4:app|4:app_*) return 1 ;;
-            3:awtrix_web_update) return 1 ;;
+            2:apps|2:default_app|2:awtrix_*|2:atomicstack_*|3:app|3:app_*|4:app|4:app_*|5:app|5:app_*) return 1 ;;
+            3:awtrix_web_update|3:awtrix_mcu|3:awtrix_mcu_*|4:awtrix_mcu|4:awtrix_mcu_*) return 1 ;;
         esac
         case "$key" in
             schema)
@@ -382,6 +389,7 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
                     tc002-provision/2) R_SCHEMA=2 ;;
                     tc002-provision/3) R_SCHEMA=3 ;;
                     tc002-provision/4) R_SCHEMA=4 ;;
+                    tc002-provision/5) R_SCHEMA=5 ;;
                     *) return 1 ;;
                 esac ;;
             id) is_id "$val" || return 1; R_ID="$val" ;;
@@ -406,6 +414,10 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
             awtrix_archive_size|atomicstack_archive_size) is_digits "$val" || return 1; rset "${key%_archive_size}" SIZE "$val" ;;
             awtrix_files|atomicstack_files) is_pkg "$val" files || return 1; rset "${key%_files}" FILES "$val" ;;
             awtrix_web_update) case "$val" in keep|on|off) R_WEBUPD="$val" ;; *) return 1 ;; esac ;;
+            awtrix_mcu) case "$val" in keep|approve) R_MCU="$val" ;; *) return 1 ;; esac ;;
+            awtrix_mcu_file) is_pkg "$val" mcu || return 1; R_MCU_FILE="$val" ;;
+            awtrix_mcu_sha256) is_hex "$val" 64 64 || return 1; R_MCU_SHA="$val" ;;
+            awtrix_mcu_size) is_digits "$val" && [ "$val" -ge 100 ] && [ "$val" -le 512 ] || return 1; R_MCU_SIZE="$val" ;;
             atomicstack_timezone) is_tz "$val" || return 1; R_AS_TZ="$val" ;;
             atomicstack_ntp) is_ipv4 "$val" || return 1; R_AS_NTP="$val" ;;
             toolbox) case "$val" in keep|install) R_TB="$val" ;; *) return 1 ;; esac ;;
@@ -456,6 +468,11 @@ parse_request() { # file ; sets R_* ; non-zero on any violation
     fi
     if [ "$R_SSH" = add ]; then
         [ -n "$R_SSH_FILE" ] && [ -n "$R_SSH_SHA" ] && [ -n "$R_SSH_SIZE" ] || return 1
+    fi
+    if [ "$R_MCU" = approve ]; then
+        [ -n "$R_MCU_FILE" ] && [ -n "$R_MCU_SHA" ] && [ -n "$R_MCU_SIZE" ] || return 1
+    else
+        [ -z "$R_MCU_FILE$R_MCU_SHA$R_MCU_SIZE" ] || return 1
     fi
     # A named default must be installed now or already be available on the device.
     case "$R_DEFAULT" in
@@ -1001,6 +1018,38 @@ step_rollback() {
     log "unconfirmed switch to $rb_app reverted"
 }
 
+# Validates the staged MCU consent record and installs it as $MCU_CONSENT. The
+# record names one clock (its Wi-Fi MAC), the stock vendor firmware it was
+# approved on, the target AWTRIX build and the reviewed share/mcu digests. This
+# never publishes anything: the launcher shows share/mcu to the daemon only for
+# a committed AWTRIX generation whose withheld files match the record, on the
+# named clock.
+apply_mcu_consent() {
+    am_f="$PROV_DIR/$R_MCU_FILE"
+    verify_file "$am_f" "$R_MCU_SIZE" "$R_MCU_SHA" || return 1
+    am_n=0
+    am_seen=" "
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in *"$CR"*|*=*=*) return 1 ;; *=*) ;; *) return 1 ;; esac
+        key="${line%%=*}"
+        val="${line#*=}"
+        case "$am_seen" in *" $key "*) return 1 ;; esac
+        am_seen="$am_seen$key "
+        am_n=$((am_n + 1))
+        case "$am_n:$key" in
+            1:schema) [ "$val" = 1 ] || return 1 ;;
+            1:*) return 1 ;;
+            *:uid) is_hex "$val" 12 12 || return 1 ;;
+            *:vendor) [ "$val" = V1.0.17 ] || return 1 ;;
+            *:target) is_digits "$val" && [ "$val" -ge 13 ] || return 1 ;;
+            *:manifest_sha256|*:extension_sha256) is_hex "$val" 64 64 || return 1 ;;
+            *) return 1 ;;
+        esac
+    done < "$am_f"
+    [ "$am_n" = 6 ] || return 1
+    put_file "$MCU_CONSENT" < "$am_f"
+}
+
 finish_request() { # rename request, drop named packages
     "$BB" mv -f "$PROV_DIR/request.txt" "$PROV_DIR/request.done" 2>/dev/null || log "WARN: could not rename request"
     drop_packages
@@ -1009,7 +1058,7 @@ finish_request() { # rename request, drop named packages
 # Removes the named packages, the secret Wi-Fi record above all, and syncs.
 drop_packages() {
     for fr_p in "$R_awtrix_ARC" "$R_awtrix_FILES" "$R_atomicstack_ARC" "$R_atomicstack_FILES" \
-        "$R_TB_FILE" "$R_WIFI_FILE" "$R_SSH_FILE"; do
+        "$R_TB_FILE" "$R_WIFI_FILE" "$R_SSH_FILE" "$R_MCU_FILE"; do
         [ -n "$fr_p" ] && "$BB" rm -f "$PROV_DIR/$fr_p" 2>/dev/null
     done
     "$BB" sync
@@ -1081,7 +1130,7 @@ step_request() {
             if [ "$sr_tb" = failed ]; then
                 sr_status=failed
                 sr_reason="$TB_REASON"
-            elif [ "$sr_tb" = keep ] && [ "$R_SSH" = keep ] && [ "$R_DEFAULT" = keep ] && [ "$R_WEBUPD" = keep ]; then
+            elif [ "$sr_tb" = keep ] && [ "$R_SSH" = keep ] && [ "$R_DEFAULT" = keep ] && [ "$R_WEBUPD" = keep ] && [ "$R_MCU" = keep ]; then
                 sr_status=noop
             fi
         fi
@@ -1100,6 +1149,16 @@ step_request() {
         on)  if printf 'on\n' | put_file "$WEB_UPDATE_FLAG"; then log "AWTRIX web update on"; else log "WARN: could not turn AWTRIX web update on"; fi ;;
         off) "$BB" rm -f "$WEB_UPDATE_FLAG" 2>/dev/null; "$BB" sync; log "AWTRIX web update off" ;;
     esac
+    sr_mcu=
+    case "$R_MCU" in
+        approve)
+            if apply_mcu_consent; then sr_mcu=approved; else sr_mcu=failed; fi ;;
+    esac
+    if [ "$sr_mcu" = failed ] && [ -z "$R_APPS" ] && [ "$sr_tb" != failed ] && [ "$sr_ssh" != failed ]; then
+        sr_status=failed
+        sr_reason=mcu_failed
+    fi
+    [ -n "$sr_mcu" ] && log "AWTRIX MCU consent $sr_mcu"
     # The pick goes last and only names something that can boot now (a listed
     # app whose generation failed to stage is not written).
     case "$R_DEFAULT" in
@@ -1114,6 +1173,7 @@ step_request() {
     "$BB" rm -rf "$WORK"
     WORK=""
 
+    AR_MCU="$sr_mcu"
     if [ -n "$sr_lines" ]; then
         while read -r sl_gen sl_status sl_reason sl_rc; do
             [ -n "$sl_gen" ] || continue
@@ -1125,6 +1185,7 @@ SR_EOF
     else
         add_result "$R_ID" - "$sr_status" "$sr_reason" "$sr_tb" "$sr_wifi" "$sr_ssh"
     fi
+    AR_MCU=
     flush_result
     finish_request
     log "request processed"

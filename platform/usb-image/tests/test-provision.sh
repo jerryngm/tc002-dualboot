@@ -11,7 +11,8 @@ DOCKER_IMAGE="${TC002_TEST_IMAGE:-debian:bookworm-slim}"
 for f in "${USB_IMG_DIR}/initramfs/tc002-provision" "${USB_IMG_DIR}/initramfs/init" \
          "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-usb-awtrix.sh" \
          "${USB_IMG_DIR}/overlay/usr/local/lib/tc002/awtrix-tc002-flash" \
-         "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-softboot-confirm.sh"; do
+         "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-softboot-confirm.sh" \
+         "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-mcu-report.sh"; do
     sh -n "$f"
 done
 bash -n "${USB_IMG_DIR}/build-usb-image.sh"
@@ -677,6 +678,120 @@ LBB
     ! grep -q UNSHARE "$T/lw/log" || fail "legacy must never get web update"
     rm -rf /data
     pass "launcher: web update off keeps todays bind; on runs the daemon in a private namespace with a fake slot and the helper overlay"
+
+
+    echo "==> /5 MCU consent request (approve, refuse, revoke)"
+    MSHA=$(printf "%064d" 1); ESHA=$(printf "%064d" 2)
+    stage_mcu() { # id record-body [schema]
+        printf "%s" "$2" > "$T/mcu.rec"
+        local s; s="$(sha256sum "$T/mcu.rec" | cut -d" " -f1)"
+        cp "$T/mcu.rec" "$T/boot/provision/pkg/$1.mcu"
+        printf "schema=tc002-provision/%s\nid=%s\napps=\ndefault_app=keep\ntoolbox=keep\nawtrix_mcu=approve\nawtrix_mcu_file=pkg/%s.mcu\nawtrix_mcu_sha256=%s\nawtrix_mcu_size=%s\n" \
+            "${3:-5}" "$1" "$1" "$s" "$(stat -c %s "$T/mcu.rec")" > "$T/boot/provision/request.txt"
+    }
+    GOODREC="$(printf "schema=1\nuid=ccc4b277a6e3\nvendor=V1.0.17\ntarget=13\nmanifest_sha256=%s\nextension_sha256=%s\n" $MSHA $ESHA)"
+    CONS="$T/data/tc002/apps/awtrix-mcu-consent"
+    newenv; stage_mcu $ID1 "$GOODREC"; prov boot
+    [ "$(cat "$CONS")" = "$GOODREC" ] || fail "consent not installed: $(res)"
+    grep -q "id=$ID1 gen=- status=staged reason=ok toolbox=keep wifi=keep ssh=keep mcu=approved" "$T/boot/provision/result.txt" || fail "approve result: $(res)"
+    [ -z "$(ls "$T/boot/provision/pkg")" ] || fail "consent record left on FAT"
+    newenv; stage_mcu $ID1 "$(printf "%s\n" "$GOODREC" | sed s/V1.0.17/V1.0.15/)"; prov boot
+    [ ! -e "$CONS" ] || fail "consent for an ineligible vendor version installed"
+    grep -q "status=failed reason=mcu_failed .* mcu=failed" "$T/boot/provision/result.txt" || fail "bad record result: $(res)"
+    newenv; stage_mcu $ID1 "$GOODREC$(printf "\nextra=1\n")"; prov boot
+    [ ! -e "$CONS" ] || fail "record with an unknown key installed"
+    newenv; stage_mcu $ID1 "$GOODREC" 4; prov boot
+    [ ! -e "$CONS" ] && grep -q "reason=bad_request" "$T/boot/provision/result.txt" || fail "/4 must refuse awtrix_mcu: $(res)"
+    newenv; printf "schema=tc002-provision/5\nid=%s\napps=\ndefault_app=keep\ntoolbox=keep\nawtrix_mcu=revoke\n" $ID2 > "$T/boot/provision/request.txt"
+    prov boot
+    [ ! -e "$CONS" ] && grep -q "reason=bad_request" "$T/boot/provision/result.txt" || fail "unknown awtrix_mcu value: $(res)"
+    newenv; stage_req $ID1; prov boot; prov commit
+    G="$T/data/tc002/apps/gens/$G1"
+    [ ! -e "$G/runtime/share/mcu" ] && [ -f "$G/withheld/share/mcu/fw.bin" ] || fail "share/mcu must stay withheld in every generation"
+    pass "/5 consent is validated and stored, refused on /4, a bad record or an unknown value, and never published by the provisioner"
+
+    echo "==> launcher MCU publication gate (stubbed busybox)"
+    MG=cccccccccccccccc-awtrix
+    MR=/data/tc002/apps/gens/$MG/runtime
+    MW=/data/tc002/apps/gens/$MG/withheld/share/mcu
+    rm -rf /data "$T/lw"; mkdir -p "$MR/bin" "$MW" "$T/lw/rel/bin" "$T/lw/devmtd" "$T/lw/helper" "$T/lw/net"
+    printf "#!/bin/sh\n" > "$MR/bin/awtrix-tc002d"; chmod 755 "$MR/bin/awtrix-tc002d"
+    printf "#!/bin/sh\necho \"DAEMON \$*\"\n" > "$T/lw/rel/bin/awtrix-tc002d"; chmod 755 "$T/lw/rel/bin/awtrix-tc002d"
+    printf "#!/bin/sh\n" > "$T/lw/helper/flash"; chmod 755 "$T/lw/helper/flash"
+    printf "{\"version\":13}\n" > "$MW/manifest.json"; printf "ext" > "$MW/extension.bin"; printf "lic" > "$MW/LICENSE.txt"
+    printf "x /sys/devices/soc0/soc/soc:usbotg/otg_role none rw 0 0\n" > "$T/lw/mounts"
+    printf "gen=%s\napp=awtrix\nroot=%s\n" $MG "$MR" > "$T/lw/ba"
+    printf "awtrix_committed=%s\n" $MG > "$T/lw/state"
+    printf "CC:C4:B2:77:A6:E3\n" > "$T/lw/net/address"
+    mkcons() { # manifest-sha extension-sha uid
+        printf "schema=1\nuid=%s\nvendor=V1.0.17\ntarget=13\nmanifest_sha256=%s\nextension_sha256=%s\n" "$3" "$1" "$2" > "$T/lw/consent"
+    }
+    MS="$(sha256sum "$MW/manifest.json" | cut -d" " -f1)"; ES="$(sha256sum "$MW/extension.bin" | cut -d" " -f1)"
+    mlaunch() { : > "$T/lw/log"; rm -rf "$T/lw/awup"; printf "x /sys/devices/soc0/soc/soc:usbotg/otg_role none rw 0 0\n" > "$T/lw/mounts"
+        TC002_LAUNCH_STATE="$T/lw/state" TC002_LAUNCH_MCU_CONSENT="$T/lw/consent" TC002_LAUNCH_MAC="$T/lw/net/address" \
+        TC002_LAUNCH_MAC_WAIT=0 wlaunch; }
+    published() { grep -q "MOUNT -t overlay overlay -o lowerdir=$T/lw/awup/shim:$MR $T/lw/rel" "$T/lw/log" && [ -f "$T/lw/awup/shim/share/mcu/manifest.json" ]; }
+    out="$(mlaunch)"
+    [ "$out" = "DAEMON --root $T/lw/rel --data /data/awtrix-ng --boot" ] || fail "no consent: daemon args: $out"
+    ! grep -q "UNSHARE" "$T/lw/log" || fail "no consent must keep the plain bind"
+    mkcons "$MS" "$ES" ccc4b277a6e3
+    out="$(mlaunch)"
+    [ "$out" = "DAEMON --root $T/lw/rel --data /data/awtrix-ng --boot" ] && published || fail "approved, committed, matching: must publish: $(cat "$T/lw/log")"
+    cmp -s "$T/lw/awup/shim/share/mcu/extension.bin" "$MW/extension.bin" && [ ! -e "$T/lw/awup/shim/bin/awtrix-tc002-flash" ] \
+        || fail "shim must hold the withheld files and no web update helper when web update is off"
+    ! grep -q "MOUNT -t tmpfs" "$T/lw/log" || fail "MCU alone must not fake the res slot"
+    printf "awtrix_committed=%s\nawtrix_trial=%s\n" bbbbbbbbbbbbbbbb-awtrix $MG > "$T/lw/state"; mlaunch >/dev/null
+    ! published || fail "a trial generation must never publish"
+    printf "awtrix_committed=%s\n" $MG > "$T/lw/state"
+    mkcons "$(printf "%064d" 3)" "$ES" ccc4b277a6e3; mlaunch >/dev/null
+    ! published || fail "manifest digest mismatch must not publish"
+    mkcons "$MS" "$ES" 001122334455; mlaunch >/dev/null
+    ! published || fail "another clock must not publish"
+    mkcons "$MS" "$ES" ccc4b277a6e3; rm "$T/lw/net/address"; mlaunch >/dev/null
+    ! published || fail "no MAC must not publish"
+    printf "CC:C4:B2:77:A6:E3\n" > "$T/lw/net/address"
+    rm "$MW/LICENSE.txt"; mlaunch >/dev/null
+    ! published || fail "incomplete withheld set must not publish"
+    printf "lic" > "$MW/LICENSE.txt"
+    echo on > "$T/lw/flag"; mlaunch >/dev/null
+    published && [ -x "$T/lw/awup/shim/bin/awtrix-tc002-flash" ] && grep -q "MOUNT -t tmpfs" "$T/lw/log" \
+        || fail "web update and MCU together share one shim: $(cat "$T/lw/log")"
+    rm -f "$T/lw/flag"
+    printf "gen=legacy\napp=awtrix\nroot=%s\n" "$MR" > "$T/lw/ba"; mlaunch >/dev/null
+    ! grep -q UNSHARE "$T/lw/log" || fail "legacy must never publish"
+    rm -rf /data
+    pass "launcher publishes share/mcu only for a committed generation, matching digests and the named clock"
+
+    echo "==> MCU state report and one-shot consent removal"
+    R=/src/overlay/usr/local/bin/tc002-mcu-report.sh
+    rm -rf "$T/mr"; mkdir -p "$T/mr/fat"
+    printf "gen=x\napp=awtrix\n" > "$T/mr/ba"; printf "CC:C4:B2:77:A6:E3\n" > "$T/mr/mac"
+    mkjson() { # installed-or-empty awaiting fwstatus pcm
+        local ext=""
+        [ -n "$1" ] && ext=",\"installed\":$1,\"buildTag\":3690530934,\"abi\":1,\"features\":11"
+        printf "{\"daemon\":{\"version\":\"1.3.0\"},\"mcu\":{\"path\":\"/dev/ttyS1\",\"version\":\"V1.0.17\",\"pcm\":{\"available\":%s,\"error\":\"\"},\"microphoneStream\":{\"available\":%s},\"firmware\":{\"status\":\"%s\",\"target\":13,\"attempts\":0,\"awaitingVerification\":%s%s},\"usbRaw\":1},\"runtime\":{\"version\":\"9.9.9\",\"uid\":\"ccc4b277a6e3\"}}\n" \
+            "$4" "$4" "$3" "$2" "$ext" > "$T/mr/json"
+    }
+    report() { TC002_MCU_BB=/bin/busybox TC002_MCU_BOOT_ACTIVE="$T/mr/ba" TC002_MCU_CONSENT="$T/mr/consent" \
+        TC002_MCU_CTL="cat $T/mr/json" TC002_MCU_MAC="$T/mr/mac" TC002_MCU_TRIES=1 TC002_MCU_DELAY=0 sh "$R" "$T/mr/fat"; }
+    ms() { sed -n "s/^$1=//p" "$T/mr/fat/mcu.status"; }
+    mkjson "" false unbundled false; report
+    [ "$(head -n1 "$T/mr/fat/mcu.status")" = schema=1 ] && [ "$(ms read)" = ok ] && [ "$(ms version)" = V1.0.17 ] && [ "$(ms uid)" = ccc4b277a6e3 ] && [ -z "$(ms installed)" ] \
+        && [ "$(ms pcm)" = 0 ] && [ "$(ms stream)" = 0 ] && [ "$(ms firmware)" = unbundled ] && [ "$(ms consent)" = none ] \
+        || fail "stock report: $(cat "$T/mr/fat/mcu.status")"
+    echo schema=1 > "$T/mr/consent"
+    mkjson "" true ready false; report
+    [ -f "$T/mr/consent" ] && [ "$(ms consent)" = published ] && [ "$(ms awaiting)" = 1 ] || fail "pending update must keep the consent: $(cat "$T/mr/fat/mcu.status")"
+    mkjson 13 true verifying true; report
+    [ -f "$T/mr/consent" ] || fail "awaiting verification must keep the consent"
+    mkjson 13 false current true; report
+    [ ! -e "$T/mr/consent" ] && [ "$(ms consent)" = done ] && [ "$(ms installed)" = 13 ] && [ "$(ms build_tag)" = 3690530934 ] \
+        && [ "$(ms pcm)" = 1 ] && [ "$(ms stream)" = 1 ] || fail "verified chip must end the consent: $(cat "$T/mr/fat/mcu.status")"
+    printf "garbage" > "$T/mr/json"; report
+    [ "$(ms read)" = failed ] && [ -z "$(ms version)" ] || fail "unreadable status must report read=failed"
+    printf "gen=x\napp=atomicstack\n" > "$T/mr/ba"; rm "$T/mr/fat/mcu.status"; report
+    [ ! -e "$T/mr/fat/mcu.status" ] || fail "no report unless AWTRIX runs"
+    pass "mcu.status reports facts only; consent ends once the chip is verified at the target build"
 
     echo "ALL TC002-PROVISION TESTS PASSED"
 '

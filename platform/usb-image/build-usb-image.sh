@@ -219,7 +219,7 @@ docker run --rm \
         cp /src/initramfs/tc002-provision "$WORK/initrd/bin/tc002-provision"
         cp /out/staging/bins/tc002-awup-unpack "$WORK/initrd/bin/tc002-awup-unpack"
         chmod 0755 "$WORK/initrd/bin/tc002-provision" "$WORK/initrd/bin/tc002-awup-unpack"
-        printf "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\n" > "$WORK/initrd/etc/tc002-provision"
+        printf "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\ntc002-provision/5\n" > "$WORK/initrd/etc/tc002-provision"
         chmod 0644 "$WORK/initrd/etc/tc002-provision"
 
         (
@@ -235,6 +235,7 @@ docker run --rm \
         cp /src/overlay/etc/otg_role_usb_device "$WORK/overlay/etc/otg_role_usb_device"
         cp /src/overlay/usr/local/bin/tc002-softboot-confirm.sh "$WORK/overlay/usr/local/bin/tc002-softboot-confirm.sh"
         cp /src/overlay/usr/local/bin/tc002-usb-awtrix.sh "$WORK/overlay/usr/local/bin/tc002-usb-awtrix.sh"
+        cp /src/overlay/usr/local/bin/tc002-mcu-report.sh "$WORK/overlay/usr/local/bin/tc002-mcu-report.sh"
         cp /src/overlay/usr/local/bin/tc002-ssh-keysave "$WORK/overlay/usr/local/bin/tc002-ssh-keysave"
         cp /src/overlay/usr/local/bin/tc002-ssh-diag "$WORK/overlay/usr/local/bin/tc002-ssh-diag"
         cp /src/initramfs/tc002-provision "$WORK/overlay/usr/local/bin/tc002-provision"
@@ -243,7 +244,7 @@ docker run --rm \
         cp /src/overlay/usr/local/share/tc002/rc.patch.awk "$WORK/overlay/usr/local/share/tc002/rc.patch.awk"
         chmod 0644 "$WORK/overlay/etc/usb-booted" "$WORK/overlay/usr/local/share/tc002/rc.patch.awk"
         chmod 0444 "$WORK/overlay/etc/otg_role_usb_device"
-        chmod 0755 "$WORK/overlay/usr/local/bin/tc002-softboot-confirm.sh" "$WORK/overlay/usr/local/bin/tc002-usb-awtrix.sh" "$WORK/overlay/usr/local/bin/tc002-ssh-keysave" "$WORK/overlay/usr/local/bin/tc002-ssh-diag" "$WORK/overlay/usr/local/bin/tc002-provision"
+        chmod 0755 "$WORK/overlay/usr/local/bin/tc002-softboot-confirm.sh" "$WORK/overlay/usr/local/bin/tc002-usb-awtrix.sh" "$WORK/overlay/usr/local/bin/tc002-mcu-report.sh" "$WORK/overlay/usr/local/bin/tc002-ssh-keysave" "$WORK/overlay/usr/local/bin/tc002-ssh-diag" "$WORK/overlay/usr/local/bin/tc002-provision"
 
         cp /out/staging/bins/tc002-stage1 "$WORK/overlay/usr/local/bin/tc002-stage1"
         cp /out/staging/bins/tc002-ramlog-tool "$WORK/overlay/usr/local/bin/tc002-ramlog-tool"
