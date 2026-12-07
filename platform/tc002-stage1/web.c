@@ -655,7 +655,7 @@ static void status_page(int fd, int dir, int auth, const struct session *session
             reply(fd, 200, "application/json", "", page);
         return;
     }
-    char form[1600];
+    char form[2048];
     struct buf fb = {form, sizeof form, 0, false};
     if (apps_known && apps.reverted >= 0)
         put(&fb, "<p><strong>%s did not start correctly last time; the clock went back to %s.</strong></p>",
@@ -684,6 +684,12 @@ static void status_page(int fd, int dir, int auth, const struct session *session
             session->token);
     else if (auth < 0)
         put(&fb, "<p>Credential storage unavailable. Check TC002BOOT.</p>");
+    if (session)
+        put(&fb,
+            " <form method=\"POST\" action=\"/rootfs\" style=\"display:inline\"><input type=\"hidden\" "
+            "name=\"token\" value=\"%s\"><button name=\"action\" value=\"restart\" title=\"Restart the "
+            "clock now in the same boot mode. Nothing else changes.\">Restart clock</button></form>",
+            session->token);
     else
         put(&fb,
             "<form method=\"POST\" action=\"/%s\"><label>%s <input name=\"password\" "
@@ -779,9 +785,24 @@ static bool handle(int fd, struct session *s) {
     else if (rootfs) {
         const char *why;
         int code;
+        bool restart = f.action && !strcmp(f.action, "restart");
         if (!signed_in || !f.token || strlen(f.token) != 64 || !switcher_ct_eq(f.token, s->token, 64))
             message(fd, 403, "Log in and submit the root filesystem form.\n");
-        else if (!usb_booted())
+        else if (restart && (f.mode || f.app || f.password || f.confirm))
+            message(fd, 400, "Unknown root filesystem action.\n");
+        else if (restart && switcher_replace_text(dir, "switcher.log", "restart\n"))
+            message(fd, 503, "Could not save the request.\n");
+        else if (restart) {
+            close(dir);
+            dir = -1;
+            if (r.accept && strstr(r.accept, "application/json"))
+                reply(fd, 200, "application/json", "", "{\"rebooting\":true}\n");
+            else
+                reply(fd, 200, "text/html; charset=utf-8", "",
+                      "<!doctype html><meta http-equiv=\"refresh\" content=\"15;url=/\"><p>Restarting the "
+                      "clock.</p>");
+            reboot_after = true;
+        } else if (!usb_booted())
             message(fd, 409, "Root filesystem controls are available when booted from USB.\n");
         else if (!f.action || f.mode || f.app || f.password)
             message(fd, 400, "Unknown root filesystem action.\n");

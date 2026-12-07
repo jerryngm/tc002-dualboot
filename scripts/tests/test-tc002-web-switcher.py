@@ -35,6 +35,8 @@ class SwitchForm(HTMLParser):
         self.action = None
         self.tokens = []
         self.rootfs_forms = []
+        self.restart_forms = []
+        self.form = None
         self.feed(html)
 
     @property
@@ -57,14 +59,19 @@ class SwitchForm(HTMLParser):
         attributes = dict(attributes)
         if tag == "form":
             self.action = attributes.get("action")
+            self.form = None
             if self.action == "/rootfs":
-                self.rootfs_forms.append(
-                    {"token": None, "hidden": {}, "buttons": [], "fields": [],
-                     "titles": {}, "submit_titles": []})
+                self.form = {"token": None, "hidden": {}, "buttons": [], "fields": [],
+                             "titles": {}, "submit_titles": []}
+                self.rootfs_forms.append(self.form)
         if tag == "input" and self.action == "/switch" and attributes.get("name") == "token":
             self.tokens.append(attributes["value"])
         if self.action == "/rootfs":
-            form = self.rootfs_forms[-1]
+            form = self.form
+            if tag == "button" and attributes.get("value") == "restart" and form in self.rootfs_forms:
+                # The Restart clock form is kept apart from the root filesystem controls.
+                self.rootfs_forms.remove(form)
+                self.restart_forms.append(form)
             if tag == "input" and attributes.get("type") == "hidden":
                 if attributes.get("name") == "token":
                     form["token"] = attributes["value"]
@@ -520,7 +527,9 @@ class SwitcherTests(unittest.TestCase):
             self.assertNotIn("SHOULD-NOT-SHOW", html)
             form = SwitchForm(html)
             self.assertEqual(form.rootfs_forms, [])
-            self.assertNotIn('action="/rootfs"', html)
+            # Only the Restart clock form posts to /rootfs in stock mode.
+            self.assertEqual(html.count('action="/rootfs"'), 1)
+            self.assertEqual(len(form.restart_forms), 1)
             self.assertIn("Recent results", html)
             self.assertIn("Stage1 state", html)
             self.assertIn("Microphone MCU", html)
@@ -1153,6 +1162,132 @@ class SwitcherTests(unittest.TestCase):
             self.assertEqual((self.media / "rootfs.safe").read_bytes(), b"safe\n")
         (self.rootfs / "mode").unlink()
         self.assertEqual(snapshot(self.rootfs), before)
+
+    def restart_post(self, port, cookie, token, fields=None, **headers):
+        return self.rootfs_post(port, cookie, token, {"action": "restart", **(fields or {})}, **headers)
+
+    def test_restart_button_is_shown_to_signed_in_sessions_only(self):
+        self.configure_password(OLD_PASSWORD)
+        for usb in (True, False):
+            self.use_usb(usb)
+            with self.subTest(usb=usb), self.server() as port:
+                for headers in ({}, {"Cookie": "tc002=" + "0" * 64}):
+                    html = request(port, "GET", "/", **headers)[2]
+                    self.assertNotIn("Restart clock", html)
+                    self.assertNotIn('value="restart"', html)
+                cookie, token, html = self.signed_in_page(port)
+                form = SwitchForm(html)
+                self.assertEqual(len(form.restart_forms), 1)
+                restart = form.restart_forms[0]
+                self.assertEqual(restart["token"], token)
+                self.assertEqual(restart["buttons"], [("action", "restart")])
+                self.assertTrue(restart["titles"]["restart"])
+                self.assertIn(">Restart clock</button>", html)
+                # The extra /rootfs form does not disturb the /switch tokens or portal forms.
+                self.assertEqual(form.tokens, [token])
+                self.assertNotIn("restart", [v for _, v in form.rootfs_buttons])
+                self.assertEqual(len(form.rootfs_forms), 2 if usb else 0)
+                self.assertLess(html.index("/switch"), html.index('value="restart"'))
+
+    def test_restart_post_writes_only_switcher_log_in_both_modes(self):
+        self.configure_password(OLD_PASSWORD)
+        self.write_rootfs("mode", "persistent\n")
+        self.boot_mode.write_bytes(b"usb\n")
+        for usb in (True, False):
+            for accept in (None, "application/json"):
+                self.use_usb(usb)
+                self.write_rootfs("mode", "persistent\n")
+                self.write_rootfs("held", "")
+                before = snapshot(self.rootfs)
+                for path in self.media.iterdir():
+                    if path.name not in ("switcher.auth", "boot.mode"):
+                        path.unlink()
+                with self.subTest(usb=usb, accept=accept), self.server() as port:
+                    cookie, token = self.login(port, OLD_PASSWORD)
+                    headers = {"Accept": accept} if accept else {}
+                    status, response_headers, body = self.restart_post(port, cookie, token, **headers)
+                    self.assertEqual(status, 200, body)
+                    if accept:
+                        self.assertEqual(json.loads(body), {"rebooting": True})
+                        self.assertTrue(response_headers["Content-Type"].startswith("application/json"))
+                    else:
+                        self.assertIn("Restarting the clock.", body)
+                    self.assertEqual(self.reboot_skips(), 1)
+                self.assertEqual((self.media / "switcher.log").read_bytes(), b"restart\n")
+                self.assertEqual(self.media_files(), {"switcher.auth", "boot.mode", "switcher.log"})
+                self.assertEqual(self.boot_mode.read_bytes(), b"usb\n")
+                self.assertEqual(snapshot(self.rootfs), before)
+
+    def test_restart_post_leaves_boot_mode_absent(self):
+        self.configure_password(OLD_PASSWORD)
+        self.use_usb(False)
+        with self.server() as port:
+            cookie, token = self.login(port, OLD_PASSWORD)
+            self.assertEqual(self.restart_post(port, cookie, token)[0], 200)
+        self.assertFalse(self.boot_mode.exists())
+        self.assertEqual(self.media_files(), {"switcher.auth", "switcher.log"})
+
+    def test_restart_requires_session_token_and_origin(self):
+        self.configure_password(OLD_PASSWORD)
+        for usb in (True, False):
+            self.use_usb(usb)
+            (self.media / "switcher.log").unlink(missing_ok=True)
+            with self.subTest(usb=usb), self.server() as port:
+                cookie, token = self.login(port, OLD_PASSWORD)
+                form = {"action": "restart", "token": token}
+                self.assertEqual(request(port, "POST", "/rootfs", form)[0], 403)
+                self.assertEqual(request(port, "POST", "/rootfs", {"action": "restart"},
+                                         Cookie=cookie)[0], 403)
+                for bad in ("wrong", token[:-1], token[:-1] + ("0" if token[-1] != "0" else "1"), ""):
+                    self.assertEqual(request(port, "POST", "/rootfs", {**form, "token": bad},
+                                             Cookie=cookie)[0], 403, bad)
+                self.assertEqual(request(port, "POST", "/rootfs", form, Cookie=cookie,
+                                         Origin="http://example.invalid")[0], 403)
+                encoded = urlencode(form)
+                raw = (
+                    f"POST /rootfs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n"
+                    f"Content-Type: application/x-www-form-urlencoded\r\n"
+                    f"Content-Length: {len(encoded)}\r\nConnection: close\r\n\r\n{encoded}"
+                ).encode()
+                with socket.create_connection(("127.0.0.1", port), timeout=HTTP_IO_TIMEOUT) as sock:
+                    sock.sendall(raw)
+                    response = http.client.HTTPResponse(sock)
+                    response.begin()
+                    self.assertEqual(response.status, 403, response.read())
+                self.assertEqual(self.media_files(), {"switcher.auth"})
+                self.assertEqual(self.reboot_skips(), 0)
+                self.assertEqual(request(port, "POST", "/rootfs", form, Cookie=cookie)[0], 200)
+
+    def test_restart_with_extra_fields_is_rejected(self):
+        self.configure_password(OLD_PASSWORD)
+        for usb in (True, False):
+            self.use_usb(usb)
+            with self.subTest(usb=usb), self.server() as port:
+                cookie, token = self.login(port, OLD_PASSWORD)
+                for extra in ({"mode": "stock"}, {"mode": "usb"}, {"app": "awtrix"},
+                              {"password": OLD_PASSWORD}, {"confirm": "RESET"}, {"confirm": ""},
+                              {"mode": "usb", "app": "awtrix", "confirm": "RESET"}):
+                    with self.subTest(extra=extra):
+                        result = self.restart_post(port, cookie, token, extra)
+                        self.assertEqual(result[0], 400, result)
+                self.assertEqual(self.media_files(), {"switcher.auth"})
+                self.assertFalse(self.boot_mode.exists())
+                self.assertEqual(self.reboot_skips(), 0)
+
+    def test_restart_does_not_modify_rootfs_directory(self):
+        self.configure_password(OLD_PASSWORD)
+        self.use_usb()
+        self.write_rootfs("mode", "persistent\n")
+        self.write_rootfs("status", "ok\n")
+        self.write_rootfs("held", "")
+        self.write_rootfs("shadowed/3/list", "a\n")
+        before = snapshot(self.rootfs)
+        with self.server() as port:
+            cookie, token = self.login(port, OLD_PASSWORD)
+            for fields in ({}, {"mode": "stock"}, {"confirm": "RESET"}):
+                self.restart_post(port, cookie, token, fields)
+        self.assertEqual(snapshot(self.rootfs), before)
+        self.assertFalse(self.boot_mode.exists())
 
 
 if __name__ == "__main__":
