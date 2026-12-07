@@ -11,6 +11,7 @@ DOCKER_IMAGE="${TC002_TEST_IMAGE:-debian:bookworm-slim}"
 
 for f in "${USB_IMG_DIR}/initramfs/tc002-rootfs" "${USB_IMG_DIR}/initramfs/tc002-provision" \
          "${USB_IMG_DIR}/initramfs/init" \
+         "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-rootfs-notice" \
          "${USB_IMG_DIR}/overlay/usr/local/bin/tc002-softboot-confirm.sh"; do
     sh -n "$f"
 done
@@ -83,7 +84,9 @@ echo edit > "$R/upper/new-file"
 [ "$(st)" = "rootfs=safe rootfs_reason=unconfirmed_boot rootfs_shadowed=0" ] || fail "status: $(st)"
 [ -f "$R/upper/new-file" ] || fail "safe mode must keep the changes on disk"
 confirm
-[ "$(rfs)" = "$PERSEL" ] || fail "a confirmed boot re-enables persistent"
+[ "$(rfs)" = "$TMPSEL" ] && grep -q "reason=held" "$R/status" || fail "a confirmed safe boot keeps the hold: $(st)"
+rm "$R/held"; confirm
+[ "$(rfs)" = "$PERSEL" ] || fail "releasing the hold re-enables persistent"
 confirm
 n1="$(res | wc -l)"
 for i in 1 2 3; do [ "$(rfs)" = "$PERSEL" ] || fail "repeat $i"; confirm; done
@@ -179,6 +182,57 @@ res | grep -q "rootfs=safe rootfs_reason=overlay_mount_failed" || fail "demote m
 [ "$(rfs)" = "$PERSEL" ] || fail "the boot after a demote tries persistent again"
 pass "missing/unusable ext4, opaque tool failure, entry cap, bad mode file, missing FAT and a failed overlay mount fall back safely and report once"
 
+echo "==> hold after an unconfirmed boot"
+newenv; mode persistent; rfs >/dev/null
+[ ! -e "$R/held" ] || fail "a healthy first boot must not hold"
+[ "$(rfs)" = "$TMPSEL" ] && [ "$(cat "$R/held")" = unconfirmed_boot ] || fail "unconfirmed boot must write held: $(st)"
+[ "$(st)" = "rootfs=safe rootfs_reason=unconfirmed_boot rootfs_shadowed=0" ] || fail "status: $(st)"
+[ ! -e "$R/held.tmp" ] || fail "held tmp file left behind"
+confirm
+for i in 1 2 3; do
+    [ "$(rfs)" = "$TMPSEL" ] && [ "$(st)" = "rootfs=safe rootfs_reason=held rootfs_shadowed=0" ] || fail "held boot $i: $(st)"
+    confirm
+done
+[ "$(res | grep -c "rootfs_reason=held")" = 1 ] || fail "a repeating held state is reported once: $(res)"
+[ -e "$R/upper" ] && [ ! -e "$R/pending" ] || fail "held keeps the layer and never sets pending"
+# Resume marker: consumed, clears held, next boot is persistent.
+touch "$T/boot/rootfs.resume"
+[ "$(rfs)" = "$PERSEL" ] && [ ! -e "$T/boot/rootfs.resume" ] && [ ! -e "$R/held" ] || fail "resume must clear held and be consumed: $(st)"
+res | tail -n 1 | grep -q "rootfs=persistent rootfs_reason=ok" || fail "resume must report: $(res)"
+confirm; [ "$(rfs)" = "$PERSEL" ] && [ ! -e "$R/held" ] || fail "persistent stays persistent after resume"
+# A held boot that never confirmed leaves pending; resume must not re-hold at once.
+printf 'unconfirmed_boot\n' > "$R/held"; echo boot > "$R/pending"
+touch "$T/boot/rootfs.resume"
+[ "$(rfs)" = "$PERSEL" ] && [ ! -e "$R/held" ] || fail "resume with a stale pending must boot persistent: $(st)"
+confirm
+# Reset clears held.
+newenv; mode persistent; rfs >/dev/null; rfs >/dev/null; [ -e "$R/held" ] || fail "setup held"
+touch "$T/boot/rootfs.reset"
+[ "$(rfs)" = "$PERSEL" ] && [ ! -e "$R/held" ] || fail "reset must clear held: $(st)"
+# A failed reset keeps held.
+newenv; mode persistent; rfs >/dev/null; rfs >/dev/null; echo x > "$R/trash"
+touch "$T/boot/rootfs.reset"; rfs >/dev/null
+[ -e "$R/held" ] || fail "a failed reset must keep held"
+# Clean keeps held; switching back stays held; demote does not create it.
+newenv; mode persistent; rfs >/dev/null; rfs >/dev/null; mode clean
+[ "$(rfs)" = "$TMPSEL" ] && [ -e "$R/held" ] || fail "clean must not touch held"
+mode persistent
+[ "$(rfs)" = "$TMPSEL" ] && [ "$(st)" = "rootfs=safe rootfs_reason=held rootfs_shadowed=0" ] || fail "persistent again stays held: $(st)"
+newenv; mode persistent; rfs >/dev/null; rfs demote overlay_mount_failed >/dev/null
+[ ! -e "$R/held" ] || fail "demote must not create held"
+# SSH: removing the file releases the hold.
+newenv; mode persistent; rfs >/dev/null; rfs >/dev/null; confirm
+rm "$R/held"
+[ "$(rfs)" = "$PERSEL" ] || fail "rm held must release: $(st)"
+# Safe marker with held reports safe_marker.
+newenv; mode persistent; rfs >/dev/null; rfs >/dev/null; confirm
+touch "$T/boot/rootfs.safe"
+[ "$(rfs)" = "$TMPSEL" ] && [ "$(st)" = "rootfs=safe rootfs_reason=safe_marker rootfs_shadowed=0" ] && [ -e "$R/held" ] || fail "safe marker over held: $(st)"
+# A failed held write is still a safe boot.
+newenv; mode persistent; rfs >/dev/null; mkdir -p "$R/held.tmp"
+[ "$(rfs)" = "$TMPSEL" ] && [ "$(st)" = "rootfs=safe rootfs_reason=unconfirmed_boot rootfs_shadowed=0" ] || fail "unwritable held: $(st)"
+pass "unconfirmed boot writes held; held keeps every boot safe and reports once; resume, reset and rm clear it; clean keeps it"
+
 echo "==> tc002-provision/6 rootfs key"
 pnew() { rm -rf "$T/data" "$T/boot"; mkdir -p "$T/data/awtrix-ng" "$T/boot/provision/pkg"; echo "softboot=1" > "$T/cmdline"; }
 prov() {
@@ -199,6 +253,12 @@ pnew; req 6 $ID1 bogus; prov boot
 pnew; req 6 $ID1 keep; prov boot
 [ ! -e "$R/mode" ] && grep -q "status=noop" "$T/boot/provision/result.txt" || fail "rootfs=keep alone is a noop: $(res)"
 pass "/6 records clean|persistent, reports rootfs_mode, and /5 or bad values are refused"
+pnew; mkdir -p "$R"; echo unconfirmed_boot > "$R/held"; echo persistent > "$R/mode"
+req 6 $ID1 clean; prov boot
+[ -e "$R/held" ] || fail "rootfs=clean must keep held"
+req 6 $ID2 persistent; prov boot
+[ ! -e "$R/held" ] && [ "$(cat "$R/mode")" = persistent ] || fail "rootfs=persistent must clear held: $(res)"
+pass "/6 rootfs=persistent clears held; rootfs=clean keeps it"
 
 echo "==> rc.local.d service step"
 printf "#!/bin/sh\necho stock\nsetprop ctl.start zkdisp\n" > "$T/ssd_init.sh"
@@ -219,7 +279,59 @@ rm -f /tmp/rcl.out; /bin/busybox sh "$T/step.sh"; sleep 1
 echo "rootfs=safe rootfs_reason=unconfirmed_boot rootfs_shadowed=0" > /data/tc002/rootfs/status
 rm -f /tmp/rcl.out; /bin/busybox sh "$T/step.sh"; sleep 1
 [ ! -e /tmp/rcl.out ] || fail "safe mode must skip rc.local.d"
+echo "rootfs=safe rootfs_reason=held rootfs_shadowed=0" > /data/tc002/rootfs/status
+rm -f /tmp/rcl.out; /bin/busybox sh "$T/step.sh"; sleep 1
+[ ! -e /tmp/rcl.out ] || fail "held status must skip rc.local.d"
 pass "rc.local.d runs executable scripts in name order after project services, logs failures, skipped in safe mode"
+
+echo "==> on-panel notice"
+NOTICE=/src/overlay/usr/local/bin/tc002-rootfs-notice
+NR="$T/nr"; NLOG="$T/nbb.log"
+cat > "$T/bin/bbstub" <<'EOF'
+#!/bin/sh
+# Logs each applet call; wget of /api/v1/device succeeds only while $NAPIUP exists.
+echo "$*" >> "$NLOG"
+case "$1" in
+    sleep) exit 0 ;;
+    wget)
+        case "$*" in
+            *--post-data*) [ -e "$NFAILPOST" ] && exit 1; exit 0 ;;
+            */api/v1/device*) [ -e "$NAPIUP" ] && exit 0; exit 1 ;;
+        esac ;;
+esac
+exit 0
+EOF
+chmod 755 "$T/bin/bbstub"
+notice() { # status line ("" = no file); leaves $NLOG
+    rm -rf "$NR" "$NLOG"; mkdir -p "$NR"
+    [ -z "$1" ] || echo "$1" > "$NR/status"
+    NLOG="$NLOG" NAPIUP="$T/api-up" NFAILPOST="$T/post-fail" BB="$T/bin/bbstub" TC002_ROOTFS_DIR="$NR" \
+    TC002_NOTICE_API=http://x TC002_NOTICE_TRIES=5 TC002_NOTICE_SLEEP=0 /bin/busybox sh "$NOTICE" > "$T/notice.out" || fail "the notice must never fail"
+}
+posts() { grep -c "post-data" "$NLOG" 2>/dev/null || true; }
+touch "$T/api-up"; rm -f "$T/post-fail"
+notice "rootfs=safe rootfs_reason=held rootfs_shadowed=0"
+[ "$(posts)" = 1 ] && grep -q 'X-HTTP-Method-Override: PUT' "$NLOG" && grep -q '{"text":"SAFE BOOT - ROOT CHANGES OFF","textColor":"#FF0000"}' "$NLOG" && grep -q 'http://x/api/v1/apps/pushed/tc002rootfs' "$NLOG" || fail "red notice: $(cat "$NLOG")"
+for r in unconfirmed_boot safe_marker data_unusable overlay_failed; do
+    notice "rootfs=safe rootfs_reason=$r rootfs_shadowed=0"; [ "$(posts)" = 1 ] || fail "safe/$r must notify"
+done
+notice "rootfs=persistent rootfs_reason=ok rootfs_shadowed=3"
+grep -q '{"text":"ROOTFS: 3 FILES RESTORED","textColor":"#FFA500"}' "$NLOG" && [ "$(posts)" = 1 ] || fail "amber notice: $(cat "$NLOG")"
+notice "rootfs=persistent rootfs_reason=ok rootfs_shadowed=0"
+[ ! -e "$NLOG" ] || fail "persistent with nothing restored must stay silent: $(cat "$NLOG")"
+notice "rootfs=clean rootfs_reason=ok rootfs_shadowed=0"
+[ ! -e "$NLOG" ] || fail "clean must stay silent"
+notice ""
+[ ! -e "$NLOG" ] || fail "missing status must stay silent"
+notice "garbage"
+[ ! -e "$NLOG" ] || fail "unknown status must stay silent"
+rm -f "$T/api-up"
+notice "rootfs=safe rootfs_reason=held rootfs_shadowed=0"
+[ "$(posts)" = 0 ] && [ "$(grep -c 'api/v1/device' "$NLOG")" = 5 ] || fail "API never ready must be bounded without a POST: $(cat "$NLOG")"
+touch "$T/api-up" "$T/post-fail"
+notice "rootfs=safe rootfs_reason=held rootfs_shadowed=0"
+grep -q "not accepted" "$T/notice.out" || fail "a refused POST is logged: $(cat "$T/notice.out")"
+pass "notice: red for safe, amber for restored files, silent for clean/none/zero, bounded wait without POST, never fails"
 
 echo "ALL TC002-ROOTFS TESTS PASSED"
 TEST_EOF

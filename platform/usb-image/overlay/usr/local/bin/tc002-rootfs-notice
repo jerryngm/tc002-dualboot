@@ -1,0 +1,64 @@
+#!/bin/sh
+# tc002-rootfs-notice: shows the root filesystem state on the AWTRIX panel.
+#
+# Reads /data/tc002/rootfs/status (written by tc002-rootfs at boot) and, when
+# the root is not the plain persistent one, pushes a custom app into the AWTRIX
+# rotation:
+#   rootfs=safe ...                                   red   SAFE BOOT - ROOT CHANGES OFF
+#   rootfs=persistent rootfs_reason=ok shadowed=N>0   amber ROOTFS: N FILES RESTORED
+# Clean mode, a missing status and a persistent boot with nothing restored show
+# nothing. Waits a bounded time for the AWTRIX API; never fails, logs to stdout.
+#
+# Overrides (tests): TC002_ROOTFS_DIR, TC002_NOTICE_API, TC002_NOTICE_TRIES,
+# TC002_NOTICE_SLEEP, BB.
+
+BB="${BB:-/usr/local/bin/busybox}"
+[ -x "$BB" ] || BB=/bin/busybox
+R="${TC002_ROOTFS_DIR:-/data/tc002/rootfs}"
+API="${TC002_NOTICE_API:-http://127.0.0.1}"
+TRIES="${TC002_NOTICE_TRIES:-60}"
+NAP="${TC002_NOTICE_SLEEP:-2}"
+
+log() { echo "[tc002-rootfs-notice] $*"; }
+
+line=
+[ -f "$R/status" ] && read -r line < "$R/status" 2>/dev/null
+case "$line" in
+    "rootfs=safe "*)
+        text="SAFE BOOT - ROOT CHANGES OFF"
+        color="#FF0000"
+        ;;
+    "rootfs=persistent rootfs_reason=ok rootfs_shadowed="*)
+        n="${line#*rootfs_shadowed=}"
+        case "$n" in ''|*[!0-9]*|0) log "nothing to show"; exit 0 ;; esac
+        text="ROOTFS: $n FILES RESTORED"
+        color="#FFA500"
+        ;;
+    *) log "nothing to show"; exit 0 ;;
+esac
+
+i=0
+ready=0
+while [ "$i" -lt "$TRIES" ]; do
+    if "$BB" wget -q -T 3 -O /dev/null "$API/api/v1/device" 2>/dev/null; then
+        ready=1
+        break
+    fi
+    i=$((i + 1))
+    "$BB" sleep "$NAP"
+done
+if [ "$ready" != 1 ]; then
+    log "AWTRIX API not ready; no notice"
+    exit 0
+fi
+
+if "$BB" wget -q -T 3 -O /dev/null \
+    --header "X-HTTP-Method-Override: PUT" \
+    --header "Content-Type: application/json" \
+    --post-data "{\"text\":\"$text\",\"textColor\":\"$color\"}" \
+    "$API/api/v1/apps/pushed/tc002rootfs" 2>/dev/null; then
+    log "notice sent: $text"
+else
+    log "notice not accepted"
+fi
+exit 0

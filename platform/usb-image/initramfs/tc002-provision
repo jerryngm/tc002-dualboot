@@ -1060,11 +1060,14 @@ apply_mcu_consent() {
 }
 
 # Records the root filesystem mode; tc002-rootfs reads it later in this boot.
-# Switching to clean keeps an existing upper layer on disk, unused.
+# Switching to clean keeps an existing upper layer on disk, unused, and keeps a
+# hold; switching to persistent clears the hold.
 apply_rootfs_mode() {
     "$BB" mkdir -p "$ROOTFS_DIR" 2>/dev/null || return 1
     "$BB" chmod 0700 "$ROOTFS_DIR" 2>/dev/null || return 1
-    printf '%s\n' "$R_ROOTFS" | put_file "$ROOTFS_DIR/mode"
+    printf '%s\n' "$R_ROOTFS" | put_file "$ROOTFS_DIR/mode" || return 1
+    [ "$R_ROOTFS" = persistent ] && "$BB" rm -f "$ROOTFS_DIR/held" 2>/dev/null
+    return 0
 }
 
 finish_request() { # rename request, drop named packages

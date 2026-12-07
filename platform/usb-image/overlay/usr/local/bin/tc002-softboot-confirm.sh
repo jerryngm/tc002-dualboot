@@ -293,6 +293,13 @@ if [ -d "$ROOTFS_DIR" ]; then
     fi
 fi
 
+# Tell the user on the panel when the root is not the plain persistent one
+# (held, safe, files restored). Only AWTRIX shows it; held is left untouched.
+if [ "${ba_app:-}" = "awtrix" ] && [ -x /usr/local/bin/tc002-rootfs-notice ]; then
+    "$BB" mkdir -p /tmp/log 2>/dev/null
+    /usr/local/bin/tc002-rootfs-notice </dev/null >/tmp/log/rootfs-notice.log 2>&1 &
+fi
+
 # Report the AWTRIX microphone MCU state for setup and end a fulfilled MCU
 # consent. Facts only; never blocks last=ok.
 if [ -x /usr/local/bin/tc002-mcu-report.sh ]; then

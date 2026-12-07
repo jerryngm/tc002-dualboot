@@ -15,11 +15,17 @@
 #   persistent         upper/ and work/ on ext4, so root changes are kept.
 #                      Falls back to tmpfs ("safe") for one boot when the
 #                      previous persistent boot never confirmed (pending), when
-#                      FAT tc002boot/rootfs.safe exists, or when the ext4 layer
-#                      cannot be prepared. Safe mode keeps the changes on disk.
+#                      FAT tc002boot/rootfs.safe exists, when the layer is held,
+#                      or when the ext4 layer cannot be prepared. Safe mode
+#                      keeps the changes on disk.
+# An unconfirmed persistent boot also writes tc002/rootfs/held. While it
+# exists every boot is safe (reason held), even after a confirmed safe boot
+# deleted pending, so a broken layer is not tried again on its own. The hold
+# is cleared by FAT tc002boot/rootfs.resume, by rootfs.reset, by a request that
+# sets the mode to persistent (tc002-provision), or by deleting the file.
 # FAT tc002boot/rootfs.reset moves upper/ and work/ into trash/ (two renames);
 # tc002-softboot-confirm.sh empties trash/ and deletes pending after a
-# confirmed healthy boot.
+# confirmed healthy boot (it never deletes held).
 #
 # Project files always win: every upper entry at a path that the project layer
 # provides (a file, a symlink, a whiteout or another type over a directory) is
@@ -102,8 +108,15 @@ do_reset() {
         to_trash "$R/$dr_d" "$dr_d" || dr_ok=1
     done
     [ "$dr_ok" = 0 ] && "$BB" rm -f "$R/pending" 2>/dev/null
+    [ "$dr_ok" = 0 ] && "$BB" rm -f "$R/held" 2>/dev/null
     "$BB" sync
     return $dr_ok
+}
+
+write_held() {
+    printf 'unconfirmed_boot\n' > "$R/held.tmp" 2>/dev/null && "$BB" mv -f "$R/held.tmp" "$R/held" 2>/dev/null && return 0
+    "$BB" rm -f "$R/held.tmp" 2>/dev/null
+    return 1
 }
 
 prepare_dirs() {
@@ -232,9 +245,11 @@ do_boot() {
     event=0
     want_reset=0
     want_safe=0
+    want_resume=0
     if [ -n "$BOOT" ] && [ -d "$BOOT" ]; then
         [ -e "$BOOT/rootfs.reset" ] && want_reset=1
         [ -e "$BOOT/rootfs.safe" ] && want_safe=1
+        [ -e "$BOOT/rootfs.resume" ] && want_resume=1
     fi
 
     [ -d "$R" ] && "$BB" chmod 0700 "$R" 2>/dev/null
@@ -273,14 +288,29 @@ do_boot() {
         event=1
         "$BB" rm -rf "$BOOT/rootfs.safe" 2>/dev/null
     fi
+    if [ "$want_resume" = 1 ]; then
+        event=1
+        "$BB" rm -rf "$BOOT/rootfs.resume" 2>/dev/null
+        # A marker that cannot be removed would release the hold on every
+        # boot, so keep the hold then. Resume also drops a stale pending left
+        # by an unconfirmed held boot; otherwise it would re-hold at once.
+        if [ -e "$BOOT/rootfs.resume" ]; then
+            log "WARN: could not remove rootfs.resume; hold kept"
+        else
+            "$BB" rm -f "$R/held" "$R/pending" 2>/dev/null
+        fi
+    fi
 
     if [ "$mode" = persistent ]; then
         if [ "$reason" = reset_failed ]; then
             status=safe
         elif [ "$want_safe" = 1 ]; then
             status=safe; reason=safe_marker
+        elif [ -e "$R/held" ]; then
+            status=safe; reason=held
         elif [ -e "$R/pending" ]; then
             status=safe; reason=unconfirmed_boot
+            write_held || log "WARN: could not write held"
         elif [ ! -f "$DATA/.tc002data-ready" ] || ! prepare_dirs; then
             status=safe; reason=data_unusable
         elif ! shadow_project; then
