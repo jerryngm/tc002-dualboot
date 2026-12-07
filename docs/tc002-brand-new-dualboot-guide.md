@@ -140,6 +140,30 @@ What happens next:
 2. AWTRIX gets the update only when it runs a **confirmed** setup, never a trial, and only on the named clock. Keep the clock **on its dock** with network access. AWTRIX fetches the vendor original, flashes the chip, and the clock restarts by itself.
 3. After the next healthy boot, the preview reports the chip as already supported, and the approval is removed automatically.
 
+### Root filesystem: clean or persistent
+
+> [!NOTE]
+> Persistent mode needs the current USB boot image (request schema `tc002-provision/6`). Verified on a clock on 2026-12-07: edits survive reboots, project files win, automatic and FAT safe boot, and FAT reset. Power-cut and full-disk behavior is not yet verified on hardware.
+
+The USB OS root (`/`) is the stock read-only system plus a project layer, with a writable layer on top.
+- **Clean (default):** the writable layer is RAM. Changes to `/` are lost at every reboot, as before.
+- **Persistent:** the writable layer lives on TC002DATA, so changes to `/` survive reboots. The stock files underneath are never modified.
+
+Choose in guided setup ("How should the USB system treat changes to its root filesystem?") or with `--rootfs keep|clean|persistent`. `keep` (the default) leaves the drive's current mode, which is Clean on a new drive:
+
+```sh
+tc002-tool setup --usb-volume /Volumes/TC002BOOT --toolbox neither --rootfs persistent
+```
+
+**What persists and where.**
+- **Your changes to `/`:** an overlay layer in `/data/tc002/rootfs/upper`. Never edit it directly while the USB OS runs; overlayfs does not support that. Change files through `/`.
+- **Project-owned files always win.** A path that the project layer provides (for example `/etc/init.rc`, `/bin/ssd_init.sh`) is restored every boot. Your copy is moved to `/data/tc002/rootfs/shadowed/<n>/`, with a `list` of what moved. The newest 3 sets are kept. This keeps a user edit from disabling SSH, the watchdog confirm or the app launcher.
+- **Startup changes:** put executable scripts in `/data/etc/rc.local.d/`. They run in name order, in the background, after the project services. A failing script never fails the boot. They are skipped in safe mode. The log is `/tmp/log/rc.local.d.log`.
+- **Still read-only:** `/config`, `/res` and `/mnt/nor-data`.
+- **Switching back to Clean** keeps the persistent layer on disk, unused, until a reset.
+
+**Where to read the result.** After a boot where a marker was used or the state line changed from the previous boot, `tc002boot/provision/result.txt` gets a line `rootfs=clean|persistent|safe rootfs_reason=<reason> rootfs_shadowed=<n>`. A setup request also adds `rootfs_mode=` to its result line. On the clock, the last line is in `/data/tc002/rootfs/status`. The reason words are defined in [the provisioning contract](../plans/261205-1012-tc002-installer-options/usb-provision-contract.md#revision-6-2026-12-07-persistent-root-filesystem).
+
 > [!NOTE]
 > **Planned `tc002-tool` Feature (Roadmap):** An interactive USB payload selector/downloader is planned for `tc002-tool` (and the upcoming `cmd/tc002-gui` desktop app) during USB setup — prompting whether to automatically download and install the latest AWTRIX NG release or future OS payloads directly onto the USB drive.
 
@@ -157,6 +181,12 @@ What happens next:
    tc002-tool ramlog-dump --host <TC002_IP>
    ```
    *(You can also inspect `tc002boot/state.txt` and `tc002boot/logs/stage1.log` directly on the FAT32 `TC002BOOT` partition from any computer, or create `tc002boot/boot.once` for a single trial boot without incrementing `attempts`. If a USB app update failed and the clock fell back to stock (`last=giveup`), that one trial boots the last working version of the app and, once it is healthy, resets `attempts` to 0.)*
+
+4. **Root filesystem recovery (persistent mode):**
+   - **Automatic safe mode:** if a persistent boot never confirms healthy, the next boot uses the clean RAM layer for that boot (`rootfs=safe rootfs_reason=unconfirmed_boot`). That fits within `max_attempts`. Your changes stay on disk; fix them over SSH, or reset.
+   - **From any PC, with only the FAT partition:** `tc002-tool rootfs reset --usb-volume <TC002BOOT root>` discards the persistent layer on the next USB boot (it is moved aside and deleted after a healthy boot). `tc002-tool rootfs safe-boot --usb-volume <TC002BOOT root>` boots once without it. Both write marker files; you can create them by hand: `tc002boot/rootfs.reset`, `tc002boot/rootfs.safe` (any content). After `last=giveup`, also create `tc002boot/boot.once`; `safe-boot` writes it for you.
+   - **One at a time:** if an app trial is also pending, the app rollback and safe mode both apply on the same boot, so the cause is ambiguous by design. Retry one change at a time.
+   - **Result:** read the `rootfs=` line in `tc002boot/provision/result.txt`.
 
 ---
 
