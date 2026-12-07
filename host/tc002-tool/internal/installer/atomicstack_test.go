@@ -271,7 +271,7 @@ func TestStageAtomicstackOnly(t *testing.T) {
 	if strings.Join(keys, " ") != want {
 		t.Fatalf("keys = %v", keys)
 	}
-	if kv["schema"] != "tc002-provision/4" || kv["apps"] != "atomicstack" || kv["default_app"] != "atomicstack" ||
+	if kv["schema"] != "tc002-provision/5" || kv["apps"] != "atomicstack" || kv["default_app"] != "atomicstack" ||
 		kv["atomicstack_tag"] != "v0.3.8" || kv["atomicstack_timezone"] != "Australia/Sydney" ||
 		kv["atomicstack_ntp"] != DefaultAtomicstackNTP || kv["toolbox"] != "keep" {
 		t.Fatalf("request = %v", kv)

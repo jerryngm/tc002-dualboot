@@ -92,7 +92,7 @@ func makeMedia(t *testing.T, archive []byte, digestOverride string) string {
 }
 
 // markerBody is what current media carry: every accepted schema, one per line.
-const markerBody = "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\n"
+const markerBody = "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\ntc002-provision/5\n"
 
 func goodArchive() []byte {
 	return cpioArchive(
@@ -115,8 +115,9 @@ func TestDetectProvisioningSupport(t *testing.T) {
 		{"odd-length-data-alignment", cpioArchive(
 			newcEntry("etc/other", 0o100644, []byte("abc")),
 			newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody))), true},
-		{"only /4", marker("tc002-provision/4\n"), true},
-		{"/4 then a later schema", marker("tc002-provision/4\ntc002-provision/5\n"), true},
+		{"only /5", marker("tc002-provision/5\n"), true},
+		{"/5 then a later schema", marker("tc002-provision/5\ntc002-provision/6\n"), true},
+		{"/4 only", marker("tc002-provision/4\n"), false},
 		{"/3 only", marker("tc002-provision/3\n"), false},
 		{"missing", cpioArchive(newcEntry("etc/other", 0o100644, []byte("x"))), false},
 		{"/1 only", marker("tc002-provision/1\n"), false},
@@ -124,7 +125,7 @@ func TestDetectProvisioningSupport(t *testing.T) {
 		{"no newline", marker("tc002-provision/3\ntc002-provision/4"), false},
 		{"crlf", marker("tc002-provision/3\r\ntc002-provision/4\r\n"), false},
 		{"blank line", marker("tc002-provision/3\n\ntc002-provision/4\n"), false},
-		{"other text", marker("tc002-provision/4\nhello\n"), false},
+		{"other text", marker("tc002-provision/5\nhello\n"), false},
 		{"prefix only", marker("tc002-provision/40\n"), false},
 		{"later entry wins", cpioArchive(
 			newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody)),
@@ -339,7 +340,6 @@ func TestStageRefusesOutOfScopeBeforeAnyWrite(t *testing.T) {
 		{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxBoth},
 		{USBApps: atomicOnly, InternalApp: InternalAppAtomic, Toolbox: ToolboxNeither, Experimental: true},
 		{InternalApp: InternalAppAtomic, Toolbox: ToolboxNeither, Experimental: true},
-		{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxUSB, MCUUpdate: true},
 	} {
 		err := f.stager(root, sel).Stage(context.Background())
 		if !errors.Is(err, ErrNotImplemented) {
@@ -478,7 +478,7 @@ func TestStageHappyPath(t *testing.T) {
 	if strings.Join(keys, " ") != wantKeys {
 		t.Fatalf("keys = %v", keys)
 	}
-	if kv["schema"] != "tc002-provision/4" || !reqID.MatchString(kv["id"]) || kv["apps"] != "awtrix" ||
+	if kv["schema"] != "tc002-provision/5" || !reqID.MatchString(kv["id"]) || kv["apps"] != "awtrix" ||
 		kv["default_app"] != "awtrix" || kv["toolbox"] != "install" {
 		t.Fatalf("request = %v", kv)
 	}
@@ -698,7 +698,7 @@ func TestStageWritesAwtrixWebUpdate(t *testing.T) {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		_, kv := readRequest(t, root)
-		if kv["schema"] != "tc002-provision/4" {
+		if kv["schema"] != "tc002-provision/5" {
 			t.Fatalf("%s: schema = %q", tc.name, kv["schema"])
 		}
 		got, present := kv["awtrix_web_update"]

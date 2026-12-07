@@ -62,7 +62,8 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	atomicNTP := fs.String("atomicstack-ntp", "", "Atomicstack NTP server IPv4 address (default "+installer.DefaultAtomicstackNTP+")")
 	internalApp := fs.String("internal-app", string(def.InternalApp), "Internal panel app: stock|atomicstack")
 	toolbox := fs.String("toolbox", string(def.Toolbox), "nshbox placement: usb|stock|both|neither")
-	mcu := fs.Bool("mcu-update", false, "Explicitly opt into the persistent shared microphone MCU update (USB AWTRIX only)")
+	mcu := fs.Bool("mcu-update", false, "Approve the permanent AWTRIX microphone chip update for one stock clock (needs --mcu-clock and --usb-volume)")
+	mcuClock := fs.String("mcu-clock", "", "The clock id the MCU update is approved for, as the setup preview shows it (from the drive's tc002boot/mcu.status)")
 	experimental := fs.Bool("experimental", false, "Allow gated internal Atomicstack choices")
 	wifiSSID := fs.String("wifi-ssid", "", "Pre-enter the clock's Wi-Fi network name for the selected USB apps; the password is read without echo")
 	wifiReplace := fs.Bool("wifi-replace", false, "Replace a Wi-Fi network the clock already has (default keeps it)")
@@ -95,7 +96,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	explicit := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	selectionFlags := explicit["usb-app"] || explicit["usb-apps"] || explicit["usb-default"] ||
-		explicit["atomicstack-timezone"] || explicit["atomicstack-ntp"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"] ||
+		explicit["atomicstack-timezone"] || explicit["atomicstack-ntp"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"] || explicit["mcu-clock"] ||
 		explicit["wifi-ssid"] || explicit["wifi-replace"] || explicit["wifi-password-file"] || explicit["wifi-open"] ||
 		explicit["ssh-key"] || explicit["ssh-generate-drive-key"] || explicit["awtrix-version"] || explicit["awtrix-web-update"]
 	guided := !*nonInteractive && !selectionFlags && !*asJSON && setupIsTerminal()
@@ -116,7 +117,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 	sel := installer.Selection{
 		USBApps: apps, USBDefault: appDefault, InternalApp: installer.InternalAppChoice(*internalApp),
-		Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, Experimental: *experimental,
+		Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, MCUClock: strings.TrimSpace(*mcuClock), Experimental: *experimental,
 		AtomicstackTimezone: strings.TrimSpace(*atomicTZ), AtomicstackNTP: strings.TrimSpace(*atomicNTP),
 		WifiSSID: *wifiSSID, WifiReplace: *wifiReplace,
 		AwtrixWebUpdate: strings.TrimSpace(*awtrixWebUpdate), AwtrixVersion: strings.TrimSpace(*awtrixVersion),
@@ -187,6 +188,11 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			fmt.Fprintf(stderr, "warning: %v; only apps installed in this run can be the default\n", err)
 		} else {
 			sel.InstalledUSBApps = installed
+		}
+		if st, err := installer.ReadMCUStatus(*usbVolume); err != nil {
+			fmt.Fprintf(stderr, "warning: %v; the microphone chip state is unknown\n", err)
+		} else {
+			sel.MCUStatus = st
 		}
 	}
 	rc := runSetupFlow(ctx, rec, setupFlow{
@@ -274,7 +280,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 	defer func() { sel.WifiPassword.Zero() }()
 	if f.guided {
 		end := rec.Step("setup", "host", "guided")
-		sel, p, err = installer.RunGuidedWith(ctx, &cliPrompter{in: f.read, out: f.stderr}, withInstalled(withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), f.sel.InstalledUSBApps), loggingResolver{setupResolver, rec}, time.Now,
+		sel, p, err = installer.RunGuidedWith(ctx, &cliPrompter{in: f.read, out: f.stderr}, withMCU(withInstalled(withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), f.sel.InstalledUSBApps), f.sel.MCUStatus), loggingResolver{setupResolver, rec}, time.Now,
 			installer.GuidedOptions{OfferSSHKey: true, SSHKeys: f.sshKeys, PreselectSSHKey: true, Timezone: f.timezone})
 		end(err)
 	} else {
@@ -460,6 +466,11 @@ func usbAppsValue(apps []installer.USBAppChoice) string {
 
 func withInstalled(s installer.Selection, apps []installer.USBAppChoice) installer.Selection {
 	s.InstalledUSBApps = apps
+	return s
+}
+
+func withMCU(s installer.Selection, st *installer.MCUStatus) installer.Selection {
+	s.MCUStatus = st
 	return s
 }
 

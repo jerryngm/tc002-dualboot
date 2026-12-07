@@ -95,13 +95,14 @@ func TestSetupRejectsBadInput(t *testing.T) {
 func TestSetupGuidedDryRunThenSaveLog(t *testing.T) {
 	withOffline(t, true)
 	logPath := filepath.Join(t.TempDir(), "guided.jsonl")
-	// USB apps 1 (AWTRIX), Wi-Fi default (no), MCU default (no), internal default, toolbox default (usb),
-	// SSH key default (none found), confirm default, save log path.
-	rc, out, errs := runSetupTest([]string{"--dry-run"}, "1\n\n\n\n\n\n\n"+logPath+"\n")
+	// USB apps 1 (AWTRIX), Wi-Fi default (no), internal default, toolbox default (usb),
+	// SSH key default (none found), confirm default, save log path. Without a
+	// drive the chip state is unknown: no MCU question, a note in the preview.
+	rc, out, errs := runSetupTest([]string{"--dry-run"}, "1\n\n\n\n\n\n"+logPath+"\n")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
-	if !strings.Contains(errs, "microphone chip") || !strings.Contains(out, "AWTRIX NG v1.3.0") {
+	if strings.Contains(errs, "microphone chip") || !strings.Contains(out, "existing MCU is reused") || !strings.Contains(out, "AWTRIX NG v1.3.0") {
 		t.Fatalf("stdout=%s\nstderr=%s", out, errs)
 	}
 	recs := readJSONL(t, logPath)
@@ -382,9 +383,10 @@ func TestSetupGuidedBothApps(t *testing.T) {
 	withOffline(t, true)
 	logPath := filepath.Join(t.TempDir(), "both.jsonl")
 	// Apps 3 (Both), default (AWTRIX), time zone default, Wi-Fi default (no),
-	// MCU default (no), internal default, toolbox default, SSH default (none
-	// found), confirm default, save log.
-	rc, out, errs := runSetupTest([]string{"--dry-run"}, "3\n\n\n\n\n\n\n\n\n"+logPath+"\n")
+	// internal default, toolbox default, SSH default (none found), confirm
+	// default, save log. Without a drive the chip state is unknown, so the MCU
+	// question is not asked.
+	rc, out, errs := runSetupTest([]string{"--dry-run"}, "3\n\n\n\n\n\n\n\n"+logPath+"\n")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}

@@ -81,7 +81,7 @@ func TestPreviewAwtrixBothToolbox(t *testing.T) {
 }
 
 func TestPreviewMCUOnlyWhenExplicit(t *testing.T) {
-	p, err := PreviewSetup(context.Background(), Selection{USBApps: []USBAppChoice{USBAppAwtrix}, MCUUpdate: true}, newFake(), time.Now())
+	p, err := PreviewSetup(context.Background(), Selection{USBApps: []USBAppChoice{USBAppAwtrix}, MCUUpdate: true, MCUStatus: stockChip()}, newFake(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -31,7 +31,7 @@ func (s *scripted) AskText(context.Context, TextQuestion) (Secret, error) {
 func TestGuidedWifiAsksNameThenPasswordAndKeepsItOutOfJSON(t *testing.T) {
 	// The first password is too short and is asked for again.
 	p := &scripted{answers: []any{"awtrix", "yes", "no", "stock", "usb", "yes"}, texts: []string{"HomeNet", "short", "correct horse"}}
-	sel, prev, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
+	sel, prev, err := RunGuided(context.Background(), p, withStockChip(DefaultGuidedSelection()), newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,9 @@ func ids(qs []Question) []QuestionID {
 
 func TestGuidedAwtrixFlowAsksMCUAndConfirms(t *testing.T) {
 	p := &scripted{answers: []any{"awtrix", "no", "no", "stock", "usb", "yes"}}
-	sel, prev, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
+	base := DefaultGuidedSelection()
+	base.MCUStatus = stockChip()
+	sel, prev, err := RunGuided(context.Background(), p, base, newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +112,7 @@ func TestGuidedBothAsksDefaultAndTimezone(t *testing.T) {
 	// Both, default Atomicstack, time zone (empty keeps the detected one),
 	// Wi-Fi no, MCU no, internal stock, toolbox neither, confirm.
 	p := &scripted{answers: []any{"both", "atomicstack", "no", "no", "stock", "neither", "yes"}, texts: []string{""}}
-	sel, prev, err := RunGuidedWith(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now,
+	sel, prev, err := RunGuidedWith(context.Background(), p, withStockChip(DefaultGuidedSelection()), newFake(), time.Now,
 		GuidedOptions{Timezone: "Australia/Sydney"})
 	if err != nil {
 		t.Fatal(err)
@@ -188,12 +190,15 @@ func TestGuidedSkipsMCUAndWifiForNone(t *testing.T) {
 
 func TestGuidedBackClearsMCUWhenAppChanges(t *testing.T) {
 	// awtrix -> wifi no -> MCU yes -> internal: back, back(MCU), back(wifi) -> none -> internal stock -> toolbox -> confirm
-	p := &scripted{answers: []any{"awtrix", "no", "yes", ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, "none", "stock", "usb", "yes"}}
-	sel, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
+	// MCU confirm is answered yes too; going back over it and the MCU question must clear both.
+	p := &scripted{answers: []any{"awtrix", "no", "yes", "yes", ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, "none", "stock", "usb", "yes"}}
+	base := DefaultGuidedSelection()
+	base.MCUStatus = stockChip()
+	sel, _, err := RunGuided(context.Background(), p, base, newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sel.MCUUpdate || len(sel.USBApps) != 0 {
+	if sel.MCUUpdate || sel.MCUClock != "" || len(sel.USBApps) != 0 {
 		t.Fatalf("MCU consent must not survive switching away from AWTRIX: %+v", sel)
 	}
 }
@@ -201,7 +206,7 @@ func TestGuidedBackClearsMCUWhenAppChanges(t *testing.T) {
 func TestGuidedBackFromTimezoneReturnsToApps(t *testing.T) {
 	p := &scripted{answers: []any{"atomicstack", "awtrix", "no", "no", "stock", "neither", "yes"}}
 	tp := &backOnce{scripted: p}
-	sel, _, err := RunGuided(context.Background(), tp, DefaultGuidedSelection(), newFake(), time.Now)
+	sel, _, err := RunGuided(context.Background(), tp, withStockChip(DefaultGuidedSelection()), newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +257,7 @@ func TestGuidedCancelAtConfirm(t *testing.T) {
 func TestGuidedUpdateKeepsCurrentSelection(t *testing.T) {
 	cur := Selection{USBApps: []USBAppChoice{USBAppAwtrix}, InternalApp: InternalAppStock, Toolbox: ToolboxBoth}
 	p := &scripted{answers: []any{"awtrix", "no", "no", "stock", "both", "yes"}}
-	if _, _, err := RunGuided(context.Background(), p, cur, newFake(), time.Now); err != nil {
+	if _, _, err := RunGuided(context.Background(), p, withStockChip(cur), newFake(), time.Now); err != nil {
 		t.Fatal(err)
 	}
 	if p.asked[0].Default != "awtrix" || p.asked[4].Default != "both" {
@@ -287,4 +292,11 @@ func TestGuidedNoneAsksWhichInstalledAppStarts(t *testing.T) {
 	if q := p.asked[1]; q.ID != QuestionUSBDefault || len(q.Options) != 3 || q.Default != string(USBDefaultKeep) {
 		t.Fatalf("default question %+v", q)
 	}
+}
+
+// withStockChip reports a stock, updatable microphone chip, so the MCU
+// question is asked.
+func withStockChip(s Selection) Selection {
+	s.MCUStatus = stockChip()
+	return s
 }

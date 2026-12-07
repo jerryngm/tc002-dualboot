@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -75,8 +76,14 @@ type Selection struct {
 	Toolbox          ToolboxTarget     `json:"toolbox"`
 	// MCUUpdate opts into the persistent shared microphone MCU update. Only an
 	// explicit, separate choice sets it; hook consent never implies it.
-	MCUUpdate    bool `json:"mcuUpdate"`
-	Experimental bool `json:"experimental"`
+	MCUUpdate bool `json:"mcuUpdate"`
+	// MCUStatus is the chip the clock last reported in tc002boot/mcu.status.
+	// Read from the drive; never a flag. The consent names this exact chip.
+	MCUStatus *MCUStatus `json:"mcuStatus,omitempty"`
+	// MCUClock is the clock the user approved the MCU update for (its uid as
+	// reported in mcu.status). It must match the drive's report when staging.
+	MCUClock     string `json:"mcuClock,omitempty"`
+	Experimental bool   `json:"experimental"`
 	// AtomicstackTimezone (IANA name or POSIX rule) and AtomicstackNTP (IPv4)
 	// seed Atomicstack's settings when it has none yet. USB Atomicstack only.
 	AtomicstackTimezone string `json:"atomicstackTimezone,omitempty"`
@@ -240,8 +247,11 @@ func (s Selection) validate() error {
 	if s.InternalApp == InternalAppAtomic && !s.Experimental {
 		return fmt.Errorf("internal Atomicstack is gated until its hardware matrix passes; pass --experimental to preview it")
 	}
-	if s.MCUUpdate && !s.HasUSBApp(USBAppAwtrix) {
-		return fmt.Errorf("the microphone MCU update applies only to USB AWTRIX")
+	if s.MCUUpdate && !s.HasUSBApp(USBAppAwtrix) && !s.hasInstalledUSBApp(USBAppAwtrix) {
+		return fmt.Errorf("the microphone MCU update applies only to USB AWTRIX (install it or use a drive that has it)")
+	}
+	if s.MCUClock != "" && !s.MCUUpdate {
+		return fmt.Errorf("--mcu-clock applies only with --mcu-update")
 	}
 	if s.AtomicstackTimezone != "" || s.AtomicstackNTP != "" {
 		if !s.HasUSBApp(USBAppAtomic) {
@@ -439,12 +449,31 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 			p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: paths[app], What: what, Note: note})
 		}
 	}
-	if sel.HasUSBApp(USBAppAwtrix) {
-		p.Warnings = append(p.Warnings, "AWTRIX microphone: the existing MCU is reused when capable.")
+	if sel.HasUSBApp(USBAppAwtrix) || sel.MCUUpdate {
+		elig, why := sel.MCUStatus.Eligibility()
+		if sel.HasUSBApp(USBAppAwtrix) {
+			p.Warnings = append(p.Warnings, "AWTRIX microphone: the existing MCU is reused when capable.")
+			if !sel.MCUUpdate && elig == MCUEligible {
+				p.Warnings = append(p.Warnings, "This clock's stock microphone chip ("+sel.MCUStatus.Version+") can get full AWTRIX microphone support with the permanent MCU update (--mcu-update --mcu-clock "+sel.MCUStatus.UID+").")
+			}
+		}
 		if sel.MCUUpdate {
-			p.Destinations = append(p.Destinations, Destination{Target: "mcu", Path: "shared microphone MCU",
-				What: "MCU firmware update", Note: "persists across both boot modes"})
-			p.Warnings = append(p.Warnings, "The MCU update persists after the USB drive is removed and affects stock mode.")
+			switch elig {
+			case MCUEligible:
+				p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbMCUConsentPath,
+					What: "Microphone MCU update consent for clock " + sel.MCUStatus.UID + " (" + sel.MCUStatus.Version + " to AWTRIX build " + strconv.Itoa(mcuTargetBuild) + ")",
+					Note: "used only after AWTRIX has been confirmed healthy; removed once the chip is verified"})
+				p.Destinations = append(p.Destinations, Destination{Target: "mcu", Path: "shared microphone MCU",
+					What: "AWTRIX flashes the chip by itself on a later boot", Note: "persists across both boot modes; no rollback"})
+				p.Warnings = append(p.Warnings, MCURiskWarnings...)
+				if sel.MCUClock == "" {
+					p.Warnings = append(p.Warnings, "To approve the microphone MCU update for this clock, add --mcu-clock "+sel.MCUStatus.UID+".")
+				}
+			case MCUCapable:
+				p.Warnings = append(p.Warnings, "Microphone MCU update not needed: "+why+". Nothing is staged for it.")
+			default:
+				p.Warnings = append(p.Warnings, "Microphone MCU update not possible: "+why+".")
+			}
 		}
 	}
 	p.USBBoot = usbBootText(sel, tags)
@@ -503,8 +532,7 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 	case AwtrixWebUpdateOff:
 		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbWebUpdatePath, What: "AWTRIX web update: off"})
 	}
-	if sel.InternalApp == InternalAppAtomic || sel.MCUUpdate ||
-		sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth {
+	if sel.InternalApp == InternalAppAtomic || sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth {
 		p.Warnings = append(p.Warnings, "Staging this selection is not available yet: only USB apps (AWTRIX NG, Atomicstack), USB nshbox and SSH keys can be written.")
 	}
 	return p, nil

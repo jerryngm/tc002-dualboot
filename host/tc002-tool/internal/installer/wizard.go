@@ -23,6 +23,7 @@ const (
 	QuestionTimezone    QuestionID = "atomicstackTimezone"
 	QuestionWifi        QuestionID = "wifi"
 	QuestionMCUUpdate   QuestionID = "mcuUpdate"
+	QuestionMCUConfirm  QuestionID = "mcuConfirm"
 	QuestionInternalApp QuestionID = "internalApp"
 	QuestionToolbox     QuestionID = "toolbox"
 	QuestionSSHKey      QuestionID = "sshKey"
@@ -138,13 +139,31 @@ func GuidedQuestion(id QuestionID, sel Selection) Question {
 				{Value: "yes", Label: "Yes, enter the network name and password", Description: "Replaces any network the clock already has."},
 			}}
 	case QuestionMCUUpdate:
+		elig, why := sel.MCUStatus.Eligibility()
+		yes := Option{Value: "yes", Label: "Yes, allow the persistent update", Description: "Only for an eligible stock chip; you confirm this exact clock next."}
+		if elig != MCUEligible {
+			yes.Disabled = true
+			yes.Reason = why
+		}
 		return Question{ID: id, Title: "Update the microphone chip for full AWTRIX microphone support?",
-			Help: "A capable chip is used as is. The update changes a chip shared by both boot modes and stays in place " +
+			Help: "Chip on this drive's clock: " + why + ". The update changes a chip shared by both boot modes and stays in place " +
 				"after the USB drive is removed, after rolling back the USB app and after restoring stock.",
-			Default: boolValue(sel.MCUUpdate),
+			Default: "no",
 			Options: []Option{
 				{Value: "no", Label: "No, keep the current chip firmware", Description: "AWTRIX runs with the capabilities the chip already has."},
-				{Value: "yes", Label: "Yes, allow the persistent update", Description: "Only offered on an eligible, qualified chip; asked again before flashing."},
+				yes,
+			}}
+	case QuestionMCUConfirm:
+		st := sel.MCUStatus
+		if st == nil {
+			st = &MCUStatus{}
+		}
+		return Question{ID: id, Title: "Approve the permanent microphone chip update for clock " + st.UID + " (" + st.Version + ")?",
+			Help:    strings.Join(MCURiskWarnings, " ") + " The approval applies only to this clock and is used once.",
+			Default: "no",
+			Options: []Option{
+				{Value: "no", Label: "No, do not update the chip"},
+				{Value: "yes", Label: "Yes, update the chip of clock " + st.UID, Description: "AWTRIX flashes it on a boot after the new setup is confirmed healthy."},
 			}}
 	case QuestionInternalApp:
 		return Question{ID: id, Title: "Which app should run when the USB drive is removed?",
@@ -240,7 +259,7 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 	if err := sel.Validate(); err != nil {
 		return Selection{}, nil, err
 	}
-	order := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionTimezone, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox}
+	order := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionTimezone, QuestionWifi, QuestionMCUUpdate, QuestionMCUConfirm, QuestionInternalApp, QuestionToolbox}
 	if opts.OfferSSHKey {
 		order = append(order, QuestionSSHKey)
 	}
@@ -262,6 +281,9 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 			switch id {
 			case QuestionMCUUpdate:
 				sel.MCUUpdate = false
+				sel.MCUClock = ""
+			case QuestionMCUConfirm:
+				// Skipped only when the update was not chosen.
 			case QuestionWifi:
 				clearWifi(&sel)
 			case QuestionTimezone:
@@ -327,6 +349,13 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 			}
 		case QuestionMCUUpdate:
 			sel.MCUUpdate = ans == "yes"
+			sel.MCUClock = ""
+		case QuestionMCUConfirm:
+			sel.MCUUpdate = ans == "yes"
+			sel.MCUClock = ""
+			if sel.MCUUpdate && sel.MCUStatus != nil {
+				sel.MCUClock = sel.MCUStatus.UID
+			}
 		case QuestionInternalApp:
 			sel.InternalApp = InternalAppChoice(ans)
 		case QuestionToolbox:
@@ -364,7 +393,15 @@ func skippedQuestion(id QuestionID, sel Selection) bool {
 	case QuestionWifi:
 		return len(sel.USBApps) == 0
 	case QuestionMCUUpdate:
-		return !sel.HasUSBApp(USBAppAwtrix)
+		// Offered only for AWTRIX and a chip the drive reports as updatable;
+		// the preview explains any other state.
+		if !sel.HasUSBApp(USBAppAwtrix) && !sel.hasInstalledUSBApp(USBAppAwtrix) {
+			return true
+		}
+		e, _ := sel.MCUStatus.Eligibility()
+		return e != MCUEligible
+	case QuestionMCUConfirm:
+		return !sel.MCUUpdate || skippedQuestion(QuestionMCUUpdate, sel)
 	}
 	return false
 }
