@@ -463,6 +463,7 @@ network={
     printf "#!/bin/sh\necho ZKGUI\n" > "$T/zkgui"; chmod 755 "$T/zkgui"
     launch() { TC002_LAUNCH_BOOT_ACTIVE="$T/ba" TC002_LAUNCH_MOUNTS="$T/mounts" TC002_LAUNCH_SYS_INPUT="$T/sys" \
         TC002_LAUNCH_DEV_INPUT="$T/dev" TC002_LAUNCH_ZKGUI="$T/zkgui" TC002_LAUNCH_RUNDIR="$T/run" \
+        TC002_LAUNCH_EASYUI_RES="$T/res-easyui.cfg" TC002_LAUNCH_EASYUI_TMP="$T/tmp-easyui.cfg" \
         TC002_LAUNCH_BB=/bin/busybox ANDROID_PROPERTY_WORKSPACE="${APW-9,0}" \
         TC002_LAUNCH_FAIL_DELAY=0 TC002_LAUNCH_REBOOT="echo REBOOT" timeout 3 sh "$L"; }
     out="$(launch)"
@@ -474,12 +475,18 @@ network={
     echo knob_key > "$T/sys/event0/device/name"; APW= ; [ "$(APW= launch)" = REBOOT ] || fail "missing property workspace must restart"
     rm "$LR/bin/tc002-netup.sh"; [ "$(launch)" = REBOOT ] || fail "missing netup must restart"
     printf "gen=legacy\napp=stock\nroot=\n" > "$T/ba"; [ "$(launch)" = ZKGUI ] || fail "stock"
+    printf "{\n\t\"startupLibPath\":\"/res/lib/libzkgui.so\",\n\t\"resPath\":\"/res/ui/\"\n}\n" > "$T/res-easyui.cfg"
+    [ "$(launch)" = ZKGUI ] && [ ! -e "$T/tmp-easyui.cfg" ] || fail "stock res must not get a /tmp override"
+    sed -i "s#libzkgui.so#libtc002-bootstrap.so#" "$T/res-easyui.cfg"
+    [ "$(launch)" = ZKGUI ] || fail "stock with internal atomicstack"
+    grep -q "\"startupLibPath\":\"/res/lib/libzkgui.so\"," "$T/tmp-easyui.cfg" && grep -q resPath "$T/tmp-easyui.cfg" \
+        || fail "internal atomicstack res: the stock UI must be selected through /tmp: $(cat "$T/tmp-easyui.cfg" 2>/dev/null)"
     rm -rf /data
-    pass "launcher finds inputs by name, passes the agreed arguments, restarts when the app cannot start, stock runs zkgui"
+    pass "launcher finds inputs by name, passes the agreed arguments, restarts when the app cannot start, stock runs zkgui (also over an internal atomicstack res)"
 
     echo "==> confirm script atomicstack health check (stub HTTP server)"
     C=/src/overlay/usr/local/bin/tc002-softboot-confirm.sh
-    sed -n "/^app_process_running() {/,/^}/p;/^atomicstack_health() {/,/^}/p" "$C" > "$T/health.sh"
+    sed -n "/^pet_wdt() {/,/^}/p;/^app_process_running() {/,/^}/p;/^atomicstack_health() {/,/^}/p" "$C" > "$T/health.sh"
     [ -s "$T/health.sh" ] || fail "health function not found"
     # Wrapper busybox: no real sleeping, and drop wget -T SEC (Debian busybox 1.35
     # segfaults on it; the device Alpine busybox handles it).
@@ -529,6 +536,9 @@ HTTP
     ! health "$T/as" >/dev/null || fail "missing tokens must fail"
     kill $NCPID $SUPPID 2>/dev/null || true
     ! grep -n "echo.*tok\|log.*tok" "$C" | grep -vi "token is never" || fail "confirm script may print the token"
+    ! grep -n "wget.*Bearer\|--header" "$C" || fail "the token must not be passed as a command argument"
+    grep -q "cat .*ah_req.*| .*nc -w 5" "$C" || fail "the request must reach nc on stdin"
+    [ ! -e "$T/as/credentials/tokens" ] && ! ls /tmp/.tc002-health-req.* >/dev/null 2>&1 || fail "request file left behind"
     pass "health needs the control token, Atomicstack JSON and its own supervisor; the Ulanzi UI on port 80 fails"
 
     echo "ALL TC002-PROVISION TESTS PASSED"

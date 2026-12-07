@@ -33,6 +33,16 @@ if [ ! -f /data/.tc002data-ready ]; then
     exit 1
 fi
 
+# Keep stage1's watchdog (at most 45 s) from firing while a bounded wait below
+# is still making progress on a slow first start. Every wait has its own limit,
+# so a wedged boot stops petting and the watchdog still restarts the clock.
+pet_wdt() {
+    for pw_t in /usr/local/bin/tc002-ramlog-tool /data/bin/tc002-ramlog-tool; do
+        [ -x "$pw_t" ] && { "$pw_t" --pet-wdt >/dev/null 2>&1 || true; return 0; }
+    done
+    return 0
+}
+
 # 2. Wait for bundled Dropbear SSH daemon (up to 25s)
 ssh_ok=0
 i=0
@@ -42,6 +52,7 @@ while [ "$i" -lt 25 ]; do
         break
     fi
     i=$((i + 1))
+    pet_wdt
     "$BB" sleep 1
 done
 
@@ -66,38 +77,57 @@ app_process_running() { # path-prefix
 
 # Atomicstack health: its supervisor, run from the active generation, creates
 # <state>/credentials/tokens on first start (wait up to 30 s); then an
-# authenticated GET /api/v1/status must return Atomicstack's JSON status (it
-# carries "build") within 30 s. The control token is passed only as the Bearer
-# header and is never printed or logged.
+# authenticated GET /api/v1/status must answer 200 with Atomicstack's JSON
+# status (it carries "build") within 30 s. The control token goes into a 0600
+# request file fed to nc on stdin, so it never appears in any process's
+# arguments, and it is never printed or logged.
 atomicstack_health() { # state-dir api-base root
     ah_tokens="$1/credentials/tokens"
+    ah_req="/tmp/.tc002-health-req.$$"
     ah_out="/tmp/.tc002-health.$$"
+    ah_hp="${2#http://}"; ah_hp="${ah_hp%%/*}"
+    ah_host="${ah_hp%%:*}"; ah_port=80
+    case "$ah_hp" in *:*) ah_port="${ah_hp##*:}" ;; esac
     ah_i=0
     while [ ! -s "$ah_tokens" ] || ! app_process_running "$3/bin/tc002-supervisor"; do
         [ "$ah_i" -ge 30 ] && return 1
         ah_i=$((ah_i + 1))
+        pet_wdt
         "$BB" sleep 1
     done
     ah_tok="$("$BB" awk -F= '$1 == "control" && $2 ~ /^[0-9a-f]+$/ && length($2) == 64 { print $2; exit }' "$ah_tokens" 2>/dev/null)"
     [ -n "$ah_tok" ] || return 1
+    "$BB" rm -f "$ah_req"
+    # Only a shell builtin keeps the token out of every process's argv.
+    case "$(command -V printf 2>/dev/null)" in *builtin*) ;; *) ah_tok=; return 1 ;; esac
+    if ! ( umask 077; printf 'GET /api/v1/status HTTP/1.0\r\nHost: %s\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n' \
+        "$ah_hp" "$ah_tok" > "$ah_req" ); then
+        ah_tok=; "$BB" rm -f "$ah_req"; return 1
+    fi
+    ah_tok=
+    ah_rc=1
     ah_end=$(( $("$BB" date +%s) + 30 ))
     ah_i=0
     while [ "$ah_i" -lt 30 ] && [ "$("$BB" date +%s)" -lt "$ah_end" ]; do
         "$BB" rm -f "$ah_out"
-        # busybox wget exits 0 only for a 2xx answer (401 and timeouts fail);
-        # it follows redirects, so the body must also be Atomicstack's status.
-        if "$BB" wget -q -T 5 -O "$ah_out" --header "Authorization: Bearer ${ah_tok}" \
-            "$2/api/v1/status" >/dev/null 2>&1 \
-            && "$BB" head -c 1 "$ah_out" 2>/dev/null | "$BB" grep -q '{' \
+        # Status line must be 200 (401, redirects and errors fail); the body
+        # after the headers must be Atomicstack's JSON status.
+        # BusyBox nc closes the connection when its stdin ends, so stdin stays
+        # open briefly after the request for the local API to answer.
+        if { "$BB" cat "$ah_req"; "$BB" sleep 2; } | "$BB" nc -w 5 "$ah_host" "$ah_port" > "$ah_out" 2>/dev/null; [ -s "$ah_out" ] \
+            && "$BB" head -n 1 "$ah_out" | "$BB" grep -q '^HTTP/1\.[01] 200 ' \
+            && "$BB" awk 'b { print; exit } /^\r?$/ { b = 1 }' "$ah_out" | "$BB" head -c 1 | "$BB" grep -q '{' \
             && "$BB" grep -q '"build"' "$ah_out" 2>/dev/null \
             && app_process_running "$3/bin/tc002-supervisor"; then
-            "$BB" rm -f "$ah_out"
-            return 0
+            ah_rc=0
+            break
         fi
         ah_i=$((ah_i + 1))
+        pet_wdt
         "$BB" sleep 1
     done
-    return 1
+    "$BB" rm -f "$ah_req" "$ah_out"
+    return "$ah_rc"
 }
 
 # 3. Check the active app's HTTP API; else verify base UI/init is alive
@@ -135,6 +165,7 @@ if [ "$NEED_API" -eq 1 ]; then
             break
         fi
         i=$((i + 1))
+        pet_wdt
         "$BB" sleep 1
     done
     if [ "$api_ok" -ne 1 ]; then

@@ -62,6 +62,20 @@ launch_atomicstack() { # root state
         --netup-dir "$as_root/bin"
 }
 
+# Starts the Ulanzi UI. When the internal res was switched to another app (its
+# EasyUI.cfg starts a different library), the loader is pointed back at the
+# stock UI kept in the same res through /tmp/EasyUI.cfg, which lasts only until
+# the next boot; internal flash is never touched.
+EASYUI_RES="${TC002_LAUNCH_EASYUI_RES:-/res/etc/EasyUI.cfg}"
+EASYUI_TMP="${TC002_LAUNCH_EASYUI_TMP:-/tmp/EasyUI.cfg}"
+start_zkgui() {
+    if [ -r "$EASYUI_RES" ] && ! "$BB" grep -q '"/res/lib/libzkgui.so"' "$EASYUI_RES" 2>/dev/null; then
+        "$BB" sed 's#"startupLibPath"[^,]*,#"startupLibPath":"/res/lib/libzkgui.so",#' "$EASYUI_RES" > "$EASYUI_TMP.new" 2>/dev/null \
+            && "$BB" mv -f "$EASYUI_TMP.new" "$EASYUI_TMP" || "$BB" rm -f "$EASYUI_TMP.new"
+    fi
+    exec "$ZKGUI"
+}
+
 # The selected app cannot start. Showing the Ulanzi UI instead would look like a
 # working clock whose buttons are dead (the USB kernel's input numbering differs
 # from stock). Restart instead: the boot is never confirmed, so the next boot
@@ -88,7 +102,7 @@ if [ -r "$BOOT_ACTIVE" ]; then
     done < "$BOOT_ACTIVE"
     case "$BA_APP" in
         stock)
-            exec "$ZKGUI"
+            start_zkgui
             ;;
         atomicstack)
             launch_atomicstack "$BA_ROOT" "$BA_STATE"
@@ -108,7 +122,7 @@ if [ -r "$BOOT_ACTIVE" ]; then
             esac
             ;;
         *)
-            exec "$ZKGUI"
+            start_zkgui
             ;;
     esac
 fi
@@ -123,4 +137,4 @@ if [ -x "${REL_SRC}/bin/awtrix-tc002d" ]; then
     exec "${REL_MNT}/bin/awtrix-tc002d" --root "${REL_MNT}" --data /data/awtrix-ng --boot
 fi
 
-exec "$ZKGUI"
+start_zkgui
