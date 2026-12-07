@@ -116,6 +116,30 @@ tc002-tool setup --usb-apps awtrix --awtrix-web-update on --experimental --usb-v
 - **Safety:** the internal flash and the microphone MCU are never touched.
 - **Turn off:** `--awtrix-web-update off`.
 
+### Microphone: updating the clock's microphone chip (permanent)
+
+AWTRIX needs an updated microphone chip (MCU) for microphone snapshot and streaming. Many clocks already have one. Setup reads the chip state from the drive. The clock writes it to `tc002boot/mcu.status` after each healthy AWTRIX boot from a current USB image. The setup preview then says one of:
+- **already supported:** nothing to do;
+- **can be updated:** a stock `V1.0.17` chip;
+- **not possible:** the reason is shown.
+
+> [!CAUTION]
+> The update is **permanent**. The chip is shared by both boot modes, and its new firmware stays after you remove the USB drive, roll back the USB app or restore stock. There is no way back to the vendor firmware. Flashing is **not power-loss safe**. Whether the Ulanzi app still works with the updated chip has not been verified upstream.
+
+To approve it for one clock:
+
+```bash
+tc002-tool setup --usb-volume /Volumes/TC002BOOT --toolbox neither --mcu-update --mcu-clock <clock-id>
+```
+
+`<clock-id>` is the id the preview shows (the clock's Wi-Fi MAC without colons). Guided setup asks twice and names the clock the second time.
+
+What happens next:
+
+1. On the next USB boot the clock stores the approval. Nothing is flashed yet.
+2. AWTRIX gets the update only when it runs a **confirmed** setup, never a trial, and only on the named clock. Keep the clock **on its dock** with network access. AWTRIX fetches the vendor original, flashes the chip, and the clock restarts by itself.
+3. After the next healthy boot, the preview reports the chip as already supported, and the approval is removed automatically.
+
 > [!NOTE]
 > **Planned `tc002-tool` Feature (Roadmap):** An interactive USB payload selector/downloader is planned for `tc002-tool` (and the upcoming `cmd/tc002-gui` desktop app) during USB setup — prompting whether to automatically download and install the latest AWTRIX NG release or future OS payloads directly onto the USB drive.
 
