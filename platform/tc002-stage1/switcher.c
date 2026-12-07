@@ -197,6 +197,8 @@ static int replace_text(int dir, const char *name, const char *text) {
     return -1;
 }
 
+int switcher_replace_text(int dir, const char *name, const char *text) { return replace_text(dir, name, text); }
+
 static const char *const app_names[SWITCHER_APP_COUNT] = {"awtrix", "atomicstack", "stock"};
 
 const char *switcher_app_name(int index) {

@@ -1256,7 +1256,8 @@ static void test_switcher_web_apps(void) {
             !strstr(resp, "value=\"atomicstack\">Boot USB &middot; Atomicstack</button>") ||
             strstr(resp, ">Boot USB</button>") || strstr(resp, "Ulanzi UI</button>") ||
             !strstr(resp, "Atomicstack did not start correctly last time; the clock went back to AWTRIX.") ||
-            !strstr(resp, "Selected: AWTRIX; last USB boot: AWTRIX") || !strstr(resp, "</form></html>")) {
+            !strstr(resp, "Selected: AWTRIX; last USB boot: AWTRIX") ||
+            !strstr(resp, "</form><h2>Root filesystem</h2>") || !strstr(resp, "</html>")) {
             fprintf(stderr, "FAIL: per-app page\n%s\n", resp); break;
         }
         if (get(port, "/", NULL, resp, sizeof resp) != 200 || strstr(resp, "Boot USB")) {

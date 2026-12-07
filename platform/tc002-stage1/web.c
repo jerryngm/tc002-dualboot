@@ -3,6 +3,7 @@
 #ifdef __linux__
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -226,7 +227,7 @@ static int decode(char *s) {
     return 0;
 }
 struct form {
-    char *password, *token, *mode, *app;
+    char *password, *token, *mode, *app, *action, *confirm;
 };
 static int parse_form(char *body, struct form *f) {
     char *pair;
@@ -241,6 +242,8 @@ static int parse_form(char *body, struct form *f) {
                       : !strcmp(pair, "token")  ? &f->token
                       : !strcmp(pair, "mode")   ? &f->mode
                       : !strcmp(pair, "app")    ? &f->app
+                      : !strcmp(pair, "action") ? &f->action
+                      : !strcmp(pair, "confirm") ? &f->confirm
                                                 : NULL;
         if (!slot || *slot)
             return -1;
@@ -307,6 +310,275 @@ static const char *app_label(int i) {
     static const char *const labels[SWITCHER_APP_COUNT] = {"AWTRIX", "Atomicstack", "Ulanzi UI"};
     return i >= 0 && i < SWITCHER_APP_COUNT ? labels[i] : "Unknown";
 }
+static bool usb_booted(void) {
+#ifdef TC002_SWITCHER_TEST
+    const char *t = getenv("TC002_WEB_TEST_USB");
+    if (t)
+        return !strcmp(t, "1");
+#endif
+    return !access("/etc/usb-booted", F_OK);
+}
+/* fstatat, not faccessat: musl's faccessat rejects AT_SYMLINK_NOFOLLOW on
+ * kernels without faccessat2, such as the clock's 4.9. */
+static bool exists(int dir, const char *name) {
+    struct stat st;
+    return dir >= 0 && !fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW);
+}
+static int open_subdir(int dir, const char *name) {
+    return dir < 0 ? -1 : openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+/* The USB OS root filesystem state on ext4; read only, never written here. */
+static int rootfs_dir(void) {
+    const char *path = "/data/tc002/rootfs";
+#ifdef TC002_SWITCHER_TEST
+    const char *t = getenv("TC002_WEB_TEST_ROOTFS");
+    if (t)
+        path = t;
+#endif
+    return open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+/* Reads up to cap-1 bytes of a regular file (the end of it with tail), cut at
+ * a line boundary when only part fits. *more reports a cut. Rejects NUL. */
+static int read_part(int dir, const char *name, char *out, size_t cap, bool tail, bool *more) {
+    if (more)
+        *more = false;
+    if (dir < 0 || cap < 2)
+        return -1;
+    int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    struct stat st;
+    ssize_t n = -1;
+    off_t off = 0;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode)) {
+        if (tail && st.st_size >= (off_t)cap)
+            off = st.st_size - (off_t)(cap - 1);
+        n = pread(fd, out, cap - 1, off);
+        if (n >= 0 && memchr(out, 0, (size_t)n))
+            n = -1;
+    }
+    close(fd);
+    if (n < 0)
+        return -1;
+    out[n] = 0;
+    if (off > 0) {
+        char *nl = strchr(out, '\n');
+        size_t skip = nl ? (size_t)(nl + 1 - out) : (size_t)n;
+        memmove(out, out + skip, (size_t)n - skip + 1);
+        if (more)
+            *more = true;
+    } else if (st.st_size > (off_t)n) {
+        char *nl = strrchr(out, '\n');
+        if (nl)
+            nl[1] = 0;
+        else
+            out[0] = 0;
+        if (more)
+            *more = true;
+    }
+    return 0;
+}
+/* Everything read from a file goes through here: markup characters become
+ * entities and control or non-ASCII bytes become '?'. */
+static void put_text(struct buf *b, const char *s) {
+    for (; *s && !b->bad; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '&')
+            put(b, "&amp;");
+        else if (c == '<')
+            put(b, "&lt;");
+        else if (c == '>')
+            put(b, "&gt;");
+        else if (c == '"')
+            put(b, "&quot;");
+        else if (c == '\'')
+            put(b, "&#39;");
+        else
+            put(b, "%c", c == '\n' || (c >= 32 && c < 127) ? (char)c : '?');
+    }
+}
+static void put_pre(struct buf *b, const char *title, const char *text, bool cut) {
+    put(b, "<h3>%s</h3>", title);
+    if (!text) {
+        put(b, "<p>No record.</p>");
+        return;
+    }
+    put(b, "<pre>");
+    if (cut)
+        put(b, "(earlier lines omitted)\n");
+    put_text(b, text);
+    put(b, "</pre>");
+}
+static int latest_set(int rdir) {
+    int fd = open_subdir(rdir, "shadowed");
+    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
+    if (!d) {
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    }
+    int best = -1;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        size_t len = strlen(e->d_name);
+        if (len && len <= 9 && strspn(e->d_name, "0123456789") == len && atoi(e->d_name) > best)
+            best = atoi(e->d_name);
+    }
+    closedir(d);
+    return best;
+}
+/* Root filesystem state, provisioning results, Stage1 state and the MCU
+ * report, for a signed-in session only. */
+static void rootfs_section(struct buf *b, int dir, bool usb, const char *token) {
+    char text[2048];
+    bool cut;
+    put(b, "<h2>Root filesystem</h2>");
+    if (!usb)
+        put(b, "<p>Root filesystem status and controls are available when booted from USB.</p>");
+    else {
+        int r = rootfs_dir();
+        bool persistent = !read_part(r, "mode", text, 64, false, NULL) && !strcmp(text, "persistent\n");
+        bool held = exists(r, "held");
+        put(b, "<dl><dt>Mode</dt><dd>%s</dd><dt>Last boot</dt><dd>",
+            persistent ? "Persistent (root changes kept)" : "Clean (root changes reset every boot)");
+        if (!read_part(r, "status", text, 256, false, NULL) && *text)
+            put_text(b, text);
+        else
+            put(b, "No record");
+        put(b, "</dd><dt>Hold</dt><dd>%s</dd></dl>",
+            held ? "<strong>Held: a persistent boot did not confirm, so root changes stay off until "
+                   "you resume.</strong>"
+                 : "None");
+        int set = latest_set(r);
+        if (set >= 0) {
+            char name[32], title[64];
+            snprintf(name, sizeof name, "%d", set);
+            int sh = open_subdir(r, "shadowed"), sd = open_subdir(sh, name);
+            if (sh >= 0)
+                close(sh);
+            snprintf(title, sizeof title, "Most recent restored project files (set %d)", set);
+            put_pre(b, title, sd >= 0 && !read_part(sd, "list", text, 1024, false, &cut) ? text : NULL, false);
+            if (sd >= 0 && cut)
+                put(b, "<p>More entries are listed in shadowed/%d/list.</p>", set);
+            if (sd >= 0)
+                close(sd);
+        }
+        if (r >= 0)
+            close(r);
+        if (token) {
+            static const char head[] = "<form method=\"POST\" action=\"/rootfs\" style=\"display:inline\">"
+                                       "<input type=\"hidden\" name=\"token\" value=\"%s\">";
+            put(b, head, token);
+            /* Native tooltips: the CSP allows no script. Each button restarts the clock. */
+            put(b, persistent
+                       ? "<button name=\"action\" value=\"clean\" title=\"Reset changes to / on every "
+                         "boot. Your saved changes stay on disk, unused, until you discard them. Restarts "
+                         "the clock.\">Use clean root</button>"
+                       : "<button name=\"action\" value=\"persistent\" title=\"Keep changes you make to / "
+                         "across reboots. Files this project provides always win. Restarts the "
+                         "clock.\">Keep root changes</button>");
+            if (held)
+                put(b, " <button name=\"action\" value=\"resume\" title=\"Use your saved changes again "
+                       "after a failed boot put them on hold. Fix the cause first, or the next failed boot "
+                       "holds them again. Restarts the clock.\">Resume persistent root</button>");
+            if (persistent)
+                put(b, " <button name=\"action\" value=\"safe\" title=\"Restart once without your saved "
+                       "changes, to rule them out. They stay on disk and return on the boot after "
+                       "that.\">Safe boot once</button>");
+            put(b, "</form> ");
+            put(b, head, token);
+            put(b, "<input type=\"hidden\" name=\"action\" value=\"reset\"><label>Type RESET <input "
+                   "name=\"confirm\" required autocomplete=\"off\"></label> <button title=\"Permanently "
+                   "delete every saved change to /, then restart the clock. The mode stays as it "
+                   "is.\">Discard root changes</button></form>");
+        }
+    }
+    int prov = open_subdir(dir, "provision");
+    put_pre(b, "Recent results", !read_part(prov, "result.txt", text, sizeof text, true, &cut) ? text : NULL,
+            cut);
+    if (prov >= 0)
+        close(prov);
+    put_pre(b, "Stage1 state", !read_part(dir, "state.txt", text, 512, false, NULL) ? text : NULL, false);
+    if (!read_part(dir, "mcu.status", text, 1024, false, NULL)) {
+        /* Summary keys only, in file order. */
+        char summary[512] = "", *s = text, *line;
+        size_t used = 0;
+        while ((line = strsep(&s, "\n")))
+            if (!strncmp(line, "read=", 5) || !strncmp(line, "version=", 8) ||
+                !strncmp(line, "installed=", 10) || !strncmp(line, "firmware=", 9) ||
+                !strncmp(line, "consent=", 8)) {
+                int n = snprintf(summary + used, sizeof summary - used, "%s\n", line);
+                if (n < 0 || (size_t)n >= sizeof summary - used)
+                    break;
+                used += (size_t)n;
+            }
+        put_pre(b, "Microphone MCU", summary, false);
+    } else
+        put_pre(b, "Microphone MCU", NULL, false);
+    switcher_wipe(text, sizeof text);
+}
+/* Root filesystem actions only write the FAT files the host tool uses; the
+ * USB OS applies them on the next boot. Returns an HTTP status (200 = saved). */
+static int rootfs_action(int dir, const char *action, const char *confirm, const char **why) {
+    char log[32], req[160], id[17];
+    *why = "Unknown root filesystem action.\n";
+    bool mode = !strcmp(action, "clean") || !strcmp(action, "persistent");
+    if (!mode && strcmp(action, "resume") && strcmp(action, "safe") && strcmp(action, "reset"))
+        return 400;
+    if (!strcmp(action, "reset") && (!confirm || strcmp(confirm, "RESET"))) {
+        *why = "Type RESET to discard root changes.\n";
+        return 400;
+    }
+    if (confirm && strcmp(action, "reset"))
+        return 400;
+    if (!strcmp(action, "safe")) {
+        /* The safe marker only changes a persistent boot; clean already ignores saved changes. */
+        char m[16];
+        int r = rootfs_dir();
+        bool persistent = !read_part(r, "mode", m, sizeof m, false, NULL) && !strcmp(m, "persistent\n");
+        if (r >= 0)
+            close(r);
+        if (!persistent) {
+            *why = "Safe boot only applies in persistent mode; clean mode already ignores saved changes.\n";
+            return 409;
+        }
+    }
+    *why = "Could not save the request.\n";
+    int prov = -1;
+    if (mode) {
+        prov = open_subdir(dir, "provision");
+        if (prov < 0 && errno == ENOENT && !mkdirat(dir, "provision", 0700))
+            prov = open_subdir(dir, "provision");
+        if (prov < 0)
+            return 503;
+        if (exists(prov, "request.txt")) {
+            close(prov);
+            *why = "A provisioning request is already waiting for the next boot.\n";
+            return 409;
+        }
+    }
+    snprintf(log, sizeof log, "rootfs %s\n", action);
+    int rc = switcher_replace_text(dir, "switcher.log", log);
+    if (!rc && mode) {
+        rc = switcher_random_hex(id, 8);
+        snprintf(req, sizeof req,
+                 "schema=tc002-provision/6\nid=%s\napps=\ndefault_app=keep\ntoolbox=keep\nrootfs=%s\n", id,
+                 action);
+        if (!rc)
+            rc = switcher_replace_text(prov, "request.txt", req);
+    } else if (!rc && !strcmp(action, "resume"))
+        rc = switcher_replace_text(dir, "rootfs.resume", "resume\n");
+    else if (!rc && !strcmp(action, "safe")) {
+        /* boot.once grants one Stage1 trial even after last=giveup. */
+        rc = switcher_replace_text(dir, "rootfs.safe", "safe\n");
+        if (!rc)
+            rc = switcher_replace_text(dir, "boot.once", "");
+    } else if (!rc)
+        rc = switcher_replace_text(dir, "rootfs.reset", "reset\n");
+    if (prov >= 0)
+        close(prov);
+    return rc ? 503 : 200;
+}
 static void status_page(int fd, int dir, int auth, const struct session *session, bool json) {
     struct utsname u;
     char kernel[256] = "unknown";
@@ -343,7 +615,7 @@ static void status_page(int fd, int dir, int auth, const struct session *session
         }
         fclose(f);
     }
-    bool usb = !access("/etc/usb-booted", F_OK);
+    bool usb = usb_booted();
     const char *running = usb ? "usb" : "stock",
                *mode = dir >= 0 && switcher_mode(dir) ? "stock" : "usb";
     bool fail = dir >= 0 && !faccessat(dir, "softboot.fail", F_OK, 0);
@@ -351,7 +623,9 @@ static void status_page(int fd, int dir, int auth, const struct session *session
     bool apps_known = dir >= 0 && switcher_read_apps(dir, &apps) == 0;
     int pick = dir >= 0 ? switcher_read_app(dir) : -1;
     bool choose = apps_known && (apps.available & ~(1u << SWITCHER_APP_STOCK));
-    char page[6144];
+    /* Escaping can grow file text up to six times (&quot;); size for the worst
+     * case. Static: the server handles one request at a time. */
+    static char page[40960];
     struct buf b = {page, sizeof page, 0, false};
     if (json) {
         put(&b,
@@ -417,6 +691,11 @@ static void status_page(int fd, int dir, int auth, const struct session *session
             "required autocomplete=\"%s-password\"></label> <button>%s</button></form>",
             auth ? "login" : "claim", auth ? "Password" : "Create a password",
             auth ? "current" : "new", auth ? "Log in" : "Claim clock");
+    static char portal[32768];
+    portal[0] = 0;
+    struct buf pb = {portal, sizeof portal, 0, false};
+    if (session)
+        rootfs_section(&pb, dir, usb, usb ? session->token : NULL);
     char usb_app[96] = "";
     if (pick >= 0 || apps_known)
         snprintf(usb_app, sizeof usb_app, "<dt>USB app</dt><dd>%s%s%s%s</dd>",
@@ -435,15 +714,16 @@ static void status_page(int fd, int dir, int auth, const struct session *session
              "dt><dd>%ld seconds</dd>"
              "<dt>Memory</dt><dd>%ld kB available of %ld "
              "kB</dd><dt>TC002BOOT</dt><dd>%s</dd><dt>Boot mode</dt><dd>%s</dd>"
-             "<dt>Softboot failure marker</dt><dd>%s</dd>%s</dl>%s</html>",
+             "<dt>Softboot failure marker</dt><dd>%s</dd>%s</dl>%s%s</html>",
              usb ? "USB Custom 4.9.84 (AWTRIX NG)" : "Stock Ulanzi NOR (#1624)", kernel, uptime,
              avail, total, dir >= 0 ? "Ready" : "Unavailable", dir >= 0 ? mode : "Unavailable",
-             fail ? "Present" : "Absent", usb_app, form);
-    if (fb.bad || b.bad)
+             fail ? "Present" : "Absent", usb_app, form, portal);
+    if (fb.bad || pb.bad || b.bad)
         message(fd, 503, "Page unavailable.\n");
     else
         reply(fd, 200, "text/html; charset=utf-8", "", page);
     switcher_wipe(form, sizeof form);
+    switcher_wipe(portal, sizeof portal);
     switcher_wipe(page, sizeof page);
 }
 static bool handle(int fd, struct session *s) {
@@ -457,8 +737,8 @@ static bool handle(int fd, struct session *s) {
         goto out;
     }
     bool claim = !strcmp(r.path, "/claim"), login = !strcmp(r.path, "/login"),
-         change = !strcmp(r.path, "/switch");
-    bool post = claim || login || change;
+         change = !strcmp(r.path, "/switch"), rootfs = !strcmp(r.path, "/rootfs");
+    bool post = claim || login || change || rootfs;
     bool status = !strcmp(r.path, "/api/status");
     if (!post && !status && strcmp(r.path, "/") && strcmp(r.path, "/favicon.ico")) {
         message(fd, 404, "Unknown route.\n");
@@ -484,7 +764,7 @@ static bool handle(int fd, struct session *s) {
             goto out;
         }
     }
-    dir = switcher_open(claim || change);
+    dir = switcher_open(claim || change || rootfs);
     int auth = dir < 0 ? -1 : switcher_auth(dir, record);
     if (login && dir >= 0) {
         close(dir);
@@ -496,11 +776,33 @@ static bool handle(int fd, struct session *s) {
         status_page(fd, dir, auth, signed_in ? s : NULL, status);
     else if (auth < 0)
         message(fd, 503, "Credential storage unavailable.\n");
-    else if (change) {
+    else if (rootfs) {
+        const char *why;
+        int code;
+        if (!signed_in || !f.token || strlen(f.token) != 64 || !switcher_ct_eq(f.token, s->token, 64))
+            message(fd, 403, "Log in and submit the root filesystem form.\n");
+        else if (!usb_booted())
+            message(fd, 409, "Root filesystem controls are available when booted from USB.\n");
+        else if (!f.action || f.mode || f.app || f.password)
+            message(fd, 400, "Unknown root filesystem action.\n");
+        else if ((code = rootfs_action(dir, f.action, f.confirm, &why)) != 200)
+            message(fd, code, why);
+        else {
+            close(dir);
+            dir = -1;
+            if (r.accept && strstr(r.accept, "application/json"))
+                reply(fd, 200, "application/json", "", "{\"rebooting\":true}\n");
+            else
+                reply(fd, 200, "text/html; charset=utf-8", "",
+                      "<!doctype html><meta http-equiv=\"refresh\" content=\"15;url=/\"><p>Saved. "
+                      "Restarting the clock to apply it.</p>");
+            reboot_after = true;
+        }
+    } else if (change) {
         if (!signed_in || !f.token || strlen(f.token) != 64 ||
             !switcher_ct_eq(f.token, s->token, 64))
             message(fd, 403, "Log in and submit the switch form.\n");
-        else if (!f.mode || (strcmp(f.mode, "stock") && strcmp(f.mode, "usb")) ||
+        else if (f.action || f.confirm || !f.mode || (strcmp(f.mode, "stock") && strcmp(f.mode, "usb")) ||
                  (f.app && !strcmp(f.mode, "stock")))
             message(fd, 400, "Unknown boot mode.\n");
         else if (f.app && !switcher_app_allowed(dir, f.app))

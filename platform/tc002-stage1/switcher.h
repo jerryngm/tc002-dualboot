@@ -8,6 +8,8 @@ int switcher_set(int dir, const char *password);
 int switcher_random_hex(char *hex, size_t bytes);
 int switcher_mode(int dir);
 int switcher_commit_mode(int dir, const char *mode, const char *app);
+/* Atomic tmp + fsync + rename inside dir. */
+int switcher_replace_text(int dir, const char *name, const char *text);
 /* USB apps: index into the fixed allowlist awtrix, atomicstack, stock. */
 enum { SWITCHER_APP_AWTRIX, SWITCHER_APP_ATOMICSTACK, SWITCHER_APP_STOCK, SWITCHER_APP_COUNT };
 struct switcher_apps {
