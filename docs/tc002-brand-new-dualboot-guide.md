@@ -96,6 +96,26 @@ tc002-tool ramlog-dump    --host <TC002_IP>
 - **Wi-Fi & SSH keys (seeded automatically on Boot #1):** On first boot, `initramfs` mounts internal NOR `mtd:data` strictly read-only (`MS_RDONLY`) and copies `wpa_supplicant.conf`, `property/`, `setting.ini`, and any existing `authorized_keys` into `TC002DATA` (`/data/etc/dropbear/authorized_keys`). Bundled Dropbear runs on TCP **`:22`** (`-D /data/etc/dropbear`) and auto-generates host keys under `/data/etc/dropbear/` on first boot.
 - **Installing AWTRIX NG onto USB `/data`:** On first boot (before AWTRIX NG is placed at `/data/awtrix-ng/release`), [tc002-usb-awtrix.sh](../platform/usb-image/overlay/usr/local/bin/tc002-usb-awtrix.sh) falls back cleanly to stock `/bin/zkgui` while Dropbear SSH (`:22`) is live. Once you extract an AWTRIX NG release into `/data/awtrix-ng/release` over `scp -O` / SSH (so `/data/awtrix-ng/release/bin/awtrix-tc002d` is executable) and reboot, USB OS launches self-contained AWTRIX NG with zero writes to internal NOR `mtd3`.
 
+### Updating AWTRIX from its web UI (USB drive)
+
+Off by default. Enable it with the setup command (needs the current USB boot image):
+
+```sh
+tc002-tool setup --usb-apps awtrix --awtrix-web-update on --experimental --usb-volume /Volumes/TC002BOOT
+```
+
+> [!WARNING]
+> `.awup` files are unsigned and this project does not review them. With LAN login off, anyone on your network can install a release that runs as root.
+
+1. Open AWTRIX System, then update. Upload an `.awup` or use the online update.
+2. The clock reboots once. The new release boots as a trial and is kept when it is healthy. AWTRIX then shows the update as confirmed.
+3. A release that fails its health check is rolled back to the previous one, and the web UI shows the update as failed.
+
+- **Downgrades:** AWTRIX refuses them. Use `tc002-tool setup --awtrix-version vX.Y.Z` instead.
+- **Settings:** kept. Rolling back from 1.3.0 to 1.2.3 drops only the 1.3.0-only script host pairing and the voice wake cutoff, and only if 1.2.3 saves its settings.
+- **Safety:** the internal flash and the microphone MCU are never touched.
+- **Turn off:** `--awtrix-web-update off`.
+
 > [!NOTE]
 > **Planned `tc002-tool` Feature (Roadmap):** An interactive USB payload selector/downloader is planned for `tc002-tool` (and the upcoming `cmd/tc002-gui` desktop app) during USB setup — prompting whether to automatically download and install the latest AWTRIX NG release or future OS payloads directly onto the USB drive.
 
