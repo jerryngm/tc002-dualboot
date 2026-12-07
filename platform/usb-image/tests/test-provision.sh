@@ -714,7 +714,7 @@ LBB
     MG=cccccccccccccccc-awtrix
     MR=/data/tc002/apps/gens/$MG/runtime
     MW=/data/tc002/apps/gens/$MG/withheld/share/mcu
-    rm -rf /data "$T/lw"; mkdir -p "$MR/bin" "$MW" "$T/lw/rel/bin" "$T/lw/devmtd" "$T/lw/helper" "$T/lw/net"
+    rm -rf /data "$T/lw"; mkdir -p "$MR/bin" "$MW" "$T/lw/rel/bin" "$T/lw/devmtd" "$T/lw/helper"
     printf "#!/bin/sh\n" > "$MR/bin/awtrix-tc002d"; chmod 755 "$MR/bin/awtrix-tc002d"
     printf "#!/bin/sh\necho \"DAEMON \$*\"\n" > "$T/lw/rel/bin/awtrix-tc002d"; chmod 755 "$T/lw/rel/bin/awtrix-tc002d"
     printf "#!/bin/sh\n" > "$T/lw/helper/flash"; chmod 755 "$T/lw/helper/flash"
@@ -722,14 +722,13 @@ LBB
     printf "x /sys/devices/soc0/soc/soc:usbotg/otg_role none rw 0 0\n" > "$T/lw/mounts"
     printf "gen=%s\napp=awtrix\nroot=%s\n" $MG "$MR" > "$T/lw/ba"
     printf "awtrix_committed=%s\n" $MG > "$T/lw/state"
-    printf "CC:C4:B2:77:A6:E3\n" > "$T/lw/net/address"
+    echo ccc4b277a6e3 > "$T/lw/ok"
     mkcons() { # manifest-sha extension-sha uid
         printf "schema=1\nuid=%s\nvendor=V1.0.17\ntarget=13\nmanifest_sha256=%s\nextension_sha256=%s\n" "$3" "$1" "$2" > "$T/lw/consent"
     }
     MS="$(sha256sum "$MW/manifest.json" | cut -d" " -f1)"; ES="$(sha256sum "$MW/extension.bin" | cut -d" " -f1)"
     mlaunch() { : > "$T/lw/log"; rm -rf "$T/lw/awup"; printf "x /sys/devices/soc0/soc/soc:usbotg/otg_role none rw 0 0\n" > "$T/lw/mounts"
-        TC002_LAUNCH_STATE="$T/lw/state" TC002_LAUNCH_MCU_CONSENT="$T/lw/consent" TC002_LAUNCH_MAC="$T/lw/net/address" \
-        TC002_LAUNCH_MAC_WAIT=0 wlaunch; }
+        TC002_LAUNCH_STATE="$T/lw/state" TC002_LAUNCH_MCU_CONSENT="$T/lw/consent" TC002_LAUNCH_MCU_OK="$T/lw/ok" wlaunch; }
     published() { grep -q "MOUNT -t overlay overlay -o lowerdir=$T/lw/awup/shim:$MR $T/lw/rel" "$T/lw/log" && [ -f "$T/lw/awup/shim/share/mcu/manifest.json" ]; }
     out="$(mlaunch)"
     [ "$out" = "DAEMON --root $T/lw/rel --data /data/awtrix-ng --boot" ] || fail "no consent: daemon args: $out"
@@ -747,9 +746,11 @@ LBB
     ! published || fail "manifest digest mismatch must not publish"
     mkcons "$MS" "$ES" 001122334455; mlaunch >/dev/null
     ! published || fail "another clock must not publish"
-    mkcons "$MS" "$ES" ccc4b277a6e3; rm "$T/lw/net/address"; mlaunch >/dev/null
-    ! published || fail "no MAC must not publish"
-    printf "CC:C4:B2:77:A6:E3\n" > "$T/lw/net/address"
+    mkcons "$MS" "$ES" ccc4b277a6e3; rm "$T/lw/ok"; mlaunch >/dev/null
+    ! published || fail "without this boot clock match the launcher must not publish"
+    echo 001122334455 > "$T/lw/ok"; mlaunch >/dev/null
+    ! published || fail "a clock match for another uid must not publish"
+    echo ccc4b277a6e3 > "$T/lw/ok"
     rm "$MW/LICENSE.txt"; mlaunch >/dev/null
     ! published || fail "incomplete withheld set must not publish"
     printf "lic" > "$MW/LICENSE.txt"
@@ -760,7 +761,7 @@ LBB
     printf "gen=legacy\napp=awtrix\nroot=%s\n" "$MR" > "$T/lw/ba"; mlaunch >/dev/null
     ! grep -q UNSHARE "$T/lw/log" || fail "legacy must never publish"
     rm -rf /data
-    pass "launcher publishes share/mcu only for a committed generation, matching digests and the named clock"
+    pass "launcher publishes share/mcu only for a committed generation, matching digests and this boot clock match"
 
     echo "==> MCU state report and one-shot consent removal"
     R=/src/overlay/usr/local/bin/tc002-mcu-report.sh
@@ -773,25 +774,33 @@ LBB
             "$4" "$4" "$3" "$2" "$ext" > "$T/mr/json"
     }
     report() { TC002_MCU_BB=/bin/busybox TC002_MCU_BOOT_ACTIVE="$T/mr/ba" TC002_MCU_CONSENT="$T/mr/consent" \
-        TC002_MCU_CTL="cat $T/mr/json" TC002_MCU_MAC="$T/mr/mac" TC002_MCU_TRIES=1 TC002_MCU_DELAY=0 sh "$R" "$T/mr/fat"; }
+        TC002_MCU_CTL="cat $T/mr/json" TC002_MCU_MAC="$T/mr/mac" TC002_MCU_OK="$T/mr/ok" TC002_MCU_RESTART="touch $T/mr/restarted" TC002_MCU_TRIES=1 TC002_MCU_DELAY=0 sh "$R" "$T/mr/fat"; }
     ms() { sed -n "s/^$1=//p" "$T/mr/fat/mcu.status"; }
     mkjson "" false unbundled false; report
     [ "$(head -n1 "$T/mr/fat/mcu.status")" = schema=1 ] && [ "$(ms read)" = ok ] && [ "$(ms version)" = V1.0.17 ] && [ "$(ms uid)" = ccc4b277a6e3 ] && [ -z "$(ms installed)" ] \
         && [ "$(ms pcm)" = 0 ] && [ "$(ms stream)" = 0 ] && [ "$(ms firmware)" = unbundled ] && [ "$(ms consent)" = none ] \
         || fail "stock report: $(cat "$T/mr/fat/mcu.status")"
-    echo schema=1 > "$T/mr/consent"
+    printf "schema=1\nuid=001122334455\n" > "$T/mr/consent"; report
+    [ ! -e "$T/mr/ok" ] && [ ! -e "$T/mr/restarted" ] || fail "another clock must not be marked or restarted"
+    printf "schema=1\nuid=ccc4b277a6e3\n" > "$T/mr/consent"; report
+    [ "$(cat "$T/mr/ok")" = ccc4b277a6e3 ] && [ -e "$T/mr/restarted" ] && [ "$(ms consent)" = approved ] || fail "matching clock must be marked and restarted once"
+    rm "$T/mr/restarted"; report
+    [ ! -e "$T/mr/restarted" ] || fail "restart must happen once per boot"
+    rm -f "$T/mr/ok"; rm "$T/mr/mac"; report
+    [ ! -e "$T/mr/ok" ] && [ ! -e "$T/mr/restarted" ] || fail "no MAC must not mark the clock"
+    printf "CC:C4:B2:77:A6:E3\n" > "$T/mr/mac"; echo ccc4b277a6e3 > "$T/mr/ok"
     mkjson "" true ready false; report
     [ -f "$T/mr/consent" ] && [ "$(ms consent)" = published ] && [ "$(ms awaiting)" = 1 ] || fail "pending update must keep the consent: $(cat "$T/mr/fat/mcu.status")"
     mkjson 13 true verifying true; report
     [ -f "$T/mr/consent" ] || fail "awaiting verification must keep the consent"
     mkjson 13 false current true; report
-    [ ! -e "$T/mr/consent" ] && [ "$(ms consent)" = done ] && [ "$(ms installed)" = 13 ] && [ "$(ms build_tag)" = 3690530934 ] \
+    [ ! -e "$T/mr/consent" ] && [ ! -e "$T/mr/ok" ] && [ "$(ms consent)" = done ] && [ "$(ms installed)" = 13 ] && [ "$(ms build_tag)" = 3690530934 ] \
         && [ "$(ms pcm)" = 1 ] && [ "$(ms stream)" = 1 ] || fail "verified chip must end the consent: $(cat "$T/mr/fat/mcu.status")"
     printf "garbage" > "$T/mr/json"; report
     [ "$(ms read)" = failed ] && [ -z "$(ms version)" ] || fail "unreadable status must report read=failed"
     printf "gen=x\napp=atomicstack\n" > "$T/mr/ba"; rm "$T/mr/fat/mcu.status"; report
     [ ! -e "$T/mr/fat/mcu.status" ] || fail "no report unless AWTRIX runs"
-    pass "mcu.status reports facts only; consent ends once the chip is verified at the target build"
+    pass "mcu.status reports facts only; a live MAC match marks the clock in RAM and restarts awtrix once; consent ends once the chip is verified"
 
     echo "ALL TC002-PROVISION TESTS PASSED"
 '

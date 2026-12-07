@@ -9,7 +9,7 @@
 # TC002_LAUNCH_RUNDIR, TC002_LAUNCH_BB, TC002_LAUNCH_WEBUPDATE,
 # TC002_LAUNCH_AWUP_HELPER, TC002_LAUNCH_AWUP_DIR, TC002_LAUNCH_RELMNT,
 # TC002_LAUNCH_DEVMTD, TC002_LAUNCH_PROCMTD, TC002_LAUNCH_STATE,
-# TC002_LAUNCH_MCU_CONSENT, TC002_LAUNCH_MAC, TC002_LAUNCH_MAC_WAIT.
+# TC002_LAUNCH_MCU_CONSENT, TC002_LAUNCH_MCU_OK.
 # The running USB system's /bin/sh is mksh, which lacks printf and expands
 # some patterns differently; always run under BusyBox ash, as in the tests.
 # mksh sets KSH_VERSION; BusyBox ash does not, so this cannot loop.
@@ -32,8 +32,7 @@ DEV_MTD="${TC002_LAUNCH_DEVMTD:-/dev/mtd}"
 PROC_MTD="${TC002_LAUNCH_PROCMTD:-/proc/mtd}"
 APPS_STATE="${TC002_LAUNCH_STATE:-/data/tc002/apps/state.txt}"
 MCU_CONSENT="${TC002_LAUNCH_MCU_CONSENT:-/data/tc002/apps/awtrix-mcu-consent}"
-MAC_FILE="${TC002_LAUNCH_MAC:-/sys/class/net/wlan0/address}"
-MAC_WAIT="${TC002_LAUNCH_MAC_WAIT:-15}"
+MCU_OK="${TC002_LAUNCH_MCU_OK:-/tmp/tc002-mcu-clock-ok}"
 
 otg_role_protected() {
     "$BB" grep -q ' /sys/devices/soc0/soc/soc:usbotg/otg_role ' "$MOUNTS" 2>/dev/null
@@ -161,8 +160,12 @@ web_update_wanted() {
 # share/mcu in every generation. It is laid over the generation only when the
 # user approved this exact clock (consent record from setup), the booted
 # generation is committed (never a trial), and the withheld files match the
-# approved digests. tc002-mcu-report.sh removes the consent once the chip runs
-# the target build. Every check failing means no publication.
+# approved digests. The clock check needs Wi-Fi, which the daemon itself brings
+# up, so the launcher never waits for it: tc002-mcu-report.sh compares the live
+# MAC with the consent after the health check, writes the RAM-only flag
+# $MCU_OK naming the consent uid, and restarts this service once. It also
+# removes the consent once the chip runs the target build. Every check failing
+# means no publication.
 MCU_WH=""
 mcu_consent_get() { # key
     "$BB" sed -n "s/^$1=//p" "$MCU_CONSENT" 2>/dev/null | "$BB" head -n 1
@@ -187,17 +190,9 @@ mcu_publish_wanted() {
     [ "$(mcu_file_sha "$mp_wh/extension.bin")" = "$mp_e" ] || return 1
     mp_uid="$(mcu_consent_get uid)"
     [ ${#mp_uid} = 12 ] || return 1
-    # The consent names this clock by its Wi-Fi MAC, which appears a few
-    # seconds after the launcher starts.
-    mp_i=0
-    while [ ! -r "$MAC_FILE" ] && [ "$mp_i" -lt "$MAC_WAIT" ]; do
-        "$BB" sleep 1
-        mp_i=$((mp_i + 1))
-    done
-    mp_mac=""
-    [ -r "$MAC_FILE" ] && IFS= read -r mp_mac < "$MAC_FILE"
-    mp_mac="$(printf '%s' "$mp_mac" | "$BB" tr -d ':' | "$BB" tr 'ABCDEF' 'abcdef')"
-    [ "$mp_mac" = "$mp_uid" ] || return 1
+    mp_ok=""
+    [ -r "$MCU_OK" ] && IFS= read -r mp_ok < "$MCU_OK"
+    [ "$mp_ok" = "$mp_uid" ] || return 1
     MCU_WH="$mp_wh"
 }
 

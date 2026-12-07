@@ -13,7 +13,8 @@
 #
 # Overrides (host test only): TC002_MCU_BB, TC002_MCU_BOOT_ACTIVE,
 # TC002_MCU_CONSENT, TC002_MCU_CTL (command printing the status JSON),
-# TC002_MCU_TRIES, TC002_MCU_DELAY, TC002_MCU_MAC.
+# TC002_MCU_TRIES, TC002_MCU_DELAY, TC002_MCU_MAC, TC002_MCU_OK,
+# TC002_MCU_RESTART (command that restarts the AWTRIX service).
 if [ -n "${KSH_VERSION:-}" ] && [ -x /usr/local/bin/busybox ]; then
     exec /usr/local/bin/busybox sh "$0" "$@"
 fi
@@ -26,6 +27,8 @@ CONSENT="${TC002_MCU_CONSENT:-/data/tc002/apps/awtrix-mcu-consent}"
 TRIES="${TC002_MCU_TRIES:-20}"
 DELAY="${TC002_MCU_DELAY:-1}"
 MAC_FILE="${TC002_MCU_MAC:-/sys/class/net/wlan0/address}"
+MCU_OK="${TC002_MCU_OK:-/tmp/tc002-mcu-clock-ok}"
+RESTART="${TC002_MCU_RESTART:-/bin/setprop ctl.restart zkswe}"
 TARGET=13
 
 [ -n "$FAT" ] && [ -d "$FAT" ] || exit 0
@@ -128,6 +131,7 @@ read=ok
 [ -n "$version" ] || read=failed
 
 consent=none
+restart=0
 if [ -f "$CONSENT" ]; then
     consent=approved
     [ -n "$fw" ] && [ "$fw" != unbundled ] && consent=published
@@ -137,8 +141,16 @@ if [ -f "$CONSENT" ]; then
         if "$BB" rm -f "$CONSENT" 2>/dev/null; then
             "$BB" sync
             consent=done
+            "$BB" rm -f "$MCU_OK" 2>/dev/null
             echo "tc002-mcu-report: chip at build $installed; consent removed" > /dev/kmsg 2>/dev/null || true
         fi
+    fi
+    # The consent names this clock: the launcher may publish only after the
+    # live MAC matched it on this boot. The flag lives in RAM, so every boot
+    # (and a drive moved to another clock) starts without it.
+    c_uid="$("$BB" sed -n 's/^uid=//p' "$CONSENT" 2>/dev/null | "$BB" head -n 1)"
+    if [ -f "$CONSENT" ] && [ -n "$uid" ] && [ "$c_uid" = "$uid" ] && [ ! -f "$MCU_OK" ]; then
+        printf '%s\n' "$uid" > "$MCU_OK" && restart=1
     fi
 fi
 
@@ -150,5 +162,9 @@ if printf 'schema=1\nread=%s\nuid=%s\nversion=%s\ninstalled=%s\nbuild_tag=%s\nfe
 else
     "$BB" rm -f "$tmp" 2>/dev/null
     echo "tc002-mcu-report: could not write mcu.status" > /dev/kmsg 2>/dev/null || true
+fi
+if [ "$restart" = 1 ]; then
+    echo "tc002-mcu-report: clock matches the MCU consent; restarting awtrix to publish the update" > /dev/kmsg 2>/dev/null || true
+    $RESTART >/dev/null 2>&1 || "$BB" rm -f "$MCU_OK"
 fi
 exit 0
