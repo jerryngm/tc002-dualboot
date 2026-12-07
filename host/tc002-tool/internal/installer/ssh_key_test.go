@@ -301,12 +301,12 @@ func TestGuidedSSHKeyQuestion(t *testing.T) {
 	opts := GuidedOptions{OfferSSHKey: true, SSHKeys: keys, PreselectSSHKey: true}
 
 	// Accept the preselected key.
-	p := &scripted{answers: []any{"none", "stock", "neither", keys[0].Path, "yes"}}
+	p := &scripted{answers: []any{"none", "stock", "neither", "keep", keys[0].Path, "yes"}}
 	sel, prev, err := RunGuidedWith(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := p.asked[3]
+	q := p.asked[4]
 	if q.ID != QuestionSSHKey || q.Default != keys[0].Path || len(q.Options) != 2 ||
 		q.Options[0].Label != "id_ed25519.pub (ED25519)" || !strings.HasPrefix(q.Options[0].Description, "SHA256:") ||
 		q.Options[1].Value != "none" {
@@ -317,7 +317,7 @@ func TestGuidedSSHKeyQuestion(t *testing.T) {
 	}
 
 	// Decline.
-	p = &scripted{answers: []any{"none", "stock", "usb", "none", "yes"}}
+	p = &scripted{answers: []any{"none", "stock", "usb", "keep", "none", "yes"}}
 	if sel, _, err = RunGuidedWith(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now, opts); err != nil || sel.SSHKey != "" {
 		t.Fatalf("decline: %+v %v", sel, err)
 	}
@@ -329,7 +329,7 @@ func TestGuidedSSHKeyQuestion(t *testing.T) {
 	}
 
 	// The plain RunGuided flow is unchanged and never asks.
-	p = &scripted{answers: []any{"none", "stock", "neither", "yes"}}
+	p = &scripted{answers: []any{"none", "stock", "neither", "keep", "yes"}}
 	if _, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now); err != nil {
 		t.Fatal(err)
 	}

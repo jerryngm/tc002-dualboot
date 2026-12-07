@@ -64,6 +64,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	toolbox := fs.String("toolbox", string(def.Toolbox), "nshbox placement: usb|stock|both|neither")
 	mcu := fs.Bool("mcu-update", false, "Approve the permanent AWTRIX microphone chip update for one stock clock (needs --mcu-clock and --usb-volume)")
 	mcuClock := fs.String("mcu-clock", "", "The clock id the MCU update is approved for, as the setup preview shows it (from the drive's tc002boot/mcu.status)")
+	rootfs := fs.String("rootfs", installer.RootfsKeep, "USB root filesystem mode: keep|clean|persistent")
 	experimental := fs.Bool("experimental", false, "Allow gated internal Atomicstack choices")
 	wifiSSID := fs.String("wifi-ssid", "", "Pre-enter the clock's Wi-Fi network name for the selected USB apps; the password is read without echo")
 	wifiReplace := fs.Bool("wifi-replace", false, "Replace a Wi-Fi network the clock already has (default keeps it)")
@@ -98,7 +99,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	selectionFlags := explicit["usb-app"] || explicit["usb-apps"] || explicit["usb-default"] ||
 		explicit["atomicstack-timezone"] || explicit["atomicstack-ntp"] || explicit["internal-app"] || explicit["toolbox"] || explicit["mcu-update"] || explicit["mcu-clock"] ||
 		explicit["wifi-ssid"] || explicit["wifi-replace"] || explicit["wifi-password-file"] || explicit["wifi-open"] ||
-		explicit["ssh-key"] || explicit["ssh-generate-drive-key"] || explicit["awtrix-version"] || explicit["awtrix-web-update"]
+		explicit["ssh-key"] || explicit["ssh-generate-drive-key"] || explicit["awtrix-version"] || explicit["awtrix-web-update"] || explicit["rootfs"]
 	guided := !*nonInteractive && !selectionFlags && !*asJSON && setupIsTerminal()
 	mode := "unattended"
 	if guided {
@@ -117,7 +118,7 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 	sel := installer.Selection{
 		USBApps: apps, USBDefault: appDefault, InternalApp: installer.InternalAppChoice(*internalApp),
-		Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, MCUClock: strings.TrimSpace(*mcuClock), Experimental: *experimental,
+		Toolbox: installer.ToolboxTarget(*toolbox), MCUUpdate: *mcu, MCUClock: strings.TrimSpace(*mcuClock), Rootfs: strings.TrimSpace(*rootfs), Experimental: *experimental,
 		AtomicstackTimezone: strings.TrimSpace(*atomicTZ), AtomicstackNTP: strings.TrimSpace(*atomicNTP),
 		WifiSSID: *wifiSSID, WifiReplace: *wifiReplace,
 		AwtrixWebUpdate: strings.TrimSpace(*awtrixWebUpdate), AwtrixVersion: strings.TrimSpace(*awtrixVersion),
@@ -280,7 +281,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 	defer func() { sel.WifiPassword.Zero() }()
 	if f.guided {
 		end := rec.Step("setup", "host", "guided")
-		sel, p, err = installer.RunGuidedWith(ctx, &cliPrompter{in: f.read, out: f.stderr}, withMCU(withInstalled(withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), f.sel.InstalledUSBApps), f.sel.MCUStatus), loggingResolver{setupResolver, rec}, time.Now,
+		sel, p, err = installer.RunGuidedWith(ctx, &cliPrompter{in: f.read, out: f.stderr}, withRootfs(withMCU(withInstalled(withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), f.sel.InstalledUSBApps), f.sel.MCUStatus), f.sel.Rootfs), loggingResolver{setupResolver, rec}, time.Now,
 			installer.GuidedOptions{OfferSSHKey: true, SSHKeys: f.sshKeys, PreselectSSHKey: true, Timezone: f.timezone})
 		end(err)
 	} else {
@@ -320,7 +321,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 	}
 	rec.Add(runlog.Record{Component: "setup", Target: "host", Step: "selection", Outcome: runlog.OutcomeInfo,
 		Values: map[string]string{"usbApps": usbAppsValue(sel.USBApps), "usbDefault": string(sel.USBDefault), "internalApp": string(sel.InternalApp),
-			"toolbox": string(sel.Toolbox), "mcuUpdate": strconv.FormatBool(sel.MCUUpdate), "wifi": wifi,
+			"toolbox": string(sel.Toolbox), "mcuUpdate": strconv.FormatBool(sel.MCUUpdate), "rootfs": sel.Rootfs, "wifi": wifi,
 			"downloadBytes": strconv.FormatInt(p.DownloadBytes, 10)}})
 	sshChoice := "none"
 	if p.SSHKey != nil {
@@ -471,6 +472,11 @@ func withInstalled(s installer.Selection, apps []installer.USBAppChoice) install
 
 func withMCU(s installer.Selection, st *installer.MCUStatus) installer.Selection {
 	s.MCUStatus = st
+	return s
+}
+
+func withRootfs(s installer.Selection, mode string) installer.Selection {
+	s.Rootfs = mode
 	return s
 }
 

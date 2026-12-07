@@ -98,7 +98,7 @@ func TestSetupGuidedDryRunThenSaveLog(t *testing.T) {
 	// USB apps 1 (AWTRIX), Wi-Fi default (no), internal default, toolbox default (usb),
 	// SSH key default (none found), confirm default, save log path. Without a
 	// drive the chip state is unknown: no MCU question, a note in the preview.
-	rc, out, errs := runSetupTest([]string{"--dry-run"}, "1\n\n\n\n\n\n"+logPath+"\n")
+	rc, out, errs := runSetupTest([]string{"--dry-run"}, "1\n\n\n\n\n\n\n"+logPath+"\n")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
@@ -136,7 +136,7 @@ func TestSetupGuidedCancelStillOffersLog(t *testing.T) {
 
 func TestSetupGuidedWithoutVolumeChangesNothing(t *testing.T) {
 	withOffline(t, true)
-	rc, _, errs := runSetupTest(nil, "\n\n\n\n\n")
+	rc, _, errs := runSetupTest(nil, "\n\n\n\n\n\n")
 	if rc != 2 || !strings.Contains(errs, "--usb-volume") || !strings.Contains(errs, "Nothing was changed") {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
@@ -181,7 +181,7 @@ func TestSetupGuidedDeclineWritesNothing(t *testing.T) {
 	vol := t.TempDir()
 	// Defaults through the questions, decline the write prompt (empty = No),
 	// then skip "Save debug log" so nothing is written into the working dir.
-	rc, _, errs := runSetupTest([]string{"--usb-volume", vol}, "\n\n\n\n\n\n")
+	rc, _, errs := runSetupTest([]string{"--usb-volume", vol}, "\n\n\n\n\n\n\n")
 	if rc != 1 || !strings.Contains(errs, "Write these packages to") || !strings.Contains(errs, "Nothing was written") {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
@@ -386,7 +386,7 @@ func TestSetupGuidedBothApps(t *testing.T) {
 	// internal default, toolbox default, SSH default (none found), confirm
 	// default, save log. Without a drive the chip state is unknown, so the MCU
 	// question is not asked.
-	rc, out, errs := runSetupTest([]string{"--dry-run"}, "3\n\n\n\n\n\n\n\n"+logPath+"\n")
+	rc, out, errs := runSetupTest([]string{"--dry-run"}, "3\n\n\n\n\n\n\n\n\n"+logPath+"\n")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
@@ -474,5 +474,32 @@ func TestSetupAwtrixWebUpdateFlags(t *testing.T) {
 	}
 	if rc, _, errs := runSetupTest([]string{"--dry-run", "--awtrix-web-update", "off"}, ""); rc != 0 || strings.Contains(errs, "Warning") {
 		t.Errorf("off: rc=%d stderr=%q", rc, errs)
+	}
+}
+
+func TestSetupRootfsFlag(t *testing.T) {
+	withOffline(t, false)
+	rc, out, errs := runSetupTest([]string{"--dry-run", "--json", "--toolbox", "neither", "--rootfs", "persistent"}, "")
+	if rc != 0 {
+		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	}
+	var p installer.SetupPreview
+	if err := json.Unmarshal([]byte(out), &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Selection.Rootfs != "persistent" {
+		t.Fatalf("selection = %+v", p.Selection)
+	}
+	if rc, _, _ := runSetupTest([]string{"--dry-run", "--rootfs", "overlay"}, ""); rc != 2 {
+		t.Errorf("invalid value: rc=%d, want 2", rc)
+	}
+}
+
+// --rootfs is a selection flag: with a terminal it still skips the guided flow.
+func TestSetupRootfsFlagDisablesGuided(t *testing.T) {
+	withOffline(t, true)
+	rc, out, errs := runSetupTest([]string{"--dry-run", "--toolbox", "neither", "--rootfs", "clean"}, "")
+	if rc != 0 || strings.Contains(errs, "Review the planned changes") || !strings.Contains(out+errs, "Root filesystem mode: clean") {
+		t.Fatalf("rc=%d stdout=%s stderr=%s", rc, out, errs)
 	}
 }

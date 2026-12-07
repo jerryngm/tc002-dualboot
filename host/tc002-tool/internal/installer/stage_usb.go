@@ -24,7 +24,7 @@ import (
 
 // USBStager writes verified packages and a provisioning request onto the
 // TC002BOOT FAT32 partition. The USB image applies the request on the next
-// boot; see the tc002-provision/5 contract. Everything it writes lives under
+// boot; see the tc002-provision/6 contract. Everything it writes lives under
 // <volume>/tc002boot/provision/.
 type USBStager struct {
 	VolumeRoot  string // e.g. "/Volumes/TC002BOOT"
@@ -41,7 +41,7 @@ const (
 	provisionDirName = "provision"
 	pkgDirName       = "pkg"
 	requestFileName  = "request.txt"
-	provisionSchema  = "tc002-provision/5"
+	provisionSchema  = "tc002-provision/6"
 	stageHeadroom    = 8 << 20
 	releaseImgMember = "bundle/release.img"
 	maxArchiveSize   = 64 << 20
@@ -304,6 +304,10 @@ func (s *USBStager) Stage(ctx context.Context) (err error) {
 		line("awtrix_mcu_size", fmt.Sprint(len(spec.mcu)))
 	}
 
+	if sel.Rootfs == RootfsClean || sel.Rootfs == RootfsPersistent {
+		line("rootfs", sel.Rootfs)
+	}
+
 	if spec.sshKey != nil {
 		keySum := sha256Hex(spec.sshKey)
 		keyName, err := put(keySum+".pub", spec.sshKey)
@@ -405,11 +409,11 @@ func (s *USBStager) specFor(sel Selection) (*stageSpec, error) {
 		spec.sshKey = []byte(k.Line + "\n")
 		spec.maxSize += int64(len(spec.sshKey))
 	}
-	if len(sel.USBApps) == 0 && sel.USBDefault == USBDefaultKeep && spec.nshbox == nil && spec.sshKey == nil && sel.AwtrixWebUpdate == "" && spec.mcu == nil {
+	if len(sel.USBApps) == 0 && sel.USBDefault == USBDefaultKeep && spec.nshbox == nil && spec.sshKey == nil && sel.AwtrixWebUpdate == "" && spec.mcu == nil && !sel.rootfsChange() {
 		if sel.MCUUpdate {
 			return nil, fmt.Errorf("%w: nothing to stage: the microphone chip already has full support", ErrInvalidSelection)
 		}
-		return nil, fmt.Errorf("%w: nothing to stage (no USB app, default app, toolbox, SSH key, web update or MCU change)", ErrInvalidSelection)
+		return nil, fmt.Errorf("%w: nothing to stage (no USB app, default app, toolbox, SSH key, web update, MCU or root filesystem change)", ErrInvalidSelection)
 	}
 	for _, a := range []*packages.Artifact{spec.awtrix, spec.atomic, spec.nshbox} {
 		if a == nil {

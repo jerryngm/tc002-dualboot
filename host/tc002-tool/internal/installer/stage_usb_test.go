@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
 )
@@ -92,7 +93,7 @@ func makeMedia(t *testing.T, archive []byte, digestOverride string) string {
 }
 
 // markerBody is what current media carry: every accepted schema, one per line.
-const markerBody = "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\ntc002-provision/5\n"
+const markerBody = "tc002-provision/2\ntc002-provision/3\ntc002-provision/4\ntc002-provision/5\ntc002-provision/6\n"
 
 func goodArchive() []byte {
 	return cpioArchive(
@@ -115,8 +116,10 @@ func TestDetectProvisioningSupport(t *testing.T) {
 		{"odd-length-data-alignment", cpioArchive(
 			newcEntry("etc/other", 0o100644, []byte("abc")),
 			newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody))), true},
-		{"only /5", marker("tc002-provision/5\n"), true},
-		{"/5 then a later schema", marker("tc002-provision/5\ntc002-provision/6\n"), true},
+		{"only /6", marker("tc002-provision/6\n"), true},
+		{"/6 then a later schema", marker("tc002-provision/6\ntc002-provision/7\n"), true},
+		{"/2../5 only", marker("tc002-provision/2\ntc002-provision/3\ntc002-provision/4\ntc002-provision/5\n"), false},
+		{"/5 only", marker("tc002-provision/5\n"), false},
 		{"/4 only", marker("tc002-provision/4\n"), false},
 		{"/3 only", marker("tc002-provision/3\n"), false},
 		{"missing", cpioArchive(newcEntry("etc/other", 0o100644, []byte("x"))), false},
@@ -125,7 +128,7 @@ func TestDetectProvisioningSupport(t *testing.T) {
 		{"no newline", marker("tc002-provision/3\ntc002-provision/4"), false},
 		{"crlf", marker("tc002-provision/3\r\ntc002-provision/4\r\n"), false},
 		{"blank line", marker("tc002-provision/3\n\ntc002-provision/4\n"), false},
-		{"other text", marker("tc002-provision/5\nhello\n"), false},
+		{"other text", marker("tc002-provision/6\nhello\n"), false},
 		{"prefix only", marker("tc002-provision/40\n"), false},
 		{"later entry wins", cpioArchive(
 			newcEntry("etc/tc002-provision", 0o100644, []byte(markerBody)),
@@ -478,7 +481,7 @@ func TestStageHappyPath(t *testing.T) {
 	if strings.Join(keys, " ") != wantKeys {
 		t.Fatalf("keys = %v", keys)
 	}
-	if kv["schema"] != "tc002-provision/5" || !reqID.MatchString(kv["id"]) || kv["apps"] != "awtrix" ||
+	if kv["schema"] != "tc002-provision/6" || !reqID.MatchString(kv["id"]) || kv["apps"] != "awtrix" ||
 		kv["default_app"] != "awtrix" || kv["toolbox"] != "install" {
 		t.Fatalf("request = %v", kv)
 	}
@@ -698,7 +701,7 @@ func TestStageWritesAwtrixWebUpdate(t *testing.T) {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		_, kv := readRequest(t, root)
-		if kv["schema"] != "tc002-provision/5" {
+		if kv["schema"] != "tc002-provision/6" {
 			t.Fatalf("%s: schema = %q", tc.name, kv["schema"])
 		}
 		got, present := kv["awtrix_web_update"]
@@ -714,5 +717,102 @@ func TestStageRefusesWebUpdateOnWithoutExperimental(t *testing.T) {
 	sel := Selection{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxNeither, AwtrixWebUpdate: "on"}
 	if err := f.stager(root, sel).Stage(context.Background()); !errors.Is(err, ErrInvalidSelection) {
 		t.Fatalf("error = %v, want ErrInvalidSelection", err)
+	}
+}
+
+func TestStageRootfsRequestLine(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct{ rootfs, want string }{
+		{RootfsPersistent, "persistent"},
+		{RootfsClean, "clean"},
+		{RootfsKeep, ""},
+		{"", ""},
+	} {
+		root := supportedMedia(t)
+		sel := Selection{USBApps: awtrixOnly, InternalApp: InternalAppStock, Toolbox: ToolboxNeither, Rootfs: tc.rootfs}
+		if err := f.stager(root, sel).Stage(context.Background()); err != nil {
+			t.Fatalf("%q: %v", tc.rootfs, err)
+		}
+		lines, kv := readRequest(t, root)
+		got, present := kv["rootfs"]
+		if present != (tc.want != "") || got != tc.want {
+			t.Errorf("%q: rootfs = %q (present %v), want %q", tc.rootfs, got, present, tc.want)
+		}
+		for _, l := range lines {
+			if l == "rootfs=keep" {
+				t.Errorf("%q: request carries rootfs=keep", tc.rootfs)
+			}
+		}
+	}
+}
+
+func TestStageRootfsOnlyIsValidAndInvalidValueRefused(t *testing.T) {
+	f := newFixture(t)
+	root := supportedMedia(t)
+	sel := Selection{USBDefault: USBDefaultKeep, InternalApp: InternalAppStock, Toolbox: ToolboxNeither, Rootfs: RootfsPersistent}
+	if err := f.stager(root, sel).Stage(context.Background()); err != nil {
+		t.Fatalf("rootfs-only stage: %v", err)
+	}
+	_, kv := readRequest(t, root)
+	if kv["rootfs"] != "persistent" || kv["schema"] != "tc002-provision/6" || kv["apps"] != "" {
+		t.Fatalf("request = %v", kv)
+	}
+	bad := supportedMedia(t)
+	before := snapshot(t, bad)
+	sel.Rootfs = "overlay"
+	if err := f.stager(bad, sel).Stage(context.Background()); err == nil || !strings.Contains(err.Error(), "root filesystem mode") {
+		t.Fatalf("error = %v", err)
+	}
+	if snapshot(t, bad) != before {
+		t.Fatal("volume changed")
+	}
+}
+
+func TestStageRefusesMediaWithoutCurrentSchema(t *testing.T) {
+	f := newFixture(t)
+	old := makeMedia(t, cpioArchive(newcEntry("etc/tc002-provision", 0o100644,
+		[]byte("tc002-provision/2\ntc002-provision/3\ntc002-provision/4\ntc002-provision/5\n"))), "")
+	before := snapshot(t, old)
+	sel := Selection{USBDefault: USBDefaultKeep, InternalApp: InternalAppStock, Toolbox: ToolboxNeither, Rootfs: RootfsPersistent}
+	if err := f.stager(old, sel).Stage(context.Background()); !errors.Is(err, ErrUnsupportedMedia) {
+		t.Fatalf("error = %v, want ErrUnsupportedMedia", err)
+	}
+	if snapshot(t, old) != before {
+		t.Fatal("volume changed")
+	}
+}
+
+func TestPreviewRootfsModes(t *testing.T) {
+	prev := func(mode string) *SetupPreview {
+		p, err := PreviewSetup(context.Background(), Selection{InternalApp: InternalAppStock, Toolbox: ToolboxNeither, Rootfs: mode}, newFake(), time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	has := func(p *SetupPreview) (dest bool, warns string) {
+		for _, d := range p.Destinations {
+			if strings.HasPrefix(d.What, "Root filesystem mode") {
+				dest = true
+			}
+		}
+		return dest, strings.Join(p.Warnings, "\n")
+	}
+	if d, _ := has(prev("")); d {
+		t.Error("keep shows a rootfs destination")
+	}
+	p := prev(RootfsPersistent)
+	d, w := has(p)
+	if !d || p.Destinations[len(p.Destinations)-1].Path != "TC002DATA:/tc002/rootfs/" {
+		t.Fatalf("persistent destinations = %+v", p.Destinations)
+	}
+	for _, want := range []string{"/data/tc002/rootfs/shadowed/", "/data/tc002/rootfs/upper", "/data/etc/rc.local.d/", "tc002-tool rootfs reset", "tc002boot/rootfs.safe"} {
+		if !strings.Contains(w, want) {
+			t.Errorf("persistent warnings lack %q:\n%s", want, w)
+		}
+	}
+	p = prev(RootfsClean)
+	if d, _ := has(p); !d || !strings.Contains(p.Destinations[len(p.Destinations)-1].Note, "stays on TC002DATA") {
+		t.Fatalf("clean destinations = %+v", p.Destinations)
 	}
 }

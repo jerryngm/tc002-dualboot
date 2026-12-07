@@ -102,7 +102,17 @@ type Selection struct {
 	AwtrixWebUpdate string `json:"awtrixWebUpdate,omitempty"`
 	// AwtrixVersion installs this AWTRIX release (vX.Y.Z) instead of the latest.
 	AwtrixVersion string `json:"awtrixVersion,omitempty"`
+	// Rootfs is the USB root filesystem mode: "keep" (default, no change),
+	// "clean" (reset every boot) or "persistent" (overlay on TC002DATA).
+	Rootfs string `json:"rootfs,omitempty"`
 }
+
+// Accepted values of Selection.Rootfs.
+const (
+	RootfsKeep       = "keep"
+	RootfsClean      = "clean"
+	RootfsPersistent = "persistent"
+)
 
 // Accepted values of Selection.AwtrixWebUpdate.
 const (
@@ -115,6 +125,11 @@ var awtrixVersionPattern = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+$`)
 // DefaultGuidedSelection is the preselection for a fresh guided setup.
 func DefaultGuidedSelection() Selection {
 	return Selection{USBApps: []USBAppChoice{}, USBDefault: USBDefaultKeep, InternalApp: InternalAppStock, Toolbox: ToolboxUSB}
+}
+
+// rootfsChange reports whether the selection asks to change the root filesystem mode.
+func (s Selection) rootfsChange() bool {
+	return s.Rootfs == RootfsClean || s.Rootfs == RootfsPersistent
 }
 
 // HasUSBApp reports whether app is installed on the drive by this selection.
@@ -166,6 +181,9 @@ func (s Selection) Normalize() Selection {
 	}
 	if s.HasUSBApp(USBAppAtomic) && s.AtomicstackNTP == "" {
 		s.AtomicstackNTP = DefaultAtomicstackNTP
+	}
+	if s.Rootfs == "" {
+		s.Rootfs = RootfsKeep
 	}
 	if s.InternalApp == "" {
 		s.InternalApp = InternalAppStock
@@ -288,6 +306,11 @@ func (s Selection) validate() error {
 	default:
 		return fmt.Errorf("unknown AWTRIX web update choice %q (on|off)", s.AwtrixWebUpdate)
 	}
+	switch s.Rootfs {
+	case "", RootfsKeep, RootfsClean, RootfsPersistent:
+	default:
+		return fmt.Errorf("unknown root filesystem mode %q (keep|clean|persistent)", s.Rootfs)
+	}
 	if s.AwtrixVersion != "" {
 		if !s.HasUSBApp(USBAppAwtrix) {
 			return fmt.Errorf("an AWTRIX version applies only when USB AWTRIX is installed")
@@ -349,6 +372,7 @@ const (
 	usbToolboxPath    = "TC002DATA:/tc002/tools/bin/nshbox (mounted as /data/tc002/tools/bin/nshbox)"
 	stockToolboxPath  = "internal /data/bin/nshbox (JFFS2 data partition)"
 	usbSSHKeyPath     = "TC002DATA:/tc002/ssh/authorized_keys"
+	usbRootfsPath     = "TC002DATA:/tc002/rootfs/"
 	usbWebUpdatePath  = "TC002DATA:/tc002/apps/awtrix-web-update"
 	internalResPath   = "internal mtd3 res"
 	// SwitcherURL is where the USB boot switcher offers the installed apps.
@@ -531,6 +555,21 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 		p.Warnings = append(p.Warnings, "AWTRIX .awup files are unsigned and unreviewed; with LAN login off anyone on the network can install one. Internal flash and the MCU are never written.")
 	case AwtrixWebUpdateOff:
 		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbWebUpdatePath, What: "AWTRIX web update: off"})
+	}
+	switch sel.Rootfs {
+	case RootfsPersistent:
+		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbRootfsPath,
+			What: "Root filesystem mode: persistent",
+			Note: "changes to / are kept in an overlay on TC002DATA"})
+		p.Warnings = append(p.Warnings,
+			"Persistent root filesystem: edits to / are kept in an overlay upper layer on TC002DATA. Project-owned files (for example /etc/init.rc and /bin/ssd_init.sh) are restored every boot, and your copies of them are moved to /data/tc002/rootfs/shadowed/.",
+			"Never edit /data/tc002/rootfs/upper directly while the USB OS runs.",
+			"Put startup changes in /data/etc/rc.local.d/.",
+			"Recover with `tc002-tool rootfs reset` or `tc002-tool rootfs safe-boot`, or by creating tc002boot/rootfs.reset or tc002boot/rootfs.safe on the FAT partition.")
+	case RootfsClean:
+		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbRootfsPath,
+			What: "Root filesystem mode: clean",
+			Note: "root filesystem changes reset every boot; a previous persistent layer stays on TC002DATA unused until a reset"})
 	}
 	if sel.InternalApp == InternalAppAtomic || sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth {
 		p.Warnings = append(p.Warnings, "Staging this selection is not available yet: only USB apps (AWTRIX NG, Atomicstack), USB nshbox and SSH keys can be written.")

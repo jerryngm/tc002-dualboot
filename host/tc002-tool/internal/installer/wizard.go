@@ -26,6 +26,7 @@ const (
 	QuestionMCUConfirm  QuestionID = "mcuConfirm"
 	QuestionInternalApp QuestionID = "internalApp"
 	QuestionToolbox     QuestionID = "toolbox"
+	QuestionRootfs      QuestionID = "rootfs"
 	QuestionSSHKey      QuestionID = "sshKey"
 	QuestionConfirm     QuestionID = "confirm"
 )
@@ -184,6 +185,15 @@ func GuidedQuestion(id QuestionID, sel Selection) Question {
 				{Value: string(ToolboxBoth), Label: "Both", Description: "Writes to the internal /data partition as well as USB."},
 				{Value: string(ToolboxNeither), Label: "Neither"},
 			}}
+	case QuestionRootfs:
+		return Question{ID: id, Title: "How should the USB system treat changes to its root filesystem?",
+			Help:    "Persistent keeps edits to / on TC002DATA across boots. Project-owned files always win, and a reset or safe boot from the FAT partition recovers a bad state.",
+			Default: sel.Rootfs,
+			Options: []Option{
+				{Value: RootfsKeep, Label: "Keep current (Clean on a new drive)"},
+				{Value: RootfsClean, Label: "Clean — root filesystem changes reset every boot (today's behavior)"},
+				{Value: RootfsPersistent, Label: "Persistent — keep changes to / on TC002DATA; project files always win; reset or safe boot from FAT"},
+			}}
 	}
 	return Question{ID: id}
 }
@@ -259,7 +269,7 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 	if err := sel.Validate(); err != nil {
 		return Selection{}, nil, err
 	}
-	order := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionTimezone, QuestionWifi, QuestionMCUUpdate, QuestionMCUConfirm, QuestionInternalApp, QuestionToolbox}
+	order := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionTimezone, QuestionWifi, QuestionMCUUpdate, QuestionMCUConfirm, QuestionInternalApp, QuestionToolbox, QuestionRootfs}
 	if opts.OfferSSHKey {
 		order = append(order, QuestionSSHKey)
 	}
@@ -360,6 +370,8 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 			sel.InternalApp = InternalAppChoice(ans)
 		case QuestionToolbox:
 			sel.Toolbox = ToolboxTarget(ans)
+		case QuestionRootfs:
+			sel.Rootfs = ans
 		case QuestionSSHKey:
 			sel.SSHKey = ""
 			opts.PreselectSSHKey = false // a revisit keeps the answer, including "none"
