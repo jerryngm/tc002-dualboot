@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/clock.png" type="image/png"><title>TC002 Setup</title><link rel="stylesheet" href="/style.css"></head>
+<body><div class="page"><div class="window">
+<header class="titlebar"><span class="sq" aria-hidden="true"><i></i><i></i><i></i></span><span class="name">TC002 SETUP</span><span class="chip off" id="conn" role="status" aria-label="Clock connection">NOT CONNECTED</span></header>
+<div class="app"><nav class="rail" id="rail" aria-label="Sections"></nav>
+<main><div class="panel"><div class="bezel"><canvas id="led" width="1040" height="320" aria-hidden="true"></canvas></div>
+<div class="panel-cap"><p class="eyebrow" id="cap-eyebrow">Ready</p><p id="status" role="status">Opening setup…</p><progress id="progress" hidden></progress><button class="btn ghost" id="cancel" hidden>Cancel operation</button></div></div>
+<section id="view" tabindex="-1"><h1>TC002 Setup</h1><noscript>Enable JavaScript to use the setup app.</noscript></section>
+<section id="wizard-question" hidden aria-label="USB setup question"></section></main></div></div></div>
+<dialog id="prompt" class="modal" aria-labelledby="question-title"></dialog><script type="module" src="/app.js"></script></body></html>
