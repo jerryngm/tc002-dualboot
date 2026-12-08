@@ -93,7 +93,7 @@ jobs:
           if-no-files-found: error
 
   go-host-tool:
-    name: Test & Cross-Compile Go Host Tool (Phase 5)
+    name: Test & Cross-Compile TC002 CLI and Desktop App
     runs-on: ubuntu-24.04
     needs: [device-binaries]
     steps:
@@ -115,29 +115,43 @@ jobs:
       - name: Embed verified ARMv7 binaries & SHA256SUMS
         working-directory: host/tc002-tool
         run: |
-          set -euo pipefail
-          cp /tmp/tc002-bins/tc002-dualboot/build/tc002-dualboot internal/assets/bins/tc002-dualboot
-          cp /tmp/tc002-bins/tc002-stage1/tc002-stage1 internal/assets/bins/stage1
-          (cd internal/assets/bins && sha256sum tc002-dualboot stage1 > SHA256SUMS)
-          cat internal/assets/bins/SHA256SUMS
+          make embed-assets DUALBOOT_BIN=/tmp/tc002-bins/tc002-dualboot/build/tc002-dualboot \
+                            STAGE1_BIN=/tmp/tc002-bins/tc002-stage1/tc002-stage1
 
-      - name: Cross-compile 6 CGO_ENABLED=0 release targets
+      # The USB image is a pinned release asset; CI never builds the kernel.
+      # Until pinned.txt names a published asset, builds keep the
+      # fail-closed placeholder and the writer offers the imager fallback.
+      - name: Embed pinned USB image when published
         working-directory: host/tc002-tool
         run: |
-          docker run --rm -v "$PWD:/src" -w /src "${GOLANG_IMAGE}" \
-            sh -c 'set -eu; mkdir -p dist; \
-            for plat in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do \
-              os="${plat%/*}"; arch="${plat#*/}"; \
-              ext=""; [ "$os" = "windows" ] && ext=".exe"; \
-              out="dist/tc002-tool-${os}-${arch}${ext}"; \
-              echo "Building ${out}"; \
-              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o "${out}" ./cmd/tc002-tool; \
-            done; \
-            cd dist && sha256sum tc002-tool-* > SHA256SUMS.txt && ls -lh'
+          set -euo pipefail
+          if grep -Eq '^sha256=[0-9a-f]{64}$' internal/usbimage/pinned.txt; then
+            make embed-usb-image
+          else
+            echo "internal/usbimage/pinned.txt has no release asset yet; building with the placeholder image"
+          fi
+
+      - name: Cross-compile CLI and desktop preview for all 6 targets
+        working-directory: host/tc002-tool
+        env:
+          TOOL_VERSION: ${{ github.sha }}
+        run: |
+          make docker-cross GOLANG_IMAGE="${GOLANG_IMAGE}" TOOL_VERSION="${TOOL_VERSION}"
 
       - name: Upload cross-compiled tc002-tool binaries
         uses: actions/upload-artifact@v4
         with:
           name: tc002-tool-dist
-          path: host/tc002-tool/dist/
+          path: |
+            host/tc002-tool/dist/tc002-tool-*
+            host/tc002-tool/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Upload cross-compiled TC002 Setup packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: tc002-gui-dist
+          path: |
+            host/tc002-tool/dist/tc002-gui-*
+            host/tc002-tool/dist/SHA256SUMS-GUI.txt
           if-no-files-found: error
