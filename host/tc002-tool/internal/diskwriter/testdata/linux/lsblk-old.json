@@ -1,0 +1,16 @@
+{
+   "blockdevices": [
+      {"name": "sda", "path": "/dev/sda", "type": "disk", "size": "256060514304", "rm": "0", "hotplug": "0", "ro": "0", "tran": "sata", "model": "Samsung SSD 860 EVO 250GB", "serial": "S3YJNB0K123456", "label": null, "mountpoint": null,
+         "children": [
+            {"name": "sda1", "path": "/dev/sda1", "type": "part", "size": "536870912", "rm": "0", "hotplug": "0", "ro": "0", "tran": null, "model": null, "serial": null, "label": null, "mountpoint": "/boot/efi"},
+            {"name": "sda2", "path": "/dev/sda2", "type": "part", "size": "255521046528", "rm": "0", "hotplug": "0", "ro": "0", "tran": null, "model": null, "serial": null, "label": null, "mountpoint": "/"}
+         ]
+      },
+      {"name": "sdb", "path": "/dev/sdb", "type": "disk", "size": "16008609792", "rm": "1", "hotplug": "1", "ro": "0", "tran": "usb", "model": "Ultra           ", "serial": "4C530001230512115034", "label": null, "mountpoint": null,
+         "children": [
+            {"name": "sdb1", "path": "/dev/sdb1", "type": "part", "size": "16007561216", "rm": "1", "hotplug": "1", "ro": "0", "tran": null, "model": null, "serial": null, "label": "UNTITLED", "mountpoint": "/media/me/UNTITLED"}
+         ]
+      },
+      {"name": "sdc", "path": "/dev/sdc", "type": "disk", "size": "32017047552", "rm": "1", "hotplug": "1", "ro": "1", "tran": "usb", "model": "Locked Stick", "serial": "AA00000000000489", "label": null, "mountpoint": null}
+   ]
+}

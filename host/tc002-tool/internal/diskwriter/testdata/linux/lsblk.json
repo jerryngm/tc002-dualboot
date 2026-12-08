@@ -1,0 +1,44 @@
+{
+   "blockdevices": [
+      {"name":"loop0", "path":"/dev/loop0", "type":"loop", "size":58363904, "rm":false, "hotplug":false, "ro":true, "tran":null, "model":null, "serial":null, "label":null, "mountpoint":"/snap/core20/1974", "mountpoints":["/snap/core20/1974"]},
+      {"name":"sda", "path":"/dev/sda", "type":"disk", "size":256060514304, "rm":false, "hotplug":false, "ro":false, "tran":"sata", "model":"Samsung SSD 860 EVO 250GB", "serial":"S3YJNB0K123456", "label":null, "mountpoint":null, "mountpoints":[null],
+         "children": [
+            {"name":"sda1", "path":"/dev/sda1", "type":"part", "size":536870912, "rm":false, "hotplug":false, "ro":false, "tran":null, "model":null, "serial":null, "label":null, "mountpoint":"/boot/efi", "mountpoints":["/boot/efi"]},
+            {"name":"sda2", "path":"/dev/sda2", "type":"part", "size":255521046528, "rm":false, "hotplug":false, "ro":false, "tran":null, "model":null, "serial":null, "label":null, "mountpoint":null, "mountpoints":[null],
+               "children": [
+                  {"name":"dm_crypt-0", "path":"/dev/mapper/dm_crypt-0", "type":"crypt", "size":255504269312, "rm":false, "hotplug":false, "ro":false, "tran":null, "model":null, "serial":null, "label":null, "mountpoint":"/", "mountpoints":["/"]}
+               ]
+            }
+         ]
+      },
+      {"name":"sdb", "path":"/dev/sdb", "type":"disk", "size":500107862016, "rm":false, "hotplug":true, "ro":false, "tran":"usb", "model":"Portable SSD T5", "serial":"S49WNP0N000001", "label":null, "mountpoint":null, "mountpoints":[null],
+         "children": [
+            {"name":"sdb1", "path":"/dev/sdb1", "type":"part", "size":500106813440, "rm":false, "hotplug":true, "ro":false, "tran":null, "model":null, "serial":null, "label":"home", "mountpoint":"/home", "mountpoints":["/home"]}
+         ]
+      },
+      {"name":"sdc", "path":"/dev/sdc", "type":"disk", "size":512753664, "rm":true, "hotplug":true, "ro":false, "tran":"usb", "model":"Flash Disk", "serial":"FBA1200000000123", "label":null, "mountpoint":null, "mountpoints":[null],
+         "children": [
+            {"name":"sdc1", "path":"/dev/sdc1", "type":"part", "size":511705088, "rm":true, "hotplug":true, "ro":false, "tran":null, "model":null, "serial":null, "label":"SMALL", "mountpoint":"/media/me/SMALL", "mountpoints":["/media/me/SMALL"]}
+         ]
+      },
+      {"name":"sdd", "path":"/dev/sdd", "type":"disk", "size":16008609792, "rm":true, "hotplug":true, "ro":false, "tran":"usb", "model":"Ultra", "serial":"4C530001230512115034", "label":null, "mountpoint":null, "mountpoints":[null],
+         "children": [
+            {"name":"sdd1", "path":"/dev/sdd1", "type":"part", "size":16007561216, "rm":true, "hotplug":true, "ro":false, "tran":null, "model":null, "serial":null, "label":"UNTITLED", "mountpoint":"/media/me/UNTITLED", "mountpoints":["/media/me/UNTITLED"]}
+         ]
+      },
+      {"name":"sde", "path":"/dev/sde", "type":"disk", "size":3951034368, "rm":true, "hotplug":true, "ro":false, "tran":"usb", "model":"DataTraveler 3.0", "serial":"60A44C3FACC9B1A0", "label":null, "mountpoint":null, "mountpoints":[null]},
+      {"name":"sdf", "path":"/dev/sdf", "type":"disk", "size":0, "rm":true, "hotplug":true, "ro":false, "tran":"usb", "model":"SD/MMC Reader", "serial":"000000000819", "label":null, "mountpoint":null, "mountpoints":[null]},
+      {"name":"mmcblk0", "path":"/dev/mmcblk0", "type":"disk", "size":63864569856, "rm":false, "hotplug":false, "ro":false, "tran":null, "model":null, "serial":"0x1234abcd", "label":null, "mountpoint":null, "mountpoints":[null],
+         "children": [
+            {"name":"mmcblk0p1", "path":"/dev/mmcblk0p1", "type":"part", "size":63847792640, "rm":false, "hotplug":false, "ro":false, "tran":null, "model":null, "serial":null, "label":"SDCARD", "mountpoint":"/media/me/SDCARD", "mountpoints":["/media/me/SDCARD"]}
+         ]
+      },
+      {"name":"nvme0n1", "path":"/dev/nvme0n1", "type":"disk", "size":1000204886016, "rm":false, "hotplug":false, "ro":false, "tran":"nvme", "model":"WD_BLACK SN770 1TB", "serial":"22123A800123", "label":null, "mountpoint":null, "mountpoints":[null],
+         "children": [
+            {"name":"nvme0n1p1", "path":"/dev/nvme0n1p1", "type":"part", "size":1000203837440, "rm":false, "hotplug":false, "ro":false, "tran":null, "model":null, "serial":null, "label":"games", "mountpoint":"/mnt/games", "mountpoints":["/mnt/games"]}
+         ]
+      },
+      {"name":"zram0", "path":"/dev/zram0", "type":"disk", "size":8589934592, "rm":false, "hotplug":false, "ro":false, "tran":null, "model":null, "serial":null, "label":null, "mountpoint":"[SWAP]", "mountpoints":["[SWAP]"]},
+      {"name":"sr0", "path":"/dev/sr0", "type":"rom", "size":1073741312, "rm":true, "hotplug":true, "ro":false, "tran":"usb", "model":"DVD RW", "serial":"R8", "label":null, "mountpoint":null, "mountpoints":[null]}
+   ]
+}

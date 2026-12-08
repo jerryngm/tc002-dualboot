@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Synthetic, trimmed to the keys the parser reads: a hub holding a
+     SanDisk stick (disk4 with one partition) and a reader without a serial
+     (disk6). -->
+<plist version="1.0">
+<array>
+	<dict>
+		<key>IOObjectClass</key><string>IOUSBHostDevice</string>
+		<key>USB Product Name</key><string>USB2.0 Hub</string>
+		<key>sessionID</key><integer>18446744073709551615</integer>
+		<key>IORegistryEntryChildren</key>
+		<array>
+			<dict>
+				<key>IOObjectClass</key><string>IOUSBHostDevice</string>
+				<key>USB Product Name</key><string>Ultra</string>
+				<key>USB Serial Number</key><string>4C530001230512115034</string>
+				<key>IORegistryEntryChildren</key>
+				<array>
+					<dict>
+						<key>IOObjectClass</key><string>IOMedia</string>
+						<key>BSD Name</key><string>disk4</string>
+						<key>Whole</key><true/>
+						<key>IORegistryEntryChildren</key>
+						<array>
+							<dict>
+								<key>IOObjectClass</key><string>IOMedia</string>
+								<key>BSD Name</key><string>disk4s1</string>
+								<key>Whole</key><false/>
+							</dict>
+						</array>
+					</dict>
+				</array>
+			</dict>
+		</array>
+	</dict>
+	<dict>
+		<key>IOObjectClass</key><string>IOUSBHostDevice</string>
+		<key>kUSBSerialNumberString</key><string>  </string>
+		<key>IORegistryEntryChildren</key>
+		<array>
+			<dict>
+				<key>BSD Name</key><string>disk6</string>
+			</dict>
+		</array>
+	</dict>
+</array>
+</plist>

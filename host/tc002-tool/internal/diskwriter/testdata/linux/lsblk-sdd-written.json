@@ -1,0 +1,10 @@
+{
+   "blockdevices": [
+      {"name":"sdd", "path":"/dev/sdd", "type":"disk", "size":16008609792, "rm":true, "hotplug":true, "ro":false, "tran":"usb", "model":"Ultra", "serial":"4C530001230512115034", "label":null, "mountpoint":null, "mountpoints":[null],
+         "children": [
+            {"name":"sdd1", "path":"/dev/sdd1", "type":"part", "size":535822336, "rm":true, "hotplug":true, "ro":false, "tran":null, "model":null, "serial":null, "label":"TC002BOOT", "mountpoint":null, "mountpoints":[null]},
+            {"name":"sdd2", "path":"/dev/sdd2", "type":"part", "size":15472787456, "rm":true, "hotplug":true, "ro":false, "tran":null, "model":null, "serial":null, "label":"TC002DATA", "mountpoint":"/media/me/TC002DATA", "mountpoints":["/media/me/TC002DATA"]}
+         ]
+      }
+   ]
+}

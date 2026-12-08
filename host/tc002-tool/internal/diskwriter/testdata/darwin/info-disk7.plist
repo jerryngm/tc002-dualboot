@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Bootable</key><false/>
+	<key>BusProtocol</key><string>Secure Digital</string>
+	<key>CanBeMadeBootable</key><false/>
+	<key>Content</key><string>FDisk_partition_scheme</string>
+	<key>DeviceBlockSize</key><integer>512</integer>
+	<key>DeviceIdentifier</key><string>disk7</string>
+	<key>DeviceNode</key><string>/dev/disk7</string>
+	<key>Ejectable</key><true/>
+	<key>IORegistryEntryName</key><string>Built In SDXC Reader</string>
+	<key>Internal</key><true/>
+	<key>MediaName</key><string>Built In SDXC Reader</string>
+	<key>MediaType</key><string>Generic</string>
+	<key>Removable</key><true/>
+	<key>RemovableMedia</key><true/>
+	<key>Size</key><integer>63864569856</integer>
+	<key>SolidState</key><true/>
+	<key>TotalSize</key><integer>63864569856</integer>
+	<key>VirtualOrPhysical</key><string>Physical</string>
+	<key>WholeDisk</key><true/>
+	<key>Writable</key><true/>
+	<key>WritableMedia</key><true/>
+</dict>
+</plist>
