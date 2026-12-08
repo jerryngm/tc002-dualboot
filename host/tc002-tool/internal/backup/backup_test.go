@@ -110,3 +110,15 @@ func TestWriteAndVerifySHA256Sums(t *testing.T) {
 		t.Fatalf("expected VerifyDirectory to detect tampering")
 	}
 }
+
+func TestVerifyDirectoryRequiresLocalManifestEntries(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "backup")
+	if err := os.Mkdir(dir, 0700); err != nil { t.Fatal(err) }
+	outside := filepath.Join(base, "outside.bin")
+	if err := os.WriteFile(outside, nil, 0600); err != nil { t.Fatal(err) }
+	sum, _, err := VerifyFileSizeAndSHA256(outside, 0)
+	if err != nil { t.Fatal(err) }
+	if err := WriteSHA256Sums(dir, map[string]string{"../outside.bin": sum}); err != nil { t.Fatal(err) }
+	if err := VerifyDirectory(dir); err == nil { t.Fatal("accepted a manifest path outside the backup") }
+}

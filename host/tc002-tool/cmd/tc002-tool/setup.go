@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"github.com/awtrix-weather/tc002-tool/internal/installer"
 	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
 	"github.com/awtrix-weather/tc002-tool/internal/runlog"
+	"github.com/awtrix-weather/tc002-tool/internal/setupflow"
 	"golang.org/x/term"
 )
 
@@ -280,10 +280,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 	)
 	defer func() { sel.WifiPassword.Zero() }()
 	if f.guided {
-		end := rec.Step("setup", "host", "guided")
-		sel, p, err = installer.RunGuidedWith(ctx, &cliPrompter{in: f.read, out: f.stderr}, withRootfs(withMCU(withInstalled(withExperimental(installer.DefaultGuidedSelection(), f.sel.Experimental), f.sel.InstalledUSBApps), f.sel.MCUStatus), f.sel.Rootfs), loggingResolver{setupResolver, rec}, time.Now,
-			installer.GuidedOptions{OfferSSHKey: true, SSHKeys: f.sshKeys, PreselectSSHKey: true, Timezone: f.timezone})
-		end(err)
+		sel, p, err = setupDeps().Guided(ctx, rec, &cliPrompter{in: f.read, out: f.stderr}, f.sel, f.sshKeys, f.timezone)
 	} else {
 		end := rec.Step("setup", "host", "validate")
 		sel = sel.Normalize()
@@ -300,9 +297,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 			fmt.Fprintln(f.stderr, "error: --usb-volume PATH (the mounted TC002BOOT drive) is required unless --dry-run is given")
 			return 2
 		}
-		end = rec.Step("setup", "host", "preview")
-		p, err = installer.PreviewSetup(ctx, sel, loggingResolver{setupResolver, rec}, time.Now())
-		end(err)
+		p, err = setupDeps().Preview(ctx, rec, sel)
 	}
 	if errors.Is(err, installer.ErrGuidedCancelled) || errors.Is(err, context.Canceled) {
 		fmt.Fprintln(f.stderr, "Setup cancelled. Nothing was changed.")
@@ -315,20 +310,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 		}
 		return 1
 	}
-	wifi := "none"
-	if sel.WifiSSID != "" {
-		wifi = "set"
-	}
-	rec.Add(runlog.Record{Component: "setup", Target: "host", Step: "selection", Outcome: runlog.OutcomeInfo,
-		Values: map[string]string{"usbApps": usbAppsValue(sel.USBApps), "usbDefault": string(sel.USBDefault), "internalApp": string(sel.InternalApp),
-			"toolbox": string(sel.Toolbox), "mcuUpdate": strconv.FormatBool(sel.MCUUpdate), "rootfs": sel.Rootfs, "wifi": wifi,
-			"downloadBytes": strconv.FormatInt(p.DownloadBytes, 10)}})
-	sshChoice := "none"
-	if p.SSHKey != nil {
-		sshChoice = p.SSHKey.Type
-	}
-	rec.Add(runlog.Record{Component: "sshkey", Target: "usb", Step: "selection", Outcome: runlog.OutcomeInfo,
-		Values: map[string]string{"choice": sshChoice}})
+	setupflow.RecordSelection(rec, p)
 	if f.asJSON {
 		_ = jsonEncoder(f.stdout).Encode(p)
 	} else {
@@ -358,29 +340,7 @@ func runSetupFlow(ctx context.Context, rec *runlog.Recorder, f setupFlow) int {
 
 // stageToVolume writes the verified packages and the provisioning request.
 func stageToVolume(ctx context.Context, rec *runlog.Recorder, f setupFlow, p *installer.SetupPreview) int {
-	if f.driveKey != nil && p.Selection.SSHKey == f.driveKey.Public.Line {
-		end := rec.Step("sshkey", "usb", "drive-key")
-		err := f.driveKey.Save()
-		end(err)
-		if err != nil {
-			fmt.Fprintf(f.stderr, "error: clock-only SSH key: %v\n", err)
-			return 1
-		}
-		verb := "Created"
-		if f.driveKey.Reused() {
-			verb = "Reusing"
-		}
-		fmt.Fprintf(f.stderr, "%s the clock-only SSH key %s (%s %s). %s\n", verb,
-			installer.DriveKeyPath(f.volume), f.driveKey.Public.TypeLabel(), f.driveKey.Public.Fingerprint, installer.DriveKeyWarning)
-	}
-	st := &installer.USBStager{
-		VolumeRoot: f.volume, ToolVersion: toolVersion, Preview: p,
-		Client: setupStageClient, VerifyVolume: setupVerifyVolume,
-		Progress: func(_, msg string, _, _ int64) { fmt.Fprintln(f.stderr, msg) },
-	}
-	end := rec.Step("usb", "usb", "stage")
-	err := st.Stage(ctx)
-	end(err)
+	err := setupDeps().Stage(ctx, rec, f.volume, p, f.driveKey, func(_, msg string, _, _ int64) { fmt.Fprintln(f.stderr, msg) })
 	if err != nil {
 		fmt.Fprintf(f.stderr, "error: %v\n", err)
 		if errors.Is(err, installer.ErrInvalidSelection) {
@@ -391,128 +351,28 @@ func stageToVolume(ctx context.Context, rec *runlog.Recorder, f setupFlow, p *in
 	sel := p.Selection
 	printStageNextSteps(f.stderr, sel)
 	if p.SSHKey != nil {
-		rec.Add(runlog.Record{Component: "sshkey", Target: "usb", Step: "stage", Outcome: runlog.OutcomeOK,
-			Values: map[string]string{"choice": p.SSHKey.Type}})
-		printSSHNextSteps(f.stderr, p.SSHKey, identityFor(f.sshKeys, sel.SSHKey))
+		printSSHNextSteps(f.stderr, p.SSHKey, setupflow.IdentityFor(f.sshKeys, sel.SSHKey))
 	}
 	return 0
 }
 
 // printStageNextSteps tells the user how the staged apps are applied. An
 // SSH-key-only stage prints its own steps instead.
+func setupDeps() setupflow.Deps {
+	return setupflow.Deps{Resolver: setupResolver, Client: setupStageClient, VerifyVolume: setupVerifyVolume, HomeDir: setupHomeDir, HostTimezone: setupHostTimezone, ToolVersion: toolVersion}
+}
 func printStageNextSteps(w io.Writer, sel installer.Selection) {
-	switch {
-	case len(sel.USBApps) > 0:
-		fmt.Fprintln(w, "Eject the drive and boot the clock from USB; each new app is tried once and kept only if healthy.")
-	case sel.USBDefault != installer.USBDefaultKeep:
-		fmt.Fprintf(w, "Eject the drive and boot the clock from USB; it starts %s.\n", installer.USBAppName(installer.USBAppChoice(sel.USBDefault)))
-	case sel.Toolbox != installer.ToolboxNeither:
-		fmt.Fprintln(w, "Eject the drive and boot the clock from USB to apply the changes.")
-	}
-	if len(sel.USBApps) > 1 {
-		fmt.Fprintf(w, "Both apps are installed: switch between them in the boot switcher at %s.\n", installer.SwitcherURL)
+	for _, step := range setupflow.StageNextSteps(sel) {
+		fmt.Fprintln(w, step)
 	}
 }
-
-// printSSHNextSteps tells the user how to log in once the key is applied.
 func printSSHNextSteps(w io.Writer, k *installer.SSHKeySummary, identity string) {
-	login := "ssh root@<clock-ip>"
-	if identity != "" {
-		login = "ssh -i " + displayPath(identity) + " root@<clock-ip>"
-	}
 	fmt.Fprintf(w, "\nSSH key staged (%s %s). Next steps:\n", k.Type, k.Fingerprint)
-	fmt.Fprintln(w, "  1. Eject the drive, plug it into the clock and power-cycle the clock (unplug and replug its power).")
-	fmt.Fprintf(w, "  2. Once it has booted from USB, log in with:\n       %s\n", login)
-	if identity == "" {
-		fmt.Fprintf(w, "     using the private key that matches %s.\n", k.Fingerprint)
+	for i, step := range setupDeps().SSHNextSteps(k, identity) {
+		fmt.Fprintf(w, "  %d. %s\n", i+1, step)
 	}
-	fmt.Fprintln(w, "     The clock's IP address is shown on the AWTRIX screen at startup, or in your router's list of devices.")
-	fmt.Fprintln(w, "  3. To check, put the drive back in this computer: tc002boot/provision/result.txt reports ssh=added")
-	fmt.Fprintln(w, "     (or ssh=present if the key was already there).")
 }
-
-// identityFor returns the private key path of the key whose line is line.
-func identityFor(keys []installer.SSHPublicKey, line string) string {
-	for _, k := range keys {
-		if k.Line == line {
-			return k.IdentityFile
-		}
-	}
-	return ""
-}
-
-// displayPath shortens a path under the home directory to "~/...".
-func displayPath(p string) string {
-	home, err := setupHomeDir()
-	if err != nil || home == "" {
-		return p
-	}
-	if rel, err := filepath.Rel(home, p); err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
-		return "~" + string(filepath.Separator) + rel
-	}
-	return p
-}
-
-// usbAppsValue renders the app list for the debug log ("none" when empty).
-func usbAppsValue(apps []installer.USBAppChoice) string {
-	if len(apps) == 0 {
-		return "none"
-	}
-	parts := make([]string, len(apps))
-	for i, a := range apps {
-		parts[i] = string(a)
-	}
-	return strings.Join(parts, "+")
-}
-
-func withInstalled(s installer.Selection, apps []installer.USBAppChoice) installer.Selection {
-	s.InstalledUSBApps = apps
-	return s
-}
-
-func withMCU(s installer.Selection, st *installer.MCUStatus) installer.Selection {
-	s.MCUStatus = st
-	return s
-}
-
-func withRootfs(s installer.Selection, mode string) installer.Selection {
-	s.Rootfs = mode
-	return s
-}
-
-func withExperimental(s installer.Selection, on bool) installer.Selection {
-	s.Experimental = on
-	return s
-}
-
-// loggingResolver records each resolution with its verified identity.
-type loggingResolver struct {
-	r   installer.Resolver
-	rec *runlog.Recorder
-}
-
-func (l loggingResolver) Awtrix(ctx context.Context, tag string) (packages.Artifact, error) {
-	end := l.rec.Step("awtrix", "usb", "resolve")
-	a, err := l.r.Awtrix(ctx, tag)
-	endWithArtifact(end, "awtrix", a, err)
-	return a, err
-}
-
-func (l loggingResolver) Pinned(ctx context.Context, p packages.Pinned) (packages.Artifact, error) {
-	end := l.rec.Step(p.Name, "", "resolve")
-	a, err := l.r.Pinned(ctx, p)
-	endWithArtifact(end, p.Name, a, err)
-	return a, err
-}
-
-// endWithArtifact records the verified identity only on success.
-func endWithArtifact(end func(error, ...runlog.Artifact), name string, a packages.Artifact, err error) {
-	if err != nil {
-		end(err)
-		return
-	}
-	end(nil, runlog.Artifact{Name: name, Tag: a.Tag, Size: a.Size, SHA256: a.SHA256})
-}
+func displayPath(p string) string { return setupDeps().DisplayPath(p) }
 
 func printPreview(w io.Writer, p *installer.SetupPreview) {
 	fmt.Fprintf(w, "Setup preview (no device writes)\n")

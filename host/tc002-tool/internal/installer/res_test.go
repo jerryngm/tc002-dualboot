@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/awtrix-weather/tc002-tool/internal/installer/installertest"
 )
 
 func resFixture(t *testing.T, name string) []byte {
@@ -51,14 +53,14 @@ func TestResDigestMatchesPaddedImage(t *testing.T) {
 	}
 }
 
-func resInstaller(mock *mockTransport, confirm ConfirmCallback) *Installer {
-	mock.procMTD = "dev:    size   erasesize  name\nmtd3: 00800000 00010000 \"res\"\n"
-	return New(Config{Addr: "192.168.1.50", LoadAssets: fakeAssetLoader, Confirm: confirm,
+func resInstaller(mock *installertest.MockTransport, confirm ConfirmCallback) *Installer {
+	mock.ProcMTD = "dev:    size   erasesize  name\nmtd3: 00800000 00010000 \"res\"\n"
+	return New(Config{Addr: "192.168.1.50", LoadAssets: installertest.FakeAssets, Confirm: confirm,
 		Dial: func(context.Context, string) (Transport, error) { return mock, nil }})
 }
 
 func TestWriteResHappyPathStopsWatchdogFirst(t *testing.T) {
-	mock := newMockTransport()
+	mock := installertest.NewMockTransport()
 	img := padded(resFixture(t, "atomic"))
 	res, err := resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true, Reboot: true})
 	if err != nil {
@@ -68,7 +70,7 @@ func TestWriteResHappyPathStopsWatchdogFirst(t *testing.T) {
 		t.Fatalf("result %+v", res)
 	}
 	stop, write := -1, -1
-	for i, c := range mock.commands {
+	for i, c := range mock.Commands {
 		if strings.HasPrefix(c, "setprop ctl.stop zkdaemon; setprop ctl.stop zkswe") {
 			stop = i
 		}
@@ -77,12 +79,12 @@ func TestWriteResHappyPathStopsWatchdogFirst(t *testing.T) {
 		}
 	}
 	if stop < 0 || write < stop {
-		t.Fatalf("the watchdog and UI must stop before the write: %v", mock.commands)
+		t.Fatalf("the watchdog and UI must stop before the write: %v", mock.Commands)
 	}
-	if len(mock.pushed[remoteResPath]) != 0 && !mock.rebooted {
+	if len(mock.Pushed[remoteResPath]) != 0 && !mock.Rebooted {
 		t.Fatal("staged image not removed")
 	}
-	if !mock.rebooted {
+	if !mock.Rebooted {
 		t.Fatal("no reboot")
 	}
 }
@@ -91,53 +93,53 @@ func TestWriteResRefusals(t *testing.T) {
 	img := padded(resFixture(t, "stock"))
 
 	// Declined consent: no device access at all.
-	mock := newMockTransport()
+	mock := installertest.NewMockTransport()
 	_, err := resInstaller(mock, func(ConfirmRequest) (bool, error) { return false, nil }).
 		WriteRes(context.Background(), WriteResOptions{Image: img})
-	if !errors.Is(err, ErrConfirmationDeclined) || len(mock.commands) != 0 {
-		t.Fatalf("declined: %v, commands %v", err, mock.commands)
+	if !errors.Is(err, ErrConfirmationDeclined) || len(mock.Commands) != 0 {
+		t.Fatalf("declined: %v, commands %v", err, mock.Commands)
 	}
 
 	// Softboot (USB mode): refused before staging the image.
-	mock = newMockTransport()
-	mock.statusBefore.Softboot = true
+	mock = installertest.NewMockTransport()
+	mock.StatusBefore.Softboot = true
 	_, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true})
-	if !errors.Is(err, ErrSoftbootActive) || mock.pushed[remoteResPath] != nil {
+	if !errors.Is(err, ErrSoftbootActive) || mock.Pushed[remoteResPath] != nil {
 		t.Fatalf("softboot: %v", err)
 	}
 
 	// Unexpected partition layout.
-	mock = newMockTransport()
+	mock = installertest.NewMockTransport()
 	inst := resInstaller(mock, nil)
-	mock.procMTD = "mtd3: 00400000 00010000 \"res\"\n"
+	mock.ProcMTD = "mtd3: 00400000 00010000 \"res\"\n"
 	if _, err = inst.WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true}); !errors.Is(err, ErrUnsupportedState) {
 		t.Fatalf("layout: %v", err)
 	}
 
 	// A failed write reports res unchanged and restarts the clock cleanly.
-	mock = newMockTransport()
-	mock.resWriteFails = true
+	mock = installertest.NewMockTransport()
+	mock.ResWriteFails = true
 	_, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true, Reboot: false})
-	if err == nil || !strings.Contains(err.Error(), "unchanged") || !mock.rebooted {
-		t.Fatalf("failed write: %v rebooted=%v", err, mock.rebooted)
+	if err == nil || !strings.Contains(err.Error(), "unchanged") || !mock.Rebooted {
+		t.Fatalf("failed write: %v rebooted=%v", err, mock.Rebooted)
 	}
 
 	// Services that do not stop: nothing is written, the clock restarts.
-	mock = newMockTransport()
-	mock.servicesKeepRunning = true
+	mock = installertest.NewMockTransport()
+	mock.ServicesKeepRunning = true
 	_, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true})
-	for _, c := range mock.commands {
+	for _, c := range mock.Commands {
 		if strings.Contains(c, " write-res ") {
 			t.Fatal("wrote while the stock UI was still running")
 		}
 	}
-	if err == nil || !mock.rebooted {
-		t.Fatalf("services running: %v rebooted=%v", err, mock.rebooted)
+	if err == nil || !mock.Rebooted {
+		t.Fatalf("services running: %v rebooted=%v", err, mock.Rebooted)
 	}
 
 	// A foreign image never reaches the device.
-	mock = newMockTransport()
-	if _, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: resFixture(t, "other"), Accept: true}); !errors.Is(err, ErrResImage) || len(mock.commands) != 0 {
+	mock = installertest.NewMockTransport()
+	if _, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: resFixture(t, "other"), Accept: true}); !errors.Is(err, ErrResImage) || len(mock.Commands) != 0 {
 		t.Fatalf("foreign: %v", err)
 	}
 }

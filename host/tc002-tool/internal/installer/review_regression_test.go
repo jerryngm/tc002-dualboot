@@ -11,12 +11,13 @@ import (
 	"time"
 
 	"github.com/awtrix-weather/tc002-tool/internal/backup"
+	"github.com/awtrix-weather/tc002-tool/internal/installer/installertest"
 )
 
 // H3: `install --yes` without erase-window consent must fail before any
 // stage1 write (or any other device mutation).
 func TestInstallNonInteractiveWithoutEraseConsentWritesNothing(t *testing.T) {
-	mock := newMockTransport()
+	mock := installertest.NewMockTransport()
 	dialed := false
 	inst := New(Config{
 		Addr: "192.168.1.50",
@@ -24,7 +25,7 @@ func TestInstallNonInteractiveWithoutEraseConsentWritesNothing(t *testing.T) {
 			dialed = true
 			return mock, nil
 		},
-		LoadAssets: fakeAssetLoader,
+		LoadAssets: installertest.FakeAssets,
 	})
 	_, err := inst.Install(context.Background(), InstallOptions{
 		BackupDir:          t.TempDir(),
@@ -33,17 +34,17 @@ func TestInstallNonInteractiveWithoutEraseConsentWritesNothing(t *testing.T) {
 	if !errors.Is(err, ErrConfirmationDeclined) || !strings.Contains(err.Error(), string(ConfirmUBootEraseWindow)) {
 		t.Fatalf("expected uboot_erase_window decline, got %v", err)
 	}
-	if dialed || len(mock.commands) != 0 || len(mock.pushedPaths) != 0 {
-		t.Fatalf("expected no device access, dial=%v cmds=%v pushes=%v", dialed, mock.commands, mock.pushedPaths)
+	if dialed || len(mock.Commands) != 0 || len(mock.PushedPaths) != 0 {
+		t.Fatalf("expected no device access, dial=%v cmds=%v pushes=%v", dialed, mock.Commands, mock.PushedPaths)
 	}
 }
 
 func TestInstallNonInteractiveWithBothConsentsSucceeds(t *testing.T) {
-	mock := newMockTransport()
+	mock := installertest.NewMockTransport()
 	inst := New(Config{
 		Addr:             "192.168.1.50",
 		Dial:             func(context.Context, string) (Transport, error) { return mock, nil },
-		LoadAssets:       fakeAssetLoader,
+		LoadAssets:       installertest.FakeAssets,
 		RebootWait:       time.Millisecond,
 		ReconnectTimeout: time.Second,
 		ReconnectPoll:    time.Millisecond,
@@ -62,11 +63,11 @@ func TestBackupReusedDirNeverOverwritesEarlierBackup(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "unit-backup")
 	clock := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 
-	mock := newMockTransport()
+	mock := installertest.NewMockTransport()
 	inst := New(Config{
 		Addr:       "192.168.1.50",
 		Dial:       func(context.Context, string) (Transport, error) { return mock, nil },
-		LoadAssets: fakeAssetLoader,
+		LoadAssets: installertest.FakeAssets,
 		Now:        func() time.Time { return clock },
 	})
 	first, err := inst.Backup(context.Background(), dir)
@@ -82,7 +83,7 @@ func TestBackupReusedDirNeverOverwritesEarlierBackup(t *testing.T) {
 	}
 
 	// Simulate a now-hooked unit: mtd0 contents differ on the second run.
-	mock.mtdData["/dev/mtd/mtd0"] = bytes.Repeat([]byte{0x77}, len(factory))
+	mock.MTDData["/dev/mtd/mtd0"] = bytes.Repeat([]byte{0x77}, len(factory))
 	second, err := inst.Backup(context.Background(), dir)
 	if err != nil {
 		t.Fatalf("second backup: %v", err)

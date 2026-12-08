@@ -232,7 +232,12 @@ func VerifyFileSizeAndSHA256(path string, exactSize int64) (string, int64, error
 
 // VerifyDirectory verifies every entry listed in `<dir>/SHA256SUMS.txt`.
 func VerifyDirectory(dir string) error {
-	raw, err := os.ReadFile(filepath.Join(dir, "SHA256SUMS.txt"))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	raw, err := root.ReadFile("SHA256SUMS.txt")
 	if err != nil {
 		return fmt.Errorf("read SHA256SUMS.txt: %w", err)
 	}
@@ -249,7 +254,17 @@ func VerifyDirectory(dir string) error {
 		}
 		wantHex := strings.ToLower(fields[0])
 		name := fields[1]
-		gotHex, _, err := VerifyFileSizeAndSHA256(filepath.Join(dir, name), 0)
+		if !filepath.IsLocal(name) || filepath.Base(name) != name {
+			return fmt.Errorf("invalid backup filename %q", name)
+		}
+		f, err := root.Open(name)
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		_, err = io.Copy(h, f)
+		f.Close()
+		gotHex := hex.EncodeToString(h.Sum(nil))
 		if err != nil {
 			return err
 		}
