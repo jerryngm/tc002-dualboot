@@ -1,0 +1,35 @@
+# TC002 Setup desktop app
+
+TC002 Setup is a desktop app for the whole TC002 setup. It connects to a stock clock over Wi-Fi ADB to check, back up and install dual-boot. It prepares the USB drive, stages apps and settings on `TC002BOOT`, and covers maintenance, recovery and the experimental internal res install. It uses the same engine as the CLI. [Dual-boot guide](tc002-brand-new-dualboot-guide.md) · [CLI reference](../host/tc002-tool/README.md)
+
+## Choose a workflow
+
+For a stock clock, select **Start setup**. The numbered rail goes through **Install dual-boot**, **Prepare USB drive**, then **Choose USB apps**.
+
+- **Install dual-boot** connects to the clock's IP on port 5555, shows its status, previews the boot-setting change and takes a backup before it writes. Stock firmware accepts ADB commands from anyone on the network without pairing, so run it on a network you trust.
+- **Prepare USB drive** lists removable USB disks only. It writes and verifies the TC002 USB image. The built-in writer stays switched off until it passes hardware validation. Until then, the screen explains how to write the image with Raspberry Pi Imager or Balena Etcher.
+- **Choose USB apps** runs the guided setup on the mounted `TC002BOOT` drive, previews what it will download, writes to the drive and then ejects it.
+
+**Maintenance** covers backups, RAM unlock, updating the boot helper, the switcher password and crash logs. Its **Recovery** group removes dual-boot or restores block 4 from a verified backup. **Experimental** installs or restores the internal res image.
+
+Every step that writes to the clock or erases a drive first opens a warning. You confirm it by typing the word shown or holding the button for three seconds. Enter alone, Escape or a single click never confirm. While flash or drive writes are in progress, cancelling is disabled.
+
+## Get and open the app
+
+Download the `tc002-gui-dist` artifact from the build run, then extract it and choose the package for your OS and processor. Intel and AMD computers use `amd64`. Apple silicon and other ARM64 computers use `arm64`. The included `SHA256SUMS-GUI.txt` lists the hashes of the six packages. [Build workflow](../.github/workflows/tc002-dualboot-ci.yml)
+
+- **Windows** — Open the matching `tc002-gui-windows-*.exe`. The desktop executable opens without a console.
+- **macOS** — Extract the matching `tc002-gui-darwin-*.zip` and open **TC002 Setup.app**. The bundle is unnotarized. If macOS blocks a package you have verified, try opening it once, then go to **System Settings → Privacy & Security → Open Anyway**. [Apple's instructions](https://support.apple.com/en-au/102445)
+- **Linux** — In the extracted artifact directory, run `chmod +x tc002-gui-linux-amd64` and then `./tc002-gui-linux-amd64`, substituting `arm64` for an ARM64 computer. The downloaded outer archive can lose the executable bit. [GitHub artifact permission behavior](https://github.com/actions/upload-artifact#permission-loss)
+
+The app opens in an isolated Chrome, Edge, or Chromium window when it finds one, with the default browser as a fallback. Clock operations need the clock on the same network. Downloading USB packages needs internet access.
+
+## Run from source
+
+From `host/tc002-tool`, run `go run ./cmd/tc002-gui`. To open the browser yourself, add `-no-browser` and use the one-time link printed in the terminal. For cross-builds, use `make docker-cross` or `make cross` with Go and Python 3 installed. Packages are written to `dist/`. [Host Makefile](../host/tc002-tool/Makefile)
+
+## Architecture and session security
+
+The Go launcher starts the embedded web UI on an ephemeral IPv4 loopback port. A one-time launch token is exchanged for an HttpOnly, SameSite=Strict session cookie. The server checks the host and origin, requires a matching origin for POSTs, and restricts the frontend with a content security policy. Keep the launch link private. [Launcher](../host/tc002-tool/cmd/tc002-gui/main.go) · [Local HTTP server](../host/tc002-tool/internal/gui/server.go)
+
+The browser receives progress and prompts over Server-Sent Events. The session coordinates one operation at a time and ends when the window stops sending heartbeats. The browser UI and CLI share the USB provisioning flow and installer engine. [Session handling](../host/tc002-tool/internal/gui/session.go) · [Shared setup flow](../host/tc002-tool/internal/setupflow) · [Installer](../host/tc002-tool/internal/installer)

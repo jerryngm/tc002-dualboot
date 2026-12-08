@@ -9,6 +9,18 @@ Turn a **brand-new, sealed Ulanzi TC002** (SigmaStar SSD210 / `pioneer3`, Wi-Fi 
 
 ---
 
+## Easiest way to set up USB apps
+
+Use the **TC002 Setup** desktop preview to choose AWTRIX NG or Atomicstack, set a default app, and stage optional Wi-Fi and SSH settings on an already imaged USB drive. Use [Step 2](#step-2--install-the-dual-boot-hook-with-tc002-tool) to install the dual-boot hook on a new clock and [Step 3](#step-3--flash-tc002-usb-bootimgxz-to-your-usb-drive) to write the boot image with a separate imager. The built-in writer is awaiting hardware validation.
+
+1. Open **TC002 Setup** using the package for your computer. [Desktop downloads and launch instructions](tc002-setup-desktop.md)
+2. Plug the imaged drive into the computer. Once `TC002BOOT` mounts, open **Change USB apps**, choose the drive, and follow the prompts. Package downloads need internet access.
+3. Eject the drive using the computer's normal eject command. Put the drive in the dock-powered TC002 and boot from USB.
+
+Open **Maintenance** to verify existing local backups or set the boot switcher password on `TC002BOOT`. **Experimental** checks local internal res images. Use `tc002-tool` for live clock operations.
+
+---
+
 ## Hardware & Host Prerequisites
 
 1. **Ulanzi TC002 on original Charging Dock (`I008_ZJB_V2.0`):**
@@ -164,8 +176,7 @@ tc002-tool setup --usb-volume /Volumes/TC002BOOT --toolbox neither --rootfs pers
 
 **Where to read the result.** After a boot where a marker was used or the state line changed from the previous boot, `tc002boot/provision/result.txt` gets a line `rootfs=clean|persistent|safe rootfs_reason=<reason> rootfs_shadowed=<n>`. A setup request also adds `rootfs_mode=` to its result line. On the clock, the last line is in `/data/tc002/rootfs/status`. The reason words are defined in [the provisioning contract](../plans/261205-1012-tc002-installer-options/usb-provision-contract.md#revision-6-2026-12-07-persistent-root-filesystem).
 
-> [!NOTE]
-> **Planned `tc002-tool` Feature (Roadmap):** An interactive USB payload selector/downloader is planned for `tc002-tool` (and the upcoming `cmd/tc002-gui` desktop app) during USB setup — prompting whether to automatically download and install the latest AWTRIX NG release or future OS payloads directly onto the USB drive.
+Use **Change USB apps** in TC002 Setup or run `tc002-tool setup` to stage packages on a mounted `TC002BOOT` drive. The clock applies them on its next USB boot. [CLI setup options](../host/tc002-tool/README.md#options)
 
 ---
 

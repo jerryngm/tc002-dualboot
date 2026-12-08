@@ -10,14 +10,15 @@ This finalized specification builds on and incorporates every finding from the 2
 
 ## 1. Resolved Architecture Decisions (1–4)
 
-### Decision 1 — Host Tool: Single-Binary Go CLI Now, GUI-Ready Architecture
-- **Choice:** Single static **Go** binary for Windows (`amd64`/`arm64`), macOS (`arm64`/`amd64`), and Linux (`amd64`/`arm64`), with zero runtime prerequisites for end users (no Python, `bash`, `nc`, `shasum`, `zig`, Docker, or Android `platform-tools` install).
-- **GUI-ready package layout:** All device orchestration lives in Go library packages so a future desktop GUI reuses 100% of the tested logic without duplicating state machines:
+### Decision 1 — Go CLI and Local Web Desktop App
+- Build standalone **Go** executables for Windows, macOS, and Linux on `amd64` and `arm64` with `CGO_ENABLED=0`. The CLI includes its own ADB client. The desktop app uses a browser already installed on the computer.
+- Share orchestration through Go library packages so both frontends can use the same engine.
   - `internal/adb`: pure-Go ADB-over-TCP (`:5555`) client negotiating `min(local, peer)` `maxdata` (supporting `0x01000000` / 4 KiB legacy `adbd`), probing `exec:` with automatic bounded 512 KiB `dd` + `sync:RECV` fallback (no `/tmp` tmpfs OOM or CRLF mangling), plus `shell:` and `sync:` (`SEND`/`RECV`).
   - `internal/installer`: typed state machine (`Status`, `Plan`, `Backup`, `Install`, `UpgradeStage1`, `RamUnlock`, `Uninstall`, `RestoreBlock4`, `RamlogDump`) emitting structured progress events, diffs, and actionable errors.
   - `internal/assets`: `//go:embed` of CI-built static ARMv7 musl `tc002-dualboot` and `stage1` binaries (built with a pinned `zig` version in CI and verified by SHA-256).
   - `cmd/tc002-tool`: thin CLI frontend (shipped first). Note: stock factory firmware exposes Wi-Fi ADB (`:5555`) on the LAN; units already running AWTRIX NG disable `:5555` at boot. When TCP `:5555` connection fails/refuses, `tc002-tool` prints a clear warning explaining this and advises the user either to connect via USB or add/enable Dropbear SSH for easier future Wi-Fi updates (native SSH transport tracked as a follow-up).
-  - `cmd/tc002-gui` (future): thin desktop frontend using **Wails** (single native-webview binary) or **Fyne** (pure-Go native UI), which can also host a built-in one-click USB image writer later.
+  - `cmd/tc002-gui` launches the embedded frontend in an isolated Chromium app window when available or opens the default browser. It shares the USB setup flow and local verification code with the CLI. [Desktop app architecture and current capabilities](tc002-setup-desktop.md)
+- The local web shell preserves the existing pure-Go cross-build. Wails would add system webview and per-platform build requirements. Tauri would introduce a Rust wrapper around the existing Go engine. The embedded frontend and HTTP API can be hosted by Wails later if a native webview is needed.
 
 ### Decision 2 — Boot Modes & Fallback: Clean 2-Mode Dual-Boot (Drop Hybrid "Stock Kernel + USB Rootfs")
 - **Choice:** Drop the implicit third mode ("stock `#1624` kernel + USB rootfs + RW factory NOR `/data`") and always fall back to **pure factory** when USB OS cannot boot.
@@ -28,18 +29,18 @@ This finalized specification builds on and incorporates every finding from the 2
 - **Diagnostics in Factory Mode remain accessible:** Every fallback after stick discovery writes a structured reason to `tc002boot/logs/stage1.log` and `tc002boot/state.txt` on FAT32 (readable on any PC), and Factory Mode keeps Wi-Fi ADB active so `tc002-dualboot ramlog-dump` can inspect crashed custom-kernel logs.
 
 ### Decision 3 — Factory RAM Unlock (+16 MB): Optional Tool Switch, OFF by Default
-- **Choice:** Keep factory-mode `mma_heap` **untouched by default** (`--unlock-ram` off by default), and expose it as an explicit option in both the CLI and future GUI.
+- **Choice:** Keep factory-mode `mma_heap` **untouched by default**. The CLI exposes the unlock as an explicit option.
 - **How both modes behave:**
   - **Factory Mode (default):** 100% pure factory (`mma_heap=mma_heap_name0,miu=0,sz=0x1800000` unchanged). Installs never abort just because a different unit/firmware uses a different `mma_heap` string (`D8`).
   - **USB OS Mode (always unlocked):** The payload's `manifest.txt` cmdline specifies `mma_heap=mma_heap_name0,miu=0,sz=0x800000`, so USB OS **always** gets the +16 MB RAM unlock automatically without touching U-Boot ENV.
-  - **Optional Factory Unlock:** Users who also want +16 MB in Factory Mode can pass `--unlock-ram` during `install` (handled inside the same single block-4 write) or toggle it later via `tc002-tool ram-unlock --enable|--disable` (a checkbox in the future GUI). Toggling validates the live `mma_heap` fragment structurally and requires the `C3` block-4 erase acknowledgement.
+  - **Optional Factory Unlock:** Users who also want +16 MB in Factory Mode can pass `--unlock-ram` during `install` (handled inside the same single block-4 write) or toggle it later via `tc002-tool ram-unlock --enable|--disable`. Toggling validates the live `mma_heap` fragment structurally and requires the `C3` block-4 erase acknowledgement.
 - **Required verification:** Confirm in live hardware testing that stock `#1624` with `mma_heap=0x1800000` (~32.4 MB Linux lowmem) has sufficient non-overlapping high pages (excluding all `kernel`/`dtb`/`initrd`/`ATAG` destination intervals) to stage the payload without source-vs-destination collisions.
 
 ### Decision 4 — USB OS Data Storage: Full Drive Capacity via Auto-Provisioned `p2` + Flashable 1-Partition `.img`
 - **Choice:** Utilize 100% of the user's USB drive without requiring Linux tools or imposing a 4 GiB file-size cap.
 - **Primary user workflow (zero partitioning/formatting CLI steps):**
   1. Releases publish a compact flashable MBR disk image (`tc002-usb-boot.img.xz`, ~512 MiB uncompressed, ~30–60 MiB compressed) containing **only Partition 1 (`p1`: 512 MiB FAT32 labeled `TC002BOOT`)** with the release payload, loader, and `manifest.txt` pre-populated, and the remainder of the drive left unallocated.
-  2. Users write the image on Windows, macOS, or Linux using Raspberry Pi Imager ("Use custom"), Balena Etcher, Rufus, or the future Go GUI. This bypasses Windows's 32 GB FAT32 formatter limit (`D12`), eliminates `dd` onto raw squashfs partitions (`D3`), and avoids host `mke2fs` version incompatibilities. `p1` remains readable/editable as a normal FAT32 drive on any OS.
+  2. Users write the image on Windows, macOS, or Linux using Raspberry Pi Imager ("Use custom"), Balena Etcher, or Rufus. This bypasses Windows's 32 GB FAT32 formatter limit (`D12`), eliminates `dd` onto raw squashfs partitions (`D3`), and avoids host `mke2fs` version incompatibilities. `p1` remains readable/editable as a normal FAT32 drive on any OS.
   3. On first USB OS boot, the payload's `initramfs` automatically creates and formats **Partition 2 (`p2`: `TC002DATA`)** across all remaining space (up to the 2 TiB 32-bit `sector_t` limit).
 - **First-boot `p2` provisioning protocol (safe against `BLKRRPART` busy errors, foreign disks, mid-format power cuts & WDT resets):**
   1. Locate the boot disk by scanning `/sys/block/sd*` for the FAT volume label `TC002BOOT` (never hardcode `sda`).
@@ -237,7 +238,7 @@ Embedded inside the Go host tool and always staged via `/tmp/tc002-dualboot` (de
    - Linux: `~/.local/share/tc002-tool/backups/<device-id>-<timestamp>/`
    Warn the user that backups are unit-specific and sensitive.
 3. **Stage 1 Atomic Install (`H2`):** Push `tc002-dualboot` and `stage1` to `/tmp/` (never straight onto JFFS2 `/data`), verify SHA-256 on-device, and invoke `/tmp/tc002-dualboot upgrade-stage1 --src /tmp/stage1 --sha256 <hex>` (`--probe` runs before `rename`).
-4. **Minimal-Window Block-4 Patch (`C3`, `H1`):** Run `plan`, require `--i-accept-uboot-erase-window` (GUI confirmation dialog), execute `install` (which performs immediate in-process `mlock()` rollback on partial write). If `tc002-dualboot` still exits non-zero with a corrupted flash state while ADB is live, run `restore-block4` from the backed-up `mtd0`.
+4. **Minimal-Window Block-4 Patch (`C3`, `H1`):** Run `plan`, require `--i-accept-uboot-erase-window`, and execute `install` (which performs immediate in-process `mlock()` rollback on partial write). If `tc002-dualboot` still exits non-zero with a corrupted flash state while ADB is live, run `restore-block4` from the backed-up `mtd0`.
 5. **Post-Reboot Verification (`D12`):** Reboot into Factory Mode, reconnect over ADB, and verify `status` reports `state == "installed"` and `stage1` ran cleanly.
 
 ---
@@ -263,8 +264,8 @@ Embedded inside the Go host tool and always staged via `/tmp/tc002-dualboot` (de
 6. **Phase 6 — Live Hardware Validation, Migration Cleanup & Docs Update:** Execute hardware verification suite on the TC002, retire legacy scripts to `scripts/dev/`, and update [tc002-brand-new-dualboot-guide.md](tc002-brand-new-dualboot-guide.md), [tc002-custom-kernel-dualboot.md](tc002-custom-kernel-dualboot.md), and [tc002-deploy.md](tc002-deploy.md).
 
 ### Planned Follow-Ups
-- **Interactive USB Payload Selector & Downloader in `tc002-tool`:** During USB preparation/flashing, prompt the user whether to download and install the latest **AWTRIX NG** release (or future OS payload options) directly onto the USB drive's `/data` (`TC002DATA`) partition alongside the base `tc002-usb-boot.img.xz` system image.
-- **Native SSH Transport in `tc002-tool` (`cmd/tc002-gui`):** Add Dropbear SSH transport alongside stock `:5555` Wi-Fi ADB so AWTRIX NG users can push USB payload updates over Wi-Fi without plugging in USB.
+- **Desktop USB image writer:** Validate removable-drive selection, privileges, writing, readback, and eject with physical media on each OS before enabling writes.
+- **Native SSH Transport in `tc002-tool`:** Add Dropbear SSH transport alongside stock `:5555` Wi-Fi ADB so AWTRIX NG users can push USB payload updates over Wi-Fi without plugging in USB.
 
 ---
 

@@ -2,11 +2,13 @@
 
 Single-binary, cross-platform Go host tool for the Ulanzi TC002 dual-boot platform (Windows, macOS, Linux) with a built-in ADB client. Offline password setup checks the local volume using OS storage utilities on Linux and macOS.
 
-## Architecture (GUI-Ready)
+The `tc002-gui` desktop preview shares the CLI's USB setup orchestration and local verification code. Use it to stage USB apps, set the switcher password, and check backups or internal res images. [TC002 Setup desktop app](../../docs/tc002-setup-desktop.md)
+
+## Architecture
 
 - `internal/adb`: Pure-Go ADB-over-TCP (`:5555`) client negotiating `min(localMaxData, peerMaxData)` (including legacy 4 KiB `adbd`), probing `exec:` with automatic bounded 512 KiB `dd` + `sync:RECV` fallback, plus `shell:` (`; echo; echo RC=$?`) and `sync:` (`SEND`/`RECV`).
 - `internal/backup`: OS-native user-data backup manager (`mtd0`–`mtd5` size verification against `/proc/mtd` + `SHA256SUMS.txt`).
-- `internal/installer`: Headless, GUI-ready state machine (`Status`, `Plan`, `Backup`, `Install`, `UpgradeStage1`, `RamUnlock`, `Uninstall`, `RestoreBlock4`, `RamlogDump`) with zero `os.Stdout`/`os.Stdin`/`flag` dependencies so a future `cmd/tc002-gui` (Wails/Fyne) can import it directly.
+- `internal/installer`: Headless engine for clock and USB operations. `internal/setupflow` coordinates USB setup for both frontends.
 - `internal/assets`: Fail-closed `//go:embed` loader for static ARMv7 `tc002-dualboot` and `stage1` binaries verified against embedded SHA-256 digests. Development placeholders fail closed at runtime until real ARMv7 binaries are embedded via `make embed-assets` or CI.
 - `cmd/tc002-tool`: Thin CLI frontend.
 
@@ -80,13 +82,15 @@ During installation, `--switcher-volume` enrolls an unclaimed image after flash 
 ## Building & Testing
 
 ```sh
-# Run unit tests in pinned golang:1.23-bookworm Docker container
+# Run unit tests in the Go container pinned in the Makefile
 make docker-test
 
 # Embed real Phase 1 & Phase 2 static ARMv7 binaries before release builds
 make embed-assets DUALBOOT_BIN=../../platform/tc002-dualboot/build/tc002-dualboot \
                   STAGE1_BIN=../../platform/tc002-stage1/tc002-stage1
 
-# Cross-compile all 6 CGO_ENABLED=0 release targets
+# Build the CLI and desktop packages for all six targets
 make docker-cross
 ```
+
+Use `make cross` with Go and Python 3 installed to build without Docker. The desktop packages and their checksum manifest are documented in the [TC002 Setup desktop app guide](../../docs/tc002-setup-desktop.md#get-and-open-the-app).
