@@ -548,6 +548,47 @@ static int cmd_upgrade_stage1(const char *root_prefix, const char *src_path, con
     return 0;
 }
 
+/* Empties the directory open on dir_fd (and closes it). Entries are removed
+ * relative to their parent fd and subdirectories are opened with O_NOFOLLOW,
+ * so a symlink is unlinked and never followed out of /data/tc002. */
+#define REMOVE_TREE_MAX_DEPTH 16
+static int remove_tree_at(int dir_fd, int depth) {
+    DIR *d = fdopendir(dir_fd);
+    if (!d) {
+        close(dir_fd);
+        return -1;
+    }
+    int rc = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        struct stat st;
+        if (fstatat(dir_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno != ENOENT) rc = -1;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (depth + 1 >= REMOVE_TREE_MAX_DEPTH) {
+                errno = ELOOP;
+                rc = -1;
+                continue;
+            }
+            int child = openat(dir_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (child < 0 || remove_tree_at(child, depth + 1) != 0 ||
+                (unlinkat(dir_fd, name, AT_REMOVEDIR) != 0 && errno != ENOENT)) {
+                rc = -1;
+            }
+        } else if (unlinkat(dir_fd, name, 0) != 0 && errno != ENOENT) {
+            rc = -1;
+        }
+    }
+    int saved = errno;
+    closedir(d);
+    errno = saved;
+    return rc;
+}
+
 static int remove_tc002_dir(const char *root_prefix) {
     char data_dir[512], tc002_dir[512];
     if (join_root_path(root_prefix, "/data", data_dir, sizeof(data_dir)) != 0 ||
@@ -555,20 +596,24 @@ static int remove_tc002_dir(const char *root_prefix) {
         return -1;
     }
 
-    DIR *d = opendir(tc002_dir);
-    if (!d) {
+    struct stat st;
+    if (lstat(tc002_dir, &st) != 0) {
         return (errno == ENOENT) ? 0 : -1;
     }
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        char child[768];
-        if (snprintf(child, sizeof(child), "%s/%s", tc002_dir, ent->d_name) < (int)sizeof(child)) {
-            (void)unlink(child);
-        }
+    if (!S_ISDIR(st.st_mode)) {
+        /* A symlink or file in place of the directory is removed itself, never followed. */
+        if (unlink(tc002_dir) != 0 && errno != ENOENT) return -1;
+        (void)fsync_dir(data_dir);
+        return 0;
     }
-    closedir(d);
-
+    int fd = open(tc002_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) {
+        return (errno == ENOENT) ? 0 : -1;
+    }
+    int rc = remove_tree_at(fd, 0);
+    if (rc != 0) {
+        return -1;
+    }
     if (rmdir(tc002_dir) != 0 && errno != ENOENT) {
         return -1;
     }

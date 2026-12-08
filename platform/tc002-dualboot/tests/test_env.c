@@ -656,6 +656,67 @@ static void test_scenario_6_cli_and_restore_block4(void) {
     PASS_TEST();
 }
 
+/* ---- Uninstall removes a nested /data/tc002 tree without following symlinks ---- */
+static void rm_rf_path(const char *path) {
+    char *args[] = { (char *)"rm", (char *)"-rf", (char *)path, NULL };
+    char out[64], err[64];
+    (void)run_cli(args, out, sizeof(out), err, sizeof(err));
+}
+
+static void test_uninstall_nested_tree_and_symlinks(void) {
+    char root[256], mtd_file[320], bak[320], p[600];
+    char out[8192], err[2048];
+    int rc;
+    snprintf(root, sizeof(root), "/tmp/tc002_test_root9_%d", (int)getpid());
+    snprintf(bak, sizeof(bak), "%s/stock_factory.bin", g_fixtures_dir);
+    snprintf(mtd_file, sizeof(mtd_file), "%s/dev/mtd/mtd0", root);
+    char outside[320], keep[360], tc[320];
+    snprintf(outside, sizeof(outside), "%s/outside", root);
+    snprintf(keep, sizeof(keep), "%s/keep.txt", outside);
+    snprintf(tc, sizeof(tc), "%s/data/tc002", root);
+
+    /* Case A: nested tree plus a symlink pointing outside; live mtd0 == backup so no flash write. */
+    setup_fake_root(root, "console=ttyS0,115200 init=/sbin/init\n");
+    CHECK(copy_fixture_to("stock_factory.bin", mtd_file) == 0, "copy stock failed");
+    mkdir(outside, 0755);
+    CHECK(write_file_bytes(keep, "keep", 4, 0644) == 0, "write keep failed");
+    mkdir(tc, 0755);
+    snprintf(p, sizeof(p), "%s/stage1", tc); write_file_bytes(p, "x", 1, 0755);
+    snprintf(p, sizeof(p), "%s/state", tc); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/state/boot-fails", tc); write_file_bytes(p, "1", 1, 0644);
+    snprintf(p, sizeof(p), "%s/state/config", tc); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/state/credentials", tc); mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/state/credentials/tokens", tc); write_file_bytes(p, "t", 1, 0600);
+    snprintf(p, sizeof(p), "%s/escape", tc);
+    CHECK(symlink(outside, p) == 0, "symlink failed");
+    {
+        char *args[] = { (char *)g_cli_bin, "uninstall", "--backup", bak,
+                         "--i-accept-uboot-erase-window", "--root", root, NULL };
+        rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 0, "uninstall failed: rc=%d err=%s", rc, err);
+        CHECK(strstr(out, "UNINSTALL_PASS") != NULL, "missing UNINSTALL_PASS: %s", out);
+        struct stat st;
+        CHECK(lstat(tc, &st) != 0 && errno == ENOENT, "/data/tc002 should be gone");
+        CHECK(access(keep, F_OK) == 0, "symlink target content must survive");
+    }
+
+    /* Case B: /data/tc002 itself is a symlink to an outside directory. */
+    CHECK(symlink(outside, tc) == 0, "symlink tc002 failed");
+    {
+        char *args[] = { (char *)g_cli_bin, "uninstall", "--backup", bak,
+                         "--i-accept-uboot-erase-window", "--root", root, NULL };
+        rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 0, "uninstall (symlinked dir) failed: rc=%d err=%s", rc, err);
+        CHECK(strstr(out, "UNINSTALL_PASS") != NULL, "missing UNINSTALL_PASS: %s", out);
+        struct stat st;
+        CHECK(lstat(tc, &st) != 0 && errno == ENOENT, "symlink should be removed");
+        CHECK(access(keep, F_OK) == 0, "outside dir contents must survive");
+    }
+
+    rm_rf_path(root);
+    PASS_TEST();
+}
+
 /* ---- Fixture Scenario 7: upgrade-stage1 pre-rename --probe gating ---- */
 static void test_scenario_7_upgrade_stage1_probe_gate(void) {
     char root[256], good_src[320], bad_src[320], installed_s1[320], new_s1[320];
@@ -810,6 +871,7 @@ int main(int argc, char **argv) {
     test_mlock_in_process_rollback();
     test_res_write_and_rollback();
     test_scenario_6_cli_and_restore_block4();
+    test_uninstall_nested_tree_and_symlinks();
     test_scenario_7_upgrade_stage1_probe_gate();
     test_scenario_8_read_chunk();
 
