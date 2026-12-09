@@ -9,6 +9,7 @@
 Dual-boot Linux from a USB drive on the **[Ulanzi TC002 Pixbar](https://www.ulanzi.com/products/tc002-pixbar-smart-pixel-clock-ii)** — run **AWTRIX NG** or **Atomicstack** from USB, or unplug the drive to boot the built-in Ulanzi OS.
 
 <p>
+  <a href="https://github.com/jerryngm/tc002-dualboot/releases"><img src="https://img.shields.io/github/v/release/jerryngm/tc002-dualboot?include_prereleases&label=release&style=flat-square&color=45d98a" height="20" alt="Latest Release"></a>
   <a href="https://github.com/jerryngm/tc002-dualboot/actions/workflows/tc002-dualboot-ci.yml"><img src="https://github.com/jerryngm/tc002-dualboot/actions/workflows/tc002-dualboot-ci.yml/badge.svg" height="20" alt="CI"></a>
   <a href="#getting-started"><img src="https://img.shields.io/badge/host-Windows%20%7C%20macOS%20%7C%20Linux-1f6feb?style=flat-square" height="20" alt="Host: Windows | macOS | Linux"></a>
   <a href="#what-you-need"><img src="https://img.shields.io/badge/device-Ulanzi%20TC002%20Pixbar-ff6130?style=flat-square" height="20" alt="Device: Ulanzi TC002 Pixbar"></a>
@@ -92,7 +93,7 @@ The stock Ulanzi TC002 only leaves **8 MB of writable internal flash** and **~33
 
 ### Option A — Desktop App
 
-1. Download and open **TC002 Setup** for Windows, macOS, or Linux ([download & launch notes](docs/tc002-setup-desktop.md)).
+1. Download and open **TC002 Setup** for Windows, macOS, or Linux from **[GitHub Releases](https://github.com/jerryngm/tc002-dualboot/releases)** ([launch notes](docs/tc002-setup-desktop.md)).
 2. Open **Install dual-boot**, enter your clock's IP address, and confirm (an automatic backup is saved first).
 3. Write `tc002-usb-boot.img.xz` to your USB drive with Raspberry Pi Imager (*Use custom*), Balena Etcher, or Rufus, then open **Choose USB apps** to stage **AWTRIX NG** and/or **Atomicstack**.
 4. Eject the USB drive, plug it into the docked TC002's side USB-C port, and power on. First boot formats the data partition and unpacks your apps automatically.

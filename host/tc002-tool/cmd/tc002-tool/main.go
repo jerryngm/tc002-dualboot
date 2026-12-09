@@ -92,6 +92,10 @@ func run(args []string) int {
 		usage()
 		return 0
 	}
+	if args[0] == "version" || args[0] == "--version" || args[0] == "-version" || args[0] == "-v" {
+		fmt.Printf("tc002-tool %s\n", toolVersion)
+		return 0
+	}
 
 	cmd := args[0]
 	rest := args[1:]

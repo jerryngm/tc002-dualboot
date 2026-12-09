@@ -43,7 +43,9 @@ for target do
 			build tc002-tool "$cli" ""
 			app="$build_dir/TC002 Setup.app/Contents"
 			mkdir -p "$app/MacOS"
-			cp scripts/tc002-setup-info.plist "$app/Info.plist"
+			plist_ver=$(printf '%s' "${tool_version#v}" | tr -cd 'A-Za-z0-9._-')
+			[ -n "$plist_ver" ] || plist_ver="dev"
+			sed "s|__VERSION__|$plist_ver|g" scripts/tc002-setup-info.plist > "$app/Info.plist"
 			build tc002-gui "$app/MacOS/tc002-gui" "$gui_flags"
 			chmod 0755 "$app/MacOS/tc002-gui"
 			(cd "$build_dir" && python3 -m zipfile -c "tc002-gui-$os-$arch.zip" "TC002 Setup.app")

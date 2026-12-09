@@ -897,7 +897,11 @@ static void write_fake_tools(const char *root) {
              /* Like stock getprop: without the inherited property-workspace fd it prints nothing. */
              "if [ -n \"$ANDROID_PROPERTY_WORKSPACE\" ]; then\n"
              "  fd=${ANDROID_PROPERTY_WORKSPACE%%%%,*}\n"
-             "  (exec <&\"$fd\") 2>/dev/null || exit 0\n"
+             "  if [ -d /proc/self/fd ]; then\n"
+             "    [ -e \"/proc/self/fd/$fd\" ] || exit 0\n"
+             "  else\n"
+             "    (eval \"exec <&$fd\") 2>/dev/null || exit 0\n"
+             "  fi\n"
              "fi\n"
              "f='%s/state/'\"$1\"\n"
              "if [ -e \"$f\" ]; then echo stopped; else : > \"$f\"; echo stopping; fi\n",

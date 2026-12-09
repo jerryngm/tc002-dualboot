@@ -20,11 +20,11 @@ Every step that writes to the clock or erases a drive first opens a warning. You
 
 ## Get and open the app
 
-Download the `tc002-gui-dist` artifact from the build run, then extract it and choose the package for your OS and processor. Intel and AMD computers use `amd64`. Apple silicon and other ARM64 computers use `arm64`. The included `SHA256SUMS-GUI.txt` lists the hashes of the six packages. [Build workflow](../.github/workflows/tc002-dualboot-ci.yml)
+Download the latest package for your OS and processor from **[GitHub Releases](https://github.com/jerryngm/tc002-dualboot/releases)** (or from the `tc002-gui-dist` artifact of a CI run). Intel and AMD computers use `amd64`. Apple silicon and other ARM64 computers use `arm64`. Check your download against `SHA256SUMS-GUI.txt`. [Release workflow](../.github/workflows/release.yml) · [CI workflow](../.github/workflows/tc002-dualboot-ci.yml)
 
 - **Windows** — Open the matching `tc002-gui-windows-*.exe`. The desktop executable opens without a console.
 - **macOS** — Extract the matching `tc002-gui-darwin-*.zip` and open **TC002 Setup.app**. The bundle is unnotarized. If macOS blocks a package you have verified, try opening it once, then go to **System Settings → Privacy & Security → Open Anyway**. [Apple's instructions](https://support.apple.com/en-au/102445)
-- **Linux** — In the extracted artifact directory, run `chmod +x tc002-gui-linux-amd64` and then `./tc002-gui-linux-amd64`, substituting `arm64` for an ARM64 computer. The downloaded outer archive can lose the executable bit. [GitHub artifact permission behavior](https://github.com/actions/upload-artifact#permission-loss)
+- **Linux** — Run `chmod +x tc002-gui-linux-amd64` and then `./tc002-gui-linux-amd64` (substituting `arm64` on an ARM64 computer).
 
 The app opens in an isolated Chrome, Edge, or Chromium window when it finds one, with the default browser as a fallback. Clock operations need the clock on the same network. Downloading USB packages needs internet access.
 

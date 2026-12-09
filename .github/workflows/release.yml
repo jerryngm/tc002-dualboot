@@ -1,0 +1,258 @@
+name: Release TC002 Setup & CLI
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version tag to publish (for example v0.1.0)'
+        required: true
+        type: string
+      draft:
+        description: 'Create as a draft release (review or attach extra assets before publishing)'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark as a pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: '0.13.0'
+  GOLANG_IMAGE: 'golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34'
+  ARMV7_IMAGE: 'debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
+
+jobs:
+  device-binaries:
+    name: Build & Verify ARMv7 Device Binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU for ARMv7 container tests
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm/v7
+
+      - name: Install pinned Zig ${{ env.ZIG_VERSION }}
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          mkdir -p /opt/zig
+          tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+          /opt/zig/zig version
+
+      - name: Build & test Phase 1 (tc002-dualboot)
+        working-directory: platform/tc002-dualboot
+        run: |
+          set -euo pipefail
+          make all
+          make test
+          make DOCKER_ARMV7_IMAGE="${ARMV7_IMAGE}" test-armv7
+
+      - name: Build & test Phase 2 (tc002-stage1)
+        working-directory: platform/tc002-stage1
+        run: |
+          set -euo pipefail
+          make all
+          make test
+          make test-linux
+          make tests/test_stage1.arm
+          docker run --rm --platform linux/arm/v7 -v "$PWD:/work" -w /work "${ARMV7_IMAGE}" \
+            sh -c './tc002-stage1 --probe && ./tests/test_stage1.arm'
+
+      - name: Verify Linux and ARMv7 switcher behavior
+        run: bash scripts/tests/test-tc002-web-switcher.sh
+
+      - name: Verify USB image packaging and rc.patch.awk
+        run: |
+          set -euo pipefail
+          grep -Eq 'chmod 0755 .*/tc002-stage1' platform/usb-image/build-usb-image.sh
+          tmp_ssd="$(mktemp)"
+          trap 'rm -f "$tmp_ssd"' EXIT
+          printf '#!/bin/sh\nsetprop ctl.start zkdisp\n' > "$tmp_ssd"
+          patched="$(awk -v target=ssd_init.sh -f platform/usb-image/overlay/usr/local/share/tc002/rc.patch.awk "$tmp_ssd")"
+          printf '%s\n' "$patched" | sh -n
+          count="$(printf '%s\n' "$patched" | grep -c 'tc002-stage1 --web 8088')"
+          [ "$count" -eq 1 ]
+
+      - name: Upload verified ARMv7 device binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-armv7-binaries
+          path: |
+            platform/tc002-dualboot/build/tc002-dualboot
+            platform/tc002-stage1/tc002-stage1
+          if-no-files-found: error
+
+  build-packages:
+    name: Test & Cross-Compile GUI + CLI Packages
+    runs-on: ubuntu-24.04
+    needs: [device-binaries]
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="${REF_NAME}"
+          fi
+          if ! printf '%s' "${tag}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: release tag '${tag}' must match vMAJOR.MINOR.PATCH (for example v0.1.0 or v0.1.0-rc.1)" >&2
+            exit 1
+          fi
+          prerelease="false"
+          case "${tag}" in
+            *-*) prerelease="true" ;;
+          esac
+          if [ "${INPUT_PRERELEASE}" = "true" ]; then
+            prerelease="true"
+          fi
+          echo "release_tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Go unit tests (including fail-closed dev placeholder checks)
+        working-directory: host/tc002-tool
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "${GOLANG_IMAGE}" \
+            go test -v ./...
+
+      - name: Download verified ARMv7 device binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: release-armv7-binaries
+          path: /tmp/tc002-bins
+
+      - name: Embed verified ARMv7 binaries & SHA256SUMS
+        working-directory: host/tc002-tool
+        run: |
+          make embed-assets DUALBOOT_BIN=/tmp/tc002-bins/tc002-dualboot/build/tc002-dualboot \
+                            STAGE1_BIN=/tmp/tc002-bins/tc002-stage1/tc002-stage1
+
+      - name: Embed pinned USB image when published
+        working-directory: host/tc002-tool
+        run: |
+          set -euo pipefail
+          if grep -Eq '^sha256=[0-9a-f]{64}$' internal/usbimage/pinned.txt; then
+            make embed-usb-image
+          else
+            echo "internal/usbimage/pinned.txt has no release asset yet; building with the fail-closed placeholder image"
+          fi
+
+      - name: Cross-compile TC002 Setup (GUI) and tc002-tool (CLI) for all 6 targets
+        working-directory: host/tc002-tool
+        env:
+          TOOL_VERSION: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          make clean
+          make docker-cross GOLANG_IMAGE="${GOLANG_IMAGE}" TOOL_VERSION="${TOOL_VERSION}"
+          (
+            cd dist
+            sha256sum -c SHA256SUMS.txt
+            sha256sum -c SHA256SUMS-GUI.txt
+          )
+
+      - name: Upload built release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: tc002-release-dist
+          path: |
+            host/tc002-tool/dist/tc002-gui-*
+            host/tc002-tool/dist/tc002-tool-*
+            host/tc002-tool/dist/SHA256SUMS-GUI.txt
+            host/tc002-tool/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-packages]
+    permissions:
+      contents: write
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@v4
+        with:
+          name: tc002-release-dist
+          path: release-dist
+
+      - name: Verify checksum manifests & prepare release notes
+        env:
+          TAG: ${{ needs.build-packages.outputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (
+            cd release-dist
+            sha256sum -c SHA256SUMS.txt
+            sha256sum -c SHA256SUMS-GUI.txt
+          )
+          BASE="https://github.com/${REPO}/releases/download/${TAG}"
+          cat <<EOF > release-notes.md
+          ### Downloads
+
+          | Platform | Architecture | TC002 Setup (Desktop GUI) | \`tc002-tool\` (CLI) |
+          | :--- | :--- | :--- | :--- |
+          | **Windows** | x64 (\`amd64\`) | [tc002-gui-windows-amd64.exe](${BASE}/tc002-gui-windows-amd64.exe) | [tc002-tool-windows-amd64.exe](${BASE}/tc002-tool-windows-amd64.exe) |
+          | **Windows** | ARM64 | [tc002-gui-windows-arm64.exe](${BASE}/tc002-gui-windows-arm64.exe) | [tc002-tool-windows-arm64.exe](${BASE}/tc002-tool-windows-arm64.exe) |
+          | **macOS** | Apple Silicon (\`arm64\`) | [tc002-gui-darwin-arm64.zip](${BASE}/tc002-gui-darwin-arm64.zip) | [tc002-tool-darwin-arm64](${BASE}/tc002-tool-darwin-arm64) |
+          | **macOS** | Intel (\`amd64\`) | [tc002-gui-darwin-amd64.zip](${BASE}/tc002-gui-darwin-amd64.zip) | [tc002-tool-darwin-amd64](${BASE}/tc002-tool-darwin-amd64) |
+          | **Linux** | x64 (\`amd64\`) | [tc002-gui-linux-amd64](${BASE}/tc002-gui-linux-amd64) | [tc002-tool-linux-amd64](${BASE}/tc002-tool-linux-amd64) |
+          | **Linux** | ARM64 | [tc002-gui-linux-arm64](${BASE}/tc002-gui-linux-arm64) | [tc002-tool-linux-arm64](${BASE}/tc002-tool-linux-arm64) |
+
+          **SHA-256 Checksums:** [\`SHA256SUMS-GUI.txt\`](${BASE}/SHA256SUMS-GUI.txt) · [\`SHA256SUMS.txt\`](${BASE}/SHA256SUMS.txt)
+
+          - **macOS:** Extract \`tc002-gui-darwin-*.zip\` and open **TC002 Setup.app** (if Gatekeeper blocks the unnotarized bundle, open **System Settings → Privacy & Security → Open Anyway**).
+          - **Linux:** Run \`chmod +x tc002-gui-linux-*\` (or \`tc002-tool-linux-*\`) before launching.
+          - **Guide:** [TC002 Setup Desktop Guide](https://github.com/${REPO}/blob/${TAG}/docs/tc002-setup-desktop.md) · [Dual-Boot Setup Guide](https://github.com/${REPO}/blob/${TAG}/docs/tc002-brand-new-dualboot-guide.md)
+          EOF
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-packages.outputs.release_tag }}
+          name: TC002 Setup & CLI ${{ needs.build-packages.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          draft: ${{ inputs.draft || false }}
+          prerelease: ${{ needs.build-packages.outputs.is_prerelease == 'true' }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-dist/tc002-gui-windows-amd64.exe
+            release-dist/tc002-gui-windows-arm64.exe
+            release-dist/tc002-gui-darwin-amd64.zip
+            release-dist/tc002-gui-darwin-arm64.zip
+            release-dist/tc002-gui-linux-amd64
+            release-dist/tc002-gui-linux-arm64
+            release-dist/tc002-tool-windows-amd64.exe
+            release-dist/tc002-tool-windows-arm64.exe
+            release-dist/tc002-tool-darwin-amd64
+            release-dist/tc002-tool-darwin-arm64
+            release-dist/tc002-tool-linux-amd64
+            release-dist/tc002-tool-linux-arm64
+            release-dist/SHA256SUMS-GUI.txt
+            release-dist/SHA256SUMS.txt
