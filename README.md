@@ -4,7 +4,7 @@
 
 <img src="docs/assets/tc002-led-marquee.svg" alt="Ulanzi TC002 52x16 LED display scrolling TC002 Dualboot - AWTRIX NG, Stock, Atomicstack" width="540">
 
-# tc002-dualboot
+# TC002 Dualboot
 
 Dual-boot Linux from a USB drive on the **[Ulanzi TC002 Pixbar](https://www.ulanzi.com/products/tc002-pixbar-smart-pixel-clock-ii)** — run **AWTRIX NG** or **Atomicstack** from USB, or unplug the drive to boot the built-in Ulanzi OS.
 
