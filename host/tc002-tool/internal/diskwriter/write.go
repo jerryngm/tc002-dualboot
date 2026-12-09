@@ -9,7 +9,7 @@ import (
 	"io"
 	"unsafe"
 
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage"
+	"tc002-tool/internal/usbimage"
 )
 
 const (

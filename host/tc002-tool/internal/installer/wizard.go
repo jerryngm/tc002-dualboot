@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/installer/packages"
 )
 
 // The guided flow is expressed as data so the CLI and a future GUI render the
@@ -18,17 +18,16 @@ import (
 type QuestionID string
 
 const (
-	QuestionUSBApps     QuestionID = "usbApps"
-	QuestionUSBDefault  QuestionID = "usbDefault"
-	QuestionTimezone    QuestionID = "atomicstackTimezone"
-	QuestionWifi        QuestionID = "wifi"
-	QuestionMCUUpdate   QuestionID = "mcuUpdate"
-	QuestionMCUConfirm  QuestionID = "mcuConfirm"
-	QuestionInternalApp QuestionID = "internalApp"
-	QuestionToolbox     QuestionID = "toolbox"
-	QuestionRootfs      QuestionID = "rootfs"
-	QuestionSSHKey      QuestionID = "sshKey"
-	QuestionConfirm     QuestionID = "confirm"
+	QuestionUSBApps    QuestionID = "usbApps"
+	QuestionUSBDefault QuestionID = "usbDefault"
+	QuestionTimezone   QuestionID = "atomicstackTimezone"
+	QuestionWifi       QuestionID = "wifi"
+	QuestionMCUUpdate  QuestionID = "mcuUpdate"
+	QuestionMCUConfirm QuestionID = "mcuConfirm"
+	QuestionToolbox    QuestionID = "toolbox"
+	QuestionRootfs     QuestionID = "rootfs"
+	QuestionSSHKey     QuestionID = "sshKey"
+	QuestionConfirm    QuestionID = "confirm"
 )
 
 // Option is one answer to a Question.
@@ -86,17 +85,10 @@ var ErrGuidedBack = errors.New("guided setup: back")
 
 // GuidedQuestion builds the question for id given the answers so far.
 func GuidedQuestion(id QuestionID, sel Selection) Question {
-	gate := func(o Option) Option {
-		if !sel.Experimental {
-			o.Disabled = true
-			o.Reason = "Experimental: hardware coexistence not yet proven. Start setup with --experimental to enable."
-		}
-		return o
-	}
 	switch id {
 	case QuestionUSBApps:
 		return Question{ID: id, Title: "Which apps should be installed on the USB drive?",
-			Help:    "Each app is tried once on the next USB boot and kept only if healthy. The internal app is chosen separately.",
+			Help:    "Each app is tried once on the next USB boot and kept only if healthy. USB setup does not change the clock's internal storage.",
 			Default: usbAppsAnswer(sel),
 			Options: []Option{
 				{Value: usbAppsAwtrix, Label: "AWTRIX NG (latest stable)", Description: "Downloaded from the official GitHub release and verified before use."},
@@ -166,24 +158,14 @@ func GuidedQuestion(id QuestionID, sel Selection) Question {
 				{Value: "no", Label: "No, do not update the chip"},
 				{Value: "yes", Label: "Yes, update the chip of clock " + st.UID, Description: "AWTRIX flashes it on a boot after the new setup is confirmed healthy."},
 			}}
-	case QuestionInternalApp:
-		return Question{ID: id, Title: "Which app should run when the USB drive is removed?",
-			Help:    "This is what the clock runs from its internal storage.",
-			Default: string(sel.InternalApp),
-			Options: []Option{
-				{Value: string(InternalAppStock), Label: "Keep the Ulanzi UI", Description: "No change to internal storage."},
-				gate(Option{Value: string(InternalAppAtomic), Label: "Atomicstack",
-					Description: "Rewrites internal res. Returning to Ulanzi needs this clock's own res backup."}),
-			}}
 	case QuestionToolbox:
-		return Question{ID: id, Title: "Where should the nshbox command-line tools be installed?",
-			Help:    "Optional. Boot does not depend on nshbox, and existing BusyBox links are never replaced.",
+		return Question{ID: id, Title: "Put the nshbox command-line tools on the USB drive?",
+			Help: "Optional. Boot does not depend on nshbox, and existing BusyBox links are never replaced. " +
+				"To put the tools on the clock's internal storage, use Software on the clock in TC002 Setup, or `tc002-tool toolbox install`.",
 			Default: string(sel.Toolbox),
 			Options: []Option{
 				{Value: string(ToolboxUSB), Label: "USB drive", Description: "Recommended. No internal write."},
-				{Value: string(ToolboxStock), Label: "Internal storage", Description: "Writes to the internal /data partition."},
-				{Value: string(ToolboxBoth), Label: "Both", Description: "Writes to the internal /data partition as well as USB."},
-				{Value: string(ToolboxNeither), Label: "Neither"},
+				{Value: string(ToolboxNeither), Label: "Neither", Description: "Keep what is on the drive."},
 			}}
 	case QuestionRootfs:
 		return Question{ID: id, Title: "How should the USB system treat changes to its root filesystem?",
@@ -265,11 +247,11 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 	if now == nil {
 		now = time.Now
 	}
-	sel := base.Normalize()
+	sel := usbOnly(base.Normalize())
 	if err := sel.Validate(); err != nil {
 		return Selection{}, nil, err
 	}
-	order := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionTimezone, QuestionWifi, QuestionMCUUpdate, QuestionMCUConfirm, QuestionInternalApp, QuestionToolbox, QuestionRootfs}
+	order := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionTimezone, QuestionWifi, QuestionMCUUpdate, QuestionMCUConfirm, QuestionToolbox, QuestionRootfs}
 	if opts.OfferSSHKey {
 		order = append(order, QuestionSSHKey)
 	}
@@ -366,8 +348,6 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 			if sel.MCUUpdate && sel.MCUStatus != nil {
 				sel.MCUClock = sel.MCUStatus.UID
 			}
-		case QuestionInternalApp:
-			sel.InternalApp = InternalAppChoice(ans)
 		case QuestionToolbox:
 			sel.Toolbox = ToolboxTarget(ans)
 		case QuestionRootfs:
@@ -390,6 +370,20 @@ func RunGuidedWith(ctx context.Context, p Prompter, base Selection, r Resolver, 
 		i++
 	}
 	return Selection{}, nil, ErrGuidedCancelled
+}
+
+// usbOnly maps a previous selection that placed software on the clock's
+// internal storage to the nearest USB setup choice: USB setup only writes the
+// drive, and internal software is installed over Wi-Fi instead.
+func usbOnly(sel Selection) Selection {
+	switch sel.Toolbox {
+	case ToolboxBoth:
+		sel.Toolbox = ToolboxUSB
+	case ToolboxStock:
+		sel.Toolbox = ToolboxNeither
+	}
+	sel.InternalApp = InternalAppStock
+	return sel
 }
 
 // skippedQuestion reports questions that do not apply to the selected USB apps.

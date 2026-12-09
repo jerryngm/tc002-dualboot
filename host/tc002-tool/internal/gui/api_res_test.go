@@ -7,10 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/installer/installertest"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/installer/installertest"
 )
 
 func resFixture(t *testing.T, name string, full bool) []byte {
@@ -84,8 +85,8 @@ func TestResInstallAndRestoreWriteTheCheckedImages(t *testing.T) {
 	}
 
 	mock, _ = resMock(t)
-	out = runOperation(t, "res.write", map[string]any{"addr": "192.168.1.50", "mode": "restore", "stockSha256": stock, "noReboot": true}, approve, nil)
-	if out.err != nil || mock.Rebooted {
+	out = runOperation(t, "res.write", map[string]any{"addr": "192.168.1.50", "mode": "restore", "stockSha256": stock}, approve, nil)
+	if out.err != nil || !mock.Rebooted {
 		t.Fatalf("restore: %+v rebooted=%v", out.err, mock.Rebooted)
 	}
 	if raw, _ := json.Marshal(out.result); !strings.Contains(string(raw), `"kind":"stock"`) {
@@ -134,13 +135,53 @@ func TestResDeclinedConfirmWritesNothing(t *testing.T) {
 	}
 }
 
-func TestResPartWayFailureAsksForRestore(t *testing.T) {
+func TestResWriteOutcomesMapToCodes(t *testing.T) {
+	stock := stageRes(t, resFixture(t, "stock", true), installer.ResStock)
+	for result, code := range map[string]string{
+		"rolled_back":       "res_unchanged",
+		"not_written":       "res_unchanged",
+		"failed_unrestored": codeResRestoreNeeded,
+		"none":              "res_unknown",
+	} {
+		mock, _ := resMock(t)
+		mock.ResResult = result
+		out := runOperation(t, "res.write", map[string]any{"addr": "192.168.1.50", "mode": "restore", "stockSha256": stock}, approve, nil)
+		if out.err == nil || out.err.Code != code {
+			t.Fatalf("%s: got %+v, want code %s", result, out.err, code)
+		}
+	}
+}
+
+func TestResWriteCriticalOnlyUntilDetached(t *testing.T) {
 	stock := stageRes(t, resFixture(t, "stock", true), installer.ResStock)
 	mock, _ := resMock(t)
-	mock.ResWriteFails = true
-	out := runOperation(t, "res.write", map[string]any{"addr": "192.168.1.50", "mode": "restore", "stockSha256": stock}, approve, nil)
-	// A refused write leaves res unchanged: no restore is needed.
-	if out.err == nil || out.err.Code == codeResRestoreNeeded {
-		t.Fatalf("unchanged res reported as part-way: %+v", out.err)
+	mock.ResDropDials = 2
+	s := newSession()
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	previous := configureInstaller
+	configureInstaller = func(cfg *installer.Config) {
+		previous(cfg)
+		next := cfg.OnProgress
+		cfg.OnProgress = func(e installer.ProgressEvent) {
+			next(e)
+			active, _, _ := s.criticalState()
+			mu.Lock()
+			seen[e.Step+":"+string(e.Level)] = active
+			mu.Unlock()
+		}
+	}
+	t.Cleanup(func() { configureInstaller = previous })
+	out := runOperationOn(t, s, "res.write", map[string]any{"addr": "192.168.1.50", "mode": "restore", "stockSha256": stock}, approve, nil)
+	if out.err != nil {
+		t.Fatalf("restore: %s", out.err.Detail)
+	}
+	// Launching the writer cannot be cancelled; waiting for the clock can.
+	mu.Lock()
+	defer mu.Unlock()
+	for step, want := range map[string]bool{"res:warning": true, "res-wait:warning": false, "res-wait:info": false, "res-verify:info": false} {
+		if got, ok := seen[step]; !ok || got != want {
+			t.Errorf("%s: seen %v critical %v, want %v", step, ok, got, want)
+		}
 	}
 }

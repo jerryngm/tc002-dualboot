@@ -108,12 +108,88 @@ func TargetDir(deviceID string, now time.Time) (string, error) {
 
 // TargetDirIn builds `<parent>/<device_id>-<YYYYMMDD-HHMMSS>`.
 func TargetDirIn(parent, deviceID string, now time.Time) string {
-	id := sanitizeToken(deviceID)
-	if id == "" {
-		id = "tc002"
+	ts := now.UTC().Format(dirTimeLayout)
+	return filepath.Join(parent, fmt.Sprintf("%s-%s", DeviceToken(deviceID), ts))
+}
+
+const dirTimeLayout = "20060102-150405"
+
+// DeviceToken is deviceID as it appears in backup directory names.
+func DeviceToken(deviceID string) string {
+	if id := sanitizeToken(deviceID); id != "" {
+		return id
 	}
-	ts := now.UTC().Format("20060102-150405")
-	return filepath.Join(parent, fmt.Sprintf("%s-%s", id, ts))
+	return "tc002"
+}
+
+// ParseDirName splits a backup directory name made by TargetDirIn into its
+// device token and UTC timestamp.
+func ParseDirName(name string) (device string, ts time.Time, ok bool) {
+	n := len(dirTimeLayout)
+	if len(name) < n+2 || name[len(name)-n-1] != '-' {
+		return "", time.Time{}, false
+	}
+	ts, err := time.Parse(dirTimeLayout, name[len(name)-n:])
+	device = name[:len(name)-n-1]
+	if err != nil || device == "" || sanitizeToken(device) != device {
+		return "", time.Time{}, false
+	}
+	return device, ts, true
+}
+
+// ReadVerifiedFile reads the file name (at most maxSize bytes) from the backup
+// directory dir and checks it against its line in dir/SHA256SUMS.txt. A file
+// that is not listed is refused.
+func ReadVerifiedFile(dir, name string, maxSize int64) ([]byte, error) {
+	if !filepath.IsLocal(name) || filepath.Base(name) != name {
+		return nil, fmt.Errorf("invalid backup filename %q", name)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	sums, err := root.ReadFile("SHA256SUMS.txt")
+	if err != nil {
+		return nil, fmt.Errorf("read SHA256SUMS.txt: %w", err)
+	}
+	want := ""
+	for _, line := range strings.Split(string(sums), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[1] == name {
+			if want != "" {
+				return nil, fmt.Errorf("SHA256SUMS.txt lists %s twice", name)
+			}
+			want = strings.ToLower(fields[0])
+		}
+	}
+	if want == "" {
+		return nil, fmt.Errorf("SHA256SUMS.txt does not list %s", name)
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxSize {
+		return nil, fmt.Errorf("%s is not a file of at most %d bytes", name, maxSize)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxSize {
+		return nil, fmt.Errorf("%s grew beyond %d bytes", name, maxSize)
+	}
+	sum := sha256.Sum256(data)
+	if got := hex.EncodeToString(sum[:]); got != want {
+		return nil, fmt.Errorf("%s: sha256 mismatch (got %s, want %s)", name, got, want)
+	}
+	return data, nil
 }
 
 func sanitizeToken(s string) string {

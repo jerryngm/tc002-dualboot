@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/runlog"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/runlog"
 )
 
 // A change to the web updater alone can be previewed offline.

@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
+	"tc002-tool/internal/installer"
 )
 
 // engineConfirmKinds parses the installer's events.go for ConfirmKind constants.
@@ -50,7 +50,7 @@ func TestEveryConfirmKindHasModalCopy(t *testing.T) {
 	if len(kinds) < 3 {
 		t.Fatalf("found only %v in events.go; the parser no longer matches its layout", kinds)
 	}
-	kinds = append(kinds, ConfirmSwitcherPassword, ConfirmStageUSB, ConfirmStage1Upgrade)
+	kinds = append(kinds, ConfirmSwitcherPassword, ConfirmStageUSB, ConfirmStage1Upgrade, ConfirmToolboxInstall, ConfirmToolboxRemove)
 	for _, kind := range kinds {
 		c := copyFor(kind)
 		if c == nil {

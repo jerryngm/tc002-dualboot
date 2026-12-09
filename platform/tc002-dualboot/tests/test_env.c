@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_pass = 0;
@@ -855,6 +856,201 @@ static void test_scenario_8_read_chunk(void) {
     PASS_TEST();
 }
 
+/* ---- write-res --detach: stock UI stop, write, log and reboot in a detached child ---- */
+
+static int read_text(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n < 0) return -1;
+    buf[n] = '\0';
+    return 0;
+}
+
+/* Waits (up to 30 s) until the file contains needle. */
+static int wait_for_text(const char *path, const char *needle, char *buf, size_t cap) {
+    for (int i = 0; i < 600; i++) {
+        if (read_text(path, buf, cap) == 0 && strstr(buf, needle) != NULL) return 0;
+        struct timespec ts = { 0, 50 * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    return -1;
+}
+
+/* Fake stock tools: setprop records its arguments; getprop reports "stopping"
+ * for the first query of each service and "stopped" afterwards, or "running"
+ * forever when <root>/stuck exists; reboot leaves a marker. */
+static void write_fake_tools(const char *root) {
+    char p[512], script[2048];
+    snprintf(p, sizeof(p), "%s/bin", root); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/state", root); mkdir(p, 0755);
+
+    snprintf(p, sizeof(p), "%s/bin/setprop", root);
+    snprintf(script, sizeof(script), "#!/bin/sh\necho \"$1 $2\" >> '%s/state/setprop.log'\n", root);
+    write_file_bytes(p, script, strlen(script), 0755);
+
+    snprintf(p, sizeof(p), "%s/bin/getprop", root);
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "if [ -e '%s/stuck' ]; then echo running; exit 0; fi\n"
+             /* Like stock getprop: without the inherited property-workspace fd it prints nothing. */
+             "if [ -n \"$ANDROID_PROPERTY_WORKSPACE\" ]; then\n"
+             "  fd=${ANDROID_PROPERTY_WORKSPACE%%%%,*}\n"
+             "  (exec <&\"$fd\") 2>/dev/null || exit 0\n"
+             "fi\n"
+             "f='%s/state/'\"$1\"\n"
+             "if [ -e \"$f\" ]; then echo stopped; else : > \"$f\"; echo stopping; fi\n",
+             root, root);
+    write_file_bytes(p, script, strlen(script), 0755);
+
+    snprintf(p, sizeof(p), "%s/bin/reboot", root);
+    snprintf(script, sizeof(script), "#!/bin/sh\n: > '%s/state/rebooted'\n", root);
+    write_file_bytes(p, script, strlen(script), 0755);
+}
+
+static void test_res_write_detached(void) {
+    char root[256], mtd3[320], src[320], log_file[320], marker[320], setlog[320], p[400];
+    char out[4096], err[4096], buf[16384], sha[65], full_sha[65];
+    int rc;
+    snprintf(root, sizeof(root), "/tmp/tc002_test_root10_%d", (int)getpid());
+    rm_rf_path(root);
+    setup_fake_root(root, "console=ttyS0,115200 init=/sbin/init\n");
+    write_fake_tools(root);
+    snprintf(mtd3, sizeof(mtd3), "%s/dev/mtd/mtd3", root);
+    snprintf(src, sizeof(src), "%s/res.img", root);
+    snprintf(log_file, sizeof(log_file), "%s/data/tc002-res-write.log", root);
+    snprintf(marker, sizeof(marker), "%s/state/rebooted", root);
+    snprintf(setlog, sizeof(setlog), "%s/state/setprop.log", root);
+
+    uint8_t *cur = (uint8_t *)malloc(RES_SIZE);
+    uint8_t *img = (uint8_t *)malloc(RES_SIZE);
+    uint8_t *after = (uint8_t *)malloc(RES_SIZE);
+    CHECK(cur && img && after, "oom");
+    for (uint32_t i = 0; i < RES_SIZE; i++) cur[i] = (uint8_t)(i * 3 + (i >> 12));
+    const size_t img_len = 300000;
+    memset(img, 0xFF, RES_SIZE);
+    memcpy(img, "hsqs", 4);
+    for (size_t i = 4; i < img_len; i++) img[i] = (uint8_t)(i * 13);
+    sha256_hex(img, RES_SIZE, full_sha);
+    CHECK(write_file_bytes(mtd3, cur, RES_SIZE, 0644) == 0, "write mtd3");
+
+    /* Bad SHA-256: refused before detaching; nothing runs, nothing is written. */
+    CHECK(write_file_bytes(src, img, img_len, 0644) == 0, "write src");
+    {
+        char *args[] = { (char *)g_cli_bin, "write-res", "--src", src, "--sha256", (char *)"0000000000000000000000000000000000000000000000000000000000000000",
+                         "--detach", "--log", "/data/tc002-res-write.log", "--reboot", "--stop-stock-ui", "--root", root, NULL };
+        rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 1 && strstr(out, "RES_WRITE_ACCEPTED") == NULL, "bad sha must fail synchronously: rc=%d out=%s", rc, out);
+        CHECK(strstr(err, "mismatch") != NULL, "expected mismatch error: %s", err);
+        CHECK(access(log_file, F_OK) != 0 && access(setlog, F_OK) != 0 && access(marker, F_OK) != 0,
+              "nothing may run after a refused request");
+    }
+
+    /* Stopping the UI without a detached, rebooting writer is refused. */
+    {
+        char *args[] = { (char *)g_cli_bin, "write-res", "--src", src, "--sha256", full_sha,
+                         "--stop-stock-ui", "--root", root, NULL };
+        rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 1 && access(setlog, F_OK) != 0, "--stop-stock-ui without --detach must be refused");
+        char *args2[] = { (char *)g_cli_bin, "write-res", "--src", src, "--sha256", full_sha, "--detach",
+                          "--log", "/tmp/x.log", "--reboot", "--root", root, NULL };
+        rc = run_cli(args2, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 1, "--log outside /data/ must be refused");
+    }
+
+    /* Success: watchdog stopped before the UI, res written, logged, rebooted. */
+    CHECK(sha256_file_hex(src, sha) == 0, "hash src");
+    {
+        char *args[] = { (char *)g_cli_bin, "write-res", "--src", src, "--sha256", sha,
+                         "--detach", "--log", "/data/tc002-res-write.log", "--reboot", "--stop-stock-ui",
+                         "--root", root, NULL };
+        rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 0 && strstr(out, "RES_WRITE_ACCEPTED pid=") != NULL, "detach failed: rc=%d out=%s err=%s", rc, out, err);
+        CHECK(wait_for_text(log_file, "reboot (test root)", buf, sizeof(buf)) == 0, "detached run did not finish: %s", buf);
+        char want[256];
+        snprintf(want, sizeof(want), "RES_WRITE_RESULT ok reason=none image_sha256=%s res_sha256=%s", sha, full_sha);
+        CHECK(strstr(buf, want) != NULL, "missing ok result line in log:\n%s", buf);
+        CHECK(access(marker, F_OK) == 0, "reboot was not run");
+        char sl[256];
+        CHECK(read_text(setlog, sl, sizeof(sl)) == 0 &&
+              strcmp(sl, "ctl.stop zkdaemon\nctl.stop zkswe\n") == 0, "setprop order: %s", sl);
+        CHECK(strstr(buf, "init.svc.zkdaemon=stopping") != NULL && strstr(buf, "init.svc.zkswe=stopped") != NULL,
+              "service polling not logged:\n%s", buf);
+        char *dargs[] = { (char *)g_cli_bin, "res-digest", "--root", root, NULL };
+        rc = run_cli(dargs, out, sizeof(out), err, sizeof(err));
+        char dwant[100];
+        snprintf(dwant, sizeof(dwant), "RES_SHA256 %s", full_sha);
+        CHECK(rc == 0 && strstr(out, dwant) != NULL, "res-digest: rc=%d out=%s err=%s", rc, out, err);
+        CHECK(mtd_read_file_exact(mtd3, after, RES_SIZE, err, sizeof(err)) == 0 && memcmp(after, img, RES_SIZE) == 0,
+              "mtd3 must hold the padded image");
+    }
+
+    /* The detached child keeps the property workspace fd named in the environment:
+     * stock getprop prints nothing without it and the UI stop would time out. */
+    CHECK(write_file_bytes(mtd3, cur, RES_SIZE, 0644) == 0, "reset mtd3");
+    CHECK(write_file_bytes(src, img, img_len, 0644) == 0, "rewrite src");
+    unlink(marker);
+    snprintf(p, sizeof(p), "%s/state/init.svc.zkdaemon", root); unlink(p);
+    snprintf(p, sizeof(p), "%s/state/init.svc.zkswe", root); unlink(p);
+    {
+        int devnull = open("/dev/null", O_RDONLY);
+        int wsfd = devnull >= 0 ? fcntl(devnull, F_DUPFD, 20) : -1;
+        CHECK(wsfd >= 20, "could not open a workspace fd");
+        close(devnull);
+        char wsenv[32];
+        snprintf(wsenv, sizeof(wsenv), "%d,4096", wsfd);
+        setenv("ANDROID_PROPERTY_WORKSPACE", wsenv, 1);
+        char *args[] = { (char *)g_cli_bin, "write-res", "--src", src, "--sha256", sha,
+                         "--detach", "--log", "/data/tc002-res-write.log", "--reboot", "--stop-stock-ui",
+                         "--root", root, NULL };
+        rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        unsetenv("ANDROID_PROPERTY_WORKSPACE");
+        CHECK(rc == 0 && strstr(out, "RES_WRITE_ACCEPTED") != NULL, "detach (workspace fd) failed: rc=%d err=%s", rc, err);
+        CHECK(wait_for_text(log_file, "reboot (test root)", buf, sizeof(buf)) == 0, "workspace-fd run did not finish: %s", buf);
+        close(wsfd);
+        CHECK(strstr(buf, "RES_WRITE_RESULT ok reason=none") != NULL,
+              "stock-like getprop needs the property workspace fd in the detached child:\n%s", buf);
+        CHECK(strstr(buf, "ui_stop_timeout") == NULL, "UI stop timed out:\n%s", buf);
+    }
+
+    /* Timeout: the UI never stops; nothing is written, the clock still restarts. */
+    CHECK(write_file_bytes(mtd3, cur, RES_SIZE, 0644) == 0, "reset mtd3");
+    CHECK(write_file_bytes(src, img, img_len, 0644) == 0, "rewrite src");
+    unlink(marker);
+    snprintf(p, sizeof(p), "%s/stuck", root);
+    CHECK(write_file_bytes(p, "", 0, 0644) == 0, "stuck marker");
+    {
+        char *args[] = { (char *)g_cli_bin, "write-res", "--src", src, "--sha256", sha,
+                         "--detach", "--log", "/data/tc002-res-write.log", "--reboot", "--stop-stock-ui",
+                         "--ui-stop-timeout", "1", "--root", root, NULL };
+        rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 0 && strstr(out, "RES_WRITE_ACCEPTED") != NULL, "detach (timeout case) failed: rc=%d err=%s", rc, err);
+        CHECK(wait_for_text(log_file, "reboot (test root)", buf, sizeof(buf)) == 0, "timeout run did not finish: %s", buf);
+        CHECK(strstr(buf, "RES_WRITE_RESULT not_written reason=ui_stop_timeout") != NULL, "missing not_written line:\n%s", buf);
+        CHECK(strstr(buf, "RES_WRITE_RESULT ok") == NULL, "stale ok result must not survive (log is truncated)");
+        CHECK(access(marker, F_OK) == 0, "the clock must restart after a timeout");
+        CHECK(mtd_read_file_exact(mtd3, after, RES_SIZE, err, sizeof(err)) == 0 && memcmp(after, cur, RES_SIZE) == 0,
+              "mtd3 must be untouched after a UI stop timeout");
+    }
+
+    /* Softboot: refused synchronously. */
+    setup_fake_root(root, "softboot=1 console=ttyS0\n");
+    CHECK(write_file_bytes(src, img, img_len, 0644) == 0, "rewrite src");
+    unlink(log_file);
+    {
+        char *args[] = { (char *)g_cli_bin, "write-res", "--src", src, "--sha256", sha,
+                         "--detach", "--log", "/data/tc002-res-write.log", "--reboot", "--stop-stock-ui",
+                         "--root", root, NULL };
+        rc = run_cli(args, out, sizeof(out), err, sizeof(err));
+        CHECK(rc == 1 && access(log_file, F_OK) != 0, "softboot must be refused before detaching");
+    }
+
+    free(cur); free(img); free(after);
+    rm_rf_path(root);
+    PASS_TEST();
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <fixtures-dir> <tc002-dualboot-bin>\n", argv[0]);
@@ -874,6 +1070,7 @@ int main(int argc, char **argv) {
     test_uninstall_nested_tree_and_symlinks();
     test_scenario_7_upgrade_stage1_probe_gate();
     test_scenario_8_read_chunk();
+    test_res_write_detached();
 
     printf("\nSUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

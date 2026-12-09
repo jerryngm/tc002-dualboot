@@ -17,9 +17,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
-	"github.com/awtrix-weather/tc002-tool/internal/releaseimg"
-	"github.com/awtrix-weather/tc002-tool/internal/switcher"
+	"tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/releaseimg"
+	"tc002-tool/internal/switcher"
 )
 
 // USBStager writes verified packages and a provisioning request onto the
@@ -350,11 +350,9 @@ func removeAppleDouble(dir string) {
 
 // specFor refuses out-of-scope selections and picks the artifacts to stage.
 func (s *USBStager) specFor(sel Selection) (*stageSpec, error) {
-	switch {
-	case sel.InternalApp == InternalAppAtomic:
-		return nil, fmt.Errorf("%w: internal Atomicstack staging is not available", ErrNotImplemented)
-	case sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth:
-		return nil, fmt.Errorf("%w: placing nshbox on the stock system is not available", ErrNotImplemented)
+	// Validate refuses these already; staging must never write internal storage.
+	if sel.InternalApp != InternalAppStock || (sel.Toolbox != ToolboxUSB && sel.Toolbox != ToolboxNeither) {
+		return nil, fmt.Errorf("%w: USB setup only writes the USB drive", ErrInvalidSelection)
 	}
 	spec := &stageSpec{}
 	if sel.MCUUpdate {

@@ -8,13 +8,17 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/reboot.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static void json_write_escaped(FILE *out, const char *s) {
@@ -723,103 +727,541 @@ static int parse_nonneg_ll(const char *s, long long *out) {
     return 0;
 }
 
-/* Replace the res partition with a verified SquashFS image. Stock boot only. */
-static int cmd_write_res(const char *mtd_opt, const char *root_prefix, const char *src_path, const char *sha_opt) {
-    if (!src_path || !sha_opt) {
+/* ---- write-res: replace the res partition (mtd3) with a verified SquashFS image ---- */
+
+typedef struct {
+    const char *mtd_opt;
+    const char *root_prefix;
+    const char *src_path;
+    const char *sha_opt;
+    const char *log_opt;     /* --log: absolute path under /data/ (joined with --root) */
+    int detach;              /* --detach */
+    int stop_ui;             /* --stop-stock-ui */
+    int do_reboot;           /* --reboot */
+    int ui_timeout_s;        /* --ui-stop-timeout */
+} write_res_opts_t;
+
+#define RES_UI_TIMEOUT_DEFAULT_S 15
+#define RES_UI_TIMEOUT_MAX_S     120
+
+/* A res image checked and mapped for writing: RES_SIZE bytes, padded with 0xFF. */
+typedef struct {
+    char mtd_path[512];
+    uint8_t *img;
+    char image_sha[65];  /* SHA-256 of the file as given (before padding) */
+    char full_sha[65];   /* SHA-256 of the padded RES_SIZE image: the expected readback */
+} res_job_t;
+
+/*
+ * Checks every input and maps the image. The source file is grown in place to
+ * the partition size with 0xFF (erased NOR) and mapped, so no 8 MiB heap copy
+ * is needed on the clock. Errors go to stderr; returns 0 or 1.
+ */
+static int res_prepare(const write_res_opts_t *o, res_job_t *job) {
+    memset(job, 0, sizeof(*job));
+    job->img = MAP_FAILED;
+    if (!o->src_path || !o->sha_opt) {
         fprintf(stderr, "ERROR: write-res requires --src <path> and --sha256 <hex>\n");
         return 1;
     }
     char want_sha[65];
-    if (!is_valid_sha256_hex(sha_opt, want_sha)) {
+    if (!is_valid_sha256_hex(o->sha_opt, want_sha)) {
         fprintf(stderr, "ERROR: invalid --sha256 value\n");
         return 1;
     }
-    if (refuse_if_softboot(root_prefix, 1) != 0) {
+    if (refuse_if_softboot(o->root_prefix, 1) != 0) {
         return 1;
     }
-    char mtd_path[512];
+    if (o->mtd_opt && o->mtd_opt[0]) {
+        if (snprintf(job->mtd_path, sizeof(job->mtd_path), "%s", o->mtd_opt) >= (int)sizeof(job->mtd_path)) {
+            fprintf(stderr, "ERROR: MTD path too long\n");
+            return 1;
+        }
+    } else if (mtd_resolve_res_path(o->root_prefix, job->mtd_path, sizeof(job->mtd_path)) != 0) {
+        fprintf(stderr, "ERROR: MTD path too long\n");
+        return 1;
+    }
+    char err[512] = {0};
+    if (mtd_res_check(job->mtd_path, err, sizeof(err)) != 0) {
+        fprintf(stderr, "ERROR: %s\n", err);
+        return 1;
+    }
+
+    int fd = open(o->src_path, O_RDWR);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > (uint64_t)RES_SIZE) {
+        fprintf(stderr, "ERROR: %s must be a regular file of at most %u bytes\n", o->src_path, RES_SIZE);
+        if (fd >= 0) close(fd);
+        return 1;
+    }
+    size_t img_len = (size_t)st.st_size;
+    if (sha256_file_hex(o->src_path, job->image_sha) != 0) {
+        fprintf(stderr, "ERROR: failed to hash %s\n", o->src_path);
+        close(fd);
+        return 1;
+    }
+    if (strcmp(job->image_sha, want_sha) != 0) {
+        fprintf(stderr, "ERROR: image SHA-256 mismatch\n  actual:   %s\n  expected: %s\n",
+                job->image_sha, want_sha);
+        close(fd);
+        return 1;
+    }
+    static uint8_t ff[4096];
+    memset(ff, 0xFF, sizeof(ff));
+    for (size_t at = img_len; at < RES_SIZE; ) {
+        size_t n = RES_SIZE - at < sizeof(ff) ? RES_SIZE - at : sizeof(ff);
+        if (pwrite(fd, ff, n, (off_t)at) != (ssize_t)n) {
+            fprintf(stderr, "ERROR: pad %s: %s\n", o->src_path, strerror(errno));
+            close(fd);
+            return 1;
+        }
+        at += n;
+    }
+    job->img = mmap(NULL, RES_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (job->img == MAP_FAILED) {
+        fprintf(stderr, "ERROR: mmap %s: %s\n", o->src_path, strerror(errno));
+        return 1;
+    }
+    /* SquashFS 4 little-endian magic "hsqs". */
+    if (memcmp(job->img, "hsqs", 4) != 0) {
+        fprintf(stderr, "ERROR: image is not a SquashFS filesystem\n");
+        munmap(job->img, RES_SIZE);
+        job->img = MAP_FAILED;
+        return 1;
+    }
+    sha256_hex(job->img, RES_SIZE, job->full_sha);
+    return 0;
+}
+
+/* Outcome of one res write. */
+typedef enum {
+    RES_OUT_OK = 0,
+    RES_OUT_ROLLED_BACK,       /* res unchanged (write failed and was put back, or nothing changed) */
+    RES_OUT_FAILED_UNRESTORED, /* res may be partly written: write the stock backup now */
+} res_outcome_t;
+
+/* Writes job->img to res and checks the whole partition read back from flash. */
+static res_outcome_t res_write_and_verify(const res_job_t *job, char res_sha[65],
+                                          const char **reason, char *err, size_t errlen) {
+    strcpy(res_sha, "unknown");
+    int rc = mtd_write_res(job->mtd_path, job->img, err, errlen);
+    if (rc != MTD_OK) {
+        *reason = "write_failed";
+        return rc == MTD_ERR_FLASH_CORRUPT ? RES_OUT_FAILED_UNRESTORED : RES_OUT_ROLLED_BACK;
+    }
+    if (mtd_res_sha256_hex(job->mtd_path, res_sha) != 0) {
+        strcpy(res_sha, "unknown");
+        snprintf(err, errlen, "readback hash of %s failed", job->mtd_path);
+        *reason = "readback_failed";
+        return RES_OUT_FAILED_UNRESTORED;
+    }
+    if (strcmp(res_sha, job->full_sha) != 0) {
+        snprintf(err, errlen, "res read back as %s, expected %s", res_sha, job->full_sha);
+        *reason = "readback_mismatch";
+        return RES_OUT_FAILED_UNRESTORED;
+    }
+    *reason = "none";
+    return RES_OUT_OK;
+}
+
+/* ---- detached child: logging, helper tools, stopping the stock UI, reboot ---- */
+
+static struct timespec g_dlog_t0;
+
+static void dlog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void dlog(const char *fmt, ...) {
+    char line[768];
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long ms = (long)(now.tv_sec - g_dlog_t0.tv_sec) * 1000L + (now.tv_nsec - g_dlog_t0.tv_nsec) / 1000000L;
+    int n = snprintf(line, sizeof(line), "[+%ld.%03lds] ", ms / 1000, ms % 1000);
+    va_list ap;
+    va_start(ap, fmt);
+    if (n < 0) n = 0;
+    (void)vsnprintf(line + n, sizeof(line) - (size_t)n - 1, fmt, ap);
+    va_end(ap);
+    size_t len = strlen(line);
+    line[len++] = '\n';
+    for (size_t off = 0; off < len; ) {
+        ssize_t w = write(STDOUT_FILENO, line + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    (void)fsync(STDOUT_FILENO);
+}
+
+static void sleep_ms(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
+}
+
+static long elapsed_ms(const struct timespec *t0) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long)(now.tv_sec - t0->tv_sec) * 1000L + (now.tv_nsec - t0->tv_nsec) / 1000000L;
+}
+
+/* Under --root the stock tools are <root>/bin/<name> (tests); on the clock they
+ * are found on PATH, as the ADB shell found them. */
+static int tool_path(const char *root_prefix, const char *name, char *out, size_t cap) {
+    int n = (root_prefix && root_prefix[0])
+        ? snprintf(out, cap, "%s/bin/%s", root_prefix, name)
+        : snprintf(out, cap, "%s", name);
+    return (n < 0 || (size_t)n >= cap) ? -1 : 0;
+}
+
+/*
+ * Runs argv (execvp, so a bare name is looked up on PATH) with stdin from
+ * /dev/null and stderr into the log. Its stdout is captured into out (when
+ * given). The tool is killed after timeout_ms. Returns its exit status,
+ * 127 if it could not be started, or -1 on fork failure / timeout / signal.
+ */
+static int run_tool(char *const argv[], char *out, size_t cap, long timeout_ms) {
+    int p[2] = { -1, -1 };
+    if (out && cap > 0) {
+        out[0] = '\0';
+        if (pipe(p) != 0) return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (p[0] >= 0) { close(p[0]); close(p[1]); }
+        return -1;
+    }
+    if (pid == 0) {
+        if (p[1] >= 0) {
+            dup2(p[1], STDOUT_FILENO);
+            close(p[0]);
+            close(p[1]);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    size_t got = 0;
+    if (p[0] >= 0) {
+        close(p[1]);
+        (void)fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
+    }
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int status = 0, done = 0, timed_out = 0;
+    for (;;) {
+        if (p[0] >= 0) {
+            for (;;) {
+                char tmp[256];
+                ssize_t r = read(p[0], tmp, sizeof(tmp));
+                if (r <= 0) break;
+                size_t cp = (size_t)r;
+                if (got + cp >= cap) cp = cap - got - 1;
+                memcpy(out + got, tmp, cp);
+                got += cp;
+                out[got] = '\0';
+            }
+        }
+        if (done) break;
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) { done = 1; continue; } /* one more drain of the pipe */
+        if (w < 0 && errno != EINTR) { timed_out = 1; break; }
+        if (elapsed_ms(&t0) > timeout_ms) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            timed_out = 1;
+            break;
+        }
+        sleep_ms(20);
+    }
+    if (p[0] >= 0) close(p[0]);
+    if (timed_out) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static void trim_ws(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = '\0';
+    size_t i = 0;
+    while (s[i] == ' ' || s[i] == '\t') i++;
+    if (i) memmove(s, s + i, n - i + 1);
+}
+
+/*
+ * `setprop ctl.stop <svc>`, then poll `getprop init.svc.<svc>` until it reads
+ * "stopped" or the deadline (shared by both services) passes.
+ * Returns 0, or -1 with *reason set.
+ */
+static int stop_service(const char *root_prefix, const char *svc, const struct timespec *t0,
+                        long budget_ms, const char **reason) {
+    char setprop[512], getprop[512], ctl[64], key[64];
+    if (tool_path(root_prefix, "setprop", setprop, sizeof(setprop)) != 0 ||
+        tool_path(root_prefix, "getprop", getprop, sizeof(getprop)) != 0) {
+        *reason = "tool_path";
+        return -1;
+    }
+    snprintf(ctl, sizeof(ctl), "%s", svc);
+    snprintf(key, sizeof(key), "init.svc.%s", svc);
+    char *set_argv[] = { setprop, (char *)"ctl.stop", ctl, NULL };
+    int rc = run_tool(set_argv, NULL, 0, 5000);
+    dlog("setprop ctl.stop %s: exit %d", svc, rc);
+    if (rc != 0) {
+        *reason = "setprop_failed";
+        return -1;
+    }
+    char *get_argv[] = { getprop, key, NULL };
+    char state[128], last[128] = "\x01"; /* sentinel: the first reply, even empty, is logged */
+    for (;;) {
+        rc = run_tool(get_argv, state, sizeof(state), 5000);
+        trim_ws(state);
+        if (rc != 0) snprintf(state, sizeof(state), "getprop-exit-%d", rc);
+        if (strcmp(state, last) != 0) {
+            dlog("%s=%s", key, state[0] ? state : "(empty)");
+            snprintf(last, sizeof(last), "%s", state);
+        }
+        if (strcmp(state, "stopped") == 0) return 0;
+        if (elapsed_ms(t0) > budget_ms) {
+            *reason = "ui_stop_timeout";
+            return -1;
+        }
+        sleep_ms(200);
+    }
+}
+
+/* Returns the descriptor named in ANDROID_PROPERTY_WORKSPACE ("fd,size"), or
+ * -1 when it is absent or malformed. */
+static int property_workspace_fd(void) {
+    const char *ws = getenv("ANDROID_PROPERTY_WORKSPACE");
+    if (!ws || !isdigit((unsigned char)ws[0])) return -1;
+    char *end = NULL;
+    long fd = strtol(ws, &end, 10);
+    if (!end || *end != ',' || fd < 3 || fd > 255) return -1;
+    return (int)fd;
+}
+
+/* Flush everything, then restart the clock: the stock `reboot` first (it goes
+ * through init); if the clock is still running afterwards, reboot(2). Under
+ * --root (tests) only the fake <root>/bin/reboot runs. */
+static void restart_clock(const char *root_prefix) {
+    char path[512];
+    dlog("RES_WRITE_REBOOT");
+    sync();
+    if (tool_path(root_prefix, "reboot", path, sizeof(path)) == 0) {
+        char *argv[] = { path, NULL };
+        int rc = run_tool(argv, NULL, 0, 15000);
+        if (root_prefix && root_prefix[0]) {
+            dlog("reboot (test root): exit %d", rc);
+            return;
+        }
+        dlog("reboot: exit %d; waiting for init to restart the clock", rc);
+        sleep_ms(30000);
+    }
+    if (root_prefix && root_prefix[0]) return;
+    dlog("still running: forcing reboot(2)");
+    sync();
+    if (reboot(RB_AUTOBOOT) != 0) {
+        dlog("ERROR: reboot(2) failed: %s; power-cycle the clock", strerror(errno));
+    }
+}
+
+static const char *res_outcome_str(res_outcome_t o) {
+    switch (o) {
+        case RES_OUT_OK: return "ok";
+        case RES_OUT_ROLLED_BACK: return "rolled_back";
+        default: return "failed_unrestored";
+    }
+}
+
+/* The detached job. Never returns. */
+static void res_detached_job(const write_res_opts_t *o, const res_job_t *job) {
+    dlog("RES_WRITE_START image_sha256=%s expected_res_sha256=%s src=%s mtd=%s",
+         job->image_sha, job->full_sha, o->src_path, job->mtd_path);
+    char err[512] = {0};
+    const char *reason = "none";
+    char res_sha[65] = "unknown";
+    const char *status;
+
+    int stopped = 1;
+    if (o->stop_ui) {
+        /* The watchdog first: with the UI gone, zkdaemon's recovery wipes /data. */
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        long budget = (long)o->ui_timeout_s * 1000L;
+        stopped = stop_service(o->root_prefix, "zkdaemon", &t0, budget, &reason) == 0 &&
+                  stop_service(o->root_prefix, "zkswe", &t0, budget, &reason) == 0;
+        if (stopped) dlog("stock UI and watchdog stopped");
+    }
+    if (!stopped) {
+        dlog("ERROR: the stock UI or its watchdog did not stop (%s); res not written", reason);
+        status = "not_written";
+    } else {
+        dlog("writing res (do not unplug power)");
+        res_outcome_t out = res_write_and_verify(job, res_sha, &reason, err, sizeof(err));
+        if (out != RES_OUT_OK) dlog("ERROR: %s", err);
+        status = res_outcome_str(out);
+    }
+    dlog("RES_WRITE_RESULT %s reason=%s image_sha256=%s res_sha256=%s",
+         status, reason, job->image_sha, res_sha);
+    sync();
+    if (o->do_reboot) restart_clock(o->root_prefix);
+    _exit(strcmp(status, "ok") == 0 ? 0 : 1);
+}
+
+/* --log must be an absolute path under /data/ (persistent, unlike /tmp). */
+static int open_res_log(const write_res_opts_t *o, char *path, size_t cap) {
+    if (!o->log_opt || strncmp(o->log_opt, "/data/", 6) != 0 || strstr(o->log_opt, "..") != NULL ||
+        o->log_opt[strlen(o->log_opt) - 1] == '/') {
+        fprintf(stderr, "ERROR: --log must be a file path under /data/\n");
+        return -1;
+    }
+    if (join_root_path(o->root_prefix, o->log_opt, path, cap) != 0) {
+        fprintf(stderr, "ERROR: --log path too long\n");
+        return -1;
+    }
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir) {
+        *slash = '\0';
+        if (ensure_dir(dir, 0755) != 0) {
+            fprintf(stderr, "ERROR: cannot create %s: %s\n", dir, strerror(errno));
+            return -1;
+        }
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_NOFOLLOW, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "ERROR: open(%s) failed: %s\n", path, strerror(errno));
+        return -1;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
+/*
+ * Validates everything synchronously, then forks a child that leaves the ADB
+ * session (setsid, chdir /, stdio to the log, SIGHUP/SIGPIPE ignored) and runs
+ * the job. RES_WRITE_ACCEPTED is printed only after the child reported that it
+ * is detached, so the host can drop the link from then on.
+ */
+static int res_detach(const write_res_opts_t *o, const res_job_t *job) {
+    char log_path[512];
+    int logfd = open_res_log(o, log_path, sizeof(log_path));
+    if (logfd < 0) return 1;
+
+    int ready[2];
+    if (pipe(ready) != 0) {
+        fprintf(stderr, "ERROR: pipe: %s\n", strerror(errno));
+        close(logfd);
+        return 1;
+    }
+    (void)fcntl(ready[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(ready[1], F_SETFD, FD_CLOEXEC);
+    fflush(stdout);
+    fflush(stderr);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "ERROR: fork: %s\n", strerror(errno));
+        close(logfd);
+        close(ready[0]);
+        close(ready[1]);
+        return 1;
+    }
+    if (pid == 0) {
+        close(ready[0]);
+        if (setsid() < 0) _exit(1);
+        signal(SIGHUP, SIG_IGN);
+        signal(SIGPIPE, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGQUIT, SIG_IGN);
+        if (chdir("/") != 0) _exit(1);
+        int nullfd = open("/dev/null", O_RDWR);
+        if (nullfd < 0 || dup2(nullfd, STDIN_FILENO) < 0 ||
+            dup2(logfd, STDOUT_FILENO) < 0 || dup2(logfd, STDERR_FILENO) < 0) {
+            _exit(1);
+        }
+        /* Nothing of the ADB session stays open, except the property
+         * workspace: stock getprop maps the fd named in
+         * ANDROID_PROPERTY_WORKSPACE ("fd,size") and prints nothing without it. */
+        int prop_fd = property_workspace_fd();
+        for (int fd = 3; fd < 256; fd++) {
+            if (fd != ready[1] && fd != prop_fd) close(fd);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &g_dlog_t0);
+        dlog("detached pid=%d", (int)getpid());
+        if (write(ready[1], "R", 1) != 1) _exit(1);
+        close(ready[1]);
+        res_detached_job(o, job);
+    }
+
+    close(logfd);
+    close(ready[1]);
+    char c = 0;
+    ssize_t r;
+    while ((r = read(ready[0], &c, 1)) < 0 && errno == EINTR) {
+    }
+    close(ready[0]);
+    if (r != 1 || c != 'R') {
+        fprintf(stderr, "ERROR: the detached writer did not start; nothing was written\n");
+        return 1;
+    }
+    printf("RES_WRITE_ACCEPTED pid=%d log=%s image_sha256=%s\n", (int)pid, o->log_opt, job->image_sha);
+    fflush(stdout);
+    return 0;
+}
+
+/* Replace the res partition with a verified SquashFS image. Stock boot only. */
+static int cmd_write_res(const write_res_opts_t *o) {
+    if ((o->stop_ui || o->do_reboot || o->log_opt) && !o->detach) {
+        /* Stopping the stock UI drops Wi-Fi: only a detached writer survives that. */
+        fprintf(stderr, "ERROR: --stop-stock-ui, --reboot and --log require --detach\n");
+        return 1;
+    }
+    if (o->detach && !o->log_opt) {
+        fprintf(stderr, "ERROR: --detach requires --log </data/...>\n");
+        return 1;
+    }
+    if (o->stop_ui && !o->do_reboot) {
+        fprintf(stderr, "ERROR: --stop-stock-ui requires --reboot (only a restart brings the stock UI and Wi-Fi back)\n");
+        return 1;
+    }
+    res_job_t job;
+    if (res_prepare(o, &job) != 0) return 1;
+    if (o->detach) {
+        return res_detach(o, &job);
+    }
+
+    char err[512] = {0}, res_sha[65];
+    const char *reason = "none";
+    res_outcome_t out = res_write_and_verify(&job, res_sha, &reason, err, sizeof(err));
+    munmap(job.img, RES_SIZE);
+    if (out != RES_OUT_OK) {
+        fprintf(stderr, "ERROR: %s\n", err);
+        return out == RES_OUT_FAILED_UNRESTORED ? 2 : 1;
+    }
+    printf("RES_WRITE_OK image_sha256=%s res_sha256=%s\n", job.image_sha, res_sha);
+    return 0;
+}
+
+/* SHA-256 of the whole res partition read from flash. */
+static int cmd_res_digest(const char *mtd_opt, const char *root_prefix) {
+    char mtd_path[512], err[512] = {0}, sha[65];
     if (mtd_opt && mtd_opt[0]) {
         if (snprintf(mtd_path, sizeof(mtd_path), "%s", mtd_opt) >= (int)sizeof(mtd_path)) return 1;
     } else if (mtd_resolve_res_path(root_prefix, mtd_path, sizeof(mtd_path)) != 0) {
         fprintf(stderr, "ERROR: MTD path too long\n");
         return 1;
     }
-    /* The image is grown in place to the partition size with 0xFF (erased NOR) and
-       mapped, so no 8 MiB heap copy is needed on the clock. */
-    int fd = open(src_path, O_RDWR);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        (uint64_t)st.st_size > (uint64_t)RES_SIZE) {
-        fprintf(stderr, "ERROR: %s must be a regular file of at most %u bytes\n", src_path, RES_SIZE);
-        if (fd >= 0) close(fd);
-        return 1;
-    }
-    size_t img_len = (size_t)st.st_size;
-    uint8_t *img = mmap(NULL, RES_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (img_len < RES_SIZE) {
-        if (img != MAP_FAILED) munmap(img, RES_SIZE);
-        img = MAP_FAILED;
-    }
-    char got_sha[65];
-    if (img == MAP_FAILED) {
-        /* Hash the original bytes, then pad the file and map it. */
-        if (sha256_file_hex(src_path, got_sha) != 0) {
-            fprintf(stderr, "ERROR: failed to hash %s\n", src_path);
-            close(fd);
-            return 1;
-        }
-        if (strcmp(got_sha, want_sha) != 0) goto sha_mismatch;
-        static uint8_t ff[4096];
-        memset(ff, 0xFF, sizeof(ff));
-        for (size_t at = img_len; at < RES_SIZE; ) {
-            size_t n = RES_SIZE - at < sizeof(ff) ? RES_SIZE - at : sizeof(ff);
-            if (pwrite(fd, ff, n, (off_t)at) != (ssize_t)n) {
-                fprintf(stderr, "ERROR: pad %s: %s\n", src_path, strerror(errno));
-                close(fd);
-                return 1;
-            }
-            at += n;
-        }
-        img = mmap(NULL, RES_SIZE, PROT_READ, MAP_SHARED, fd, 0);
-        if (img == MAP_FAILED) {
-            fprintf(stderr, "ERROR: mmap %s: %s\n", src_path, strerror(errno));
-            close(fd);
-            return 1;
-        }
-    } else {
-        sha256_hex(img, img_len, got_sha);
-        if (strcmp(got_sha, want_sha) != 0) {
-            munmap(img, RES_SIZE);
-            goto sha_mismatch;
-        }
-    }
-    close(fd);
-    /* SquashFS 4 little-endian magic "hsqs". */
-    if (memcmp(img, "hsqs", 4) != 0) {
-        fprintf(stderr, "ERROR: image is not a SquashFS filesystem\n");
-        munmap(img, RES_SIZE);
-        return 1;
-    }
-    char err[512] = {0};
-    int rc = mtd_write_res(mtd_path, img, err, sizeof(err));
-    munmap(img, RES_SIZE);
-    if (rc != MTD_OK) {
+    if (mtd_res_check(mtd_path, err, sizeof(err)) != 0) {
         fprintf(stderr, "ERROR: %s\n", err);
-        return rc == MTD_ERR_FLASH_CORRUPT ? 2 : 1;
+        return 1;
     }
-    /* Final check: the whole partition, read back from flash. */
-    char res_sha[65];
-    if (mtd_res_sha256_hex(mtd_path, res_sha) != 0) {
-        fprintf(stderr, "ERROR: readback hash of %s failed\n", mtd_path);
-        return 2;
+    if (mtd_res_sha256_hex(mtd_path, sha) != 0) {
+        fprintf(stderr, "ERROR: read %s failed\n", mtd_path);
+        return 1;
     }
-    printf("RES_WRITE_OK image_sha256=%s res_sha256=%s\n", got_sha, res_sha);
+    printf("RES_SHA256 %s\n", sha);
     return 0;
-
-sha_mismatch:
-    if (fd >= 0) close(fd);
-    fprintf(stderr, "ERROR: image SHA-256 mismatch\n  actual:   %s\n  expected: %s\n", got_sha, want_sha);
-    return 1;
 }
 
 static int cmd_read_chunk(const char *src_path, const char *offset_opt,
@@ -910,6 +1352,8 @@ static void usage(const char *prog) {
         "  %s install [--unlock-ram] --i-accept-uboot-erase-window\n"
         "  %s upgrade-stage1 --src <path> --sha256 <hex>\n"
         "  %s write-res --src <path> --sha256 <hex>   (res, mtd3; --mtd0 overrides the target)\n"
+        "      [--detach --log </data/...> [--reboot] [--stop-stock-ui [--ui-stop-timeout <s>]]]\n"
+        "  %s res-digest\n"
         "  %s ram-unlock (--enable | --disable) --i-accept-uboot-erase-window\n"
         "  %s uninstall --backup <path> --i-accept-uboot-erase-window\n"
         "  %s restore-block4 --backup <path> --i-accept-uboot-erase-window\n"
@@ -918,7 +1362,7 @@ static void usage(const char *prog) {
         "\nGlobal/test options (before or after subcommand):\n"
         "  --mtd0 <path>    Override MTD0 device/file (default: /dev/mtd/mtd0, fallback /dev/mtd0)\n"
         "  --root <prefix>  Prefix for /proc/cmdline, /data/tc002, /dev/mem, /dev/mtd*\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -938,6 +1382,8 @@ int main(int argc, char **argv) {
     int enable_ram = 0;
     int disable_ram = 0;
     int accepted_erase = 0;
+    write_res_opts_t wr = { .ui_timeout_s = RES_UI_TIMEOUT_DEFAULT_S };
+    int ui_timeout_set = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -977,6 +1423,24 @@ int main(int argc, char **argv) {
         } else if (strcmp(arg, "--out") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "ERROR: --out requires a value\n"); return 1; }
             out_opt = argv[++i];
+        } else if (strcmp(arg, "--detach") == 0) {
+            wr.detach = 1;
+        } else if (strcmp(arg, "--stop-stock-ui") == 0) {
+            wr.stop_ui = 1;
+        } else if (strcmp(arg, "--reboot") == 0) {
+            wr.do_reboot = 1;
+        } else if (strcmp(arg, "--log") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "ERROR: --log requires a value\n"); return 1; }
+            wr.log_opt = argv[++i];
+        } else if (strcmp(arg, "--ui-stop-timeout") == 0) {
+            long long v = 0;
+            if (i + 1 >= argc || parse_nonneg_ll(argv[i + 1], &v) != 0 || v < 1 || v > RES_UI_TIMEOUT_MAX_S) {
+                fprintf(stderr, "ERROR: --ui-stop-timeout requires 1..%d seconds\n", RES_UI_TIMEOUT_MAX_S);
+                return 1;
+            }
+            i++;
+            wr.ui_timeout_s = (int)v;
+            ui_timeout_set = 1;
         } else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
             usage(argv[0]);
             return 0;
@@ -993,6 +1457,16 @@ int main(int argc, char **argv) {
 
     if (!subcmd) {
         usage(argv[0]);
+        return 1;
+    }
+
+    int res_flags = wr.detach || wr.stop_ui || wr.do_reboot || wr.log_opt || ui_timeout_set;
+    if (res_flags && strcmp(subcmd, "write-res") != 0) {
+        fprintf(stderr, "ERROR: --detach/--log/--reboot/--stop-stock-ui/--ui-stop-timeout are write-res options\n");
+        return 1;
+    }
+    if (ui_timeout_set && !wr.stop_ui) {
+        fprintf(stderr, "ERROR: --ui-stop-timeout requires --stop-stock-ui\n");
         return 1;
     }
 
@@ -1040,7 +1514,20 @@ int main(int argc, char **argv) {
             fprintf(stderr, "ERROR: invalid flag for write-res\n");
             return 1;
         }
-        return cmd_write_res(mtd0_opt, root_prefix, src_opt, sha_opt);
+        wr.mtd_opt = mtd0_opt;
+        wr.root_prefix = root_prefix;
+        wr.src_path = src_opt;
+        wr.sha_opt = sha_opt;
+        return cmd_write_res(&wr);
+    }
+
+    if (strcmp(subcmd, "res-digest") == 0) {
+        if (json_mode || unlock_ram || keep_ram || enable_ram || disable_ram || accepted_erase ||
+            src_opt || sha_opt || backup_opt || offset_opt || len_opt || out_opt) {
+            fprintf(stderr, "ERROR: invalid flag for res-digest\n");
+            return 1;
+        }
+        return cmd_res_digest(mtd0_opt, root_prefix);
     }
 
     if (strcmp(subcmd, "ram-unlock") == 0) {

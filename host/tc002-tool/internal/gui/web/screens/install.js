@@ -323,10 +323,12 @@ function done(ui) {
   card.append(foot);
   const next = element('a', 'Next: prepare the USB drive', 'btn primary');
   next.href = '#writer';
+  const software = element('a', 'Next: add software to the clock', 'btn ghost');
+  software.href = '#clock-software';
   const actions = element('div', null, 'actions');
-  actions.append(next);
+  actions.append(next, software);
   return [callout('tip', 'DONE', 'Dual-boot is installed. The clock now starts stock firmware unless a prepared USB drive is plugged in.'), card, logView(),
-    section('WHAT HAPPENS NEXT', element('p', 'Write the TC002 USB image to a drive, then choose the apps it starts.', 'prose'), actions)];
+    section('WHAT HAPPENS NEXT', element('p', 'Write the TC002 USB image to a drive, then choose the apps it starts. Optional software for the clock’s own storage, such as the command-line tools, is in Software on the clock.', 'prose'), actions)];
 }
 
 function failed(ui) {

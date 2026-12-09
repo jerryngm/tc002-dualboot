@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/squashfs"
+	"tc002-tool/internal/squashfs"
 )
 
 // ManifestName is the image's root manifest. It is part of the archive and of

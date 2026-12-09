@@ -1,4 +1,4 @@
-module github.com/awtrix-weather/tc002-tool
+module tc002-tool
 
 go 1.27.4
 

@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/backup"
+	"tc002-tool/internal/backup"
 )
 
 //go:embed web

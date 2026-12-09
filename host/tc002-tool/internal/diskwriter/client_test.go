@@ -10,7 +10,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage"
+	"tc002-tool/internal/usbimage"
 )
 
 func addr(b []byte) uintptr { return uintptr(unsafe.Pointer(&b[0])) }

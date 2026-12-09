@@ -6,10 +6,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/installertest"
+	"tc002-tool/internal/installer/installertest"
 )
 
 func resFixture(t *testing.T, name string) []byte {
@@ -56,36 +58,131 @@ func TestResDigestMatchesPaddedImage(t *testing.T) {
 func resInstaller(mock *installertest.MockTransport, confirm ConfirmCallback) *Installer {
 	mock.ProcMTD = "dev:    size   erasesize  name\nmtd3: 00800000 00010000 \"res\"\n"
 	return New(Config{Addr: "192.168.1.50", LoadAssets: installertest.FakeAssets, Confirm: confirm,
-		Dial: func(context.Context, string) (Transport, error) { return mock, nil }})
+		RebootWait: time.Millisecond, ReconnectPoll: time.Millisecond, ResWriteTimeout: 2 * time.Second,
+		Dial: func(context.Context, string) (Transport, error) {
+			if err := mock.Dial(); err != nil {
+				return nil, err
+			}
+			return mock, nil
+		}})
 }
 
-func TestWriteResHappyPathStopsWatchdogFirst(t *testing.T) {
+// launchCmd returns the detached write-res command the engine sent.
+func launchCmd(t *testing.T, mock *installertest.MockTransport) string {
+	t.Helper()
+	for _, c := range mock.Commands {
+		if strings.Contains(c, " write-res ") {
+			return c
+		}
+	}
+	t.Fatalf("no write-res command in %v", mock.Commands)
+	return ""
+}
+
+func TestWriteResDetachedSuccess(t *testing.T) {
 	mock := installertest.NewMockTransport()
+	mock.ResEarlyDials = 1 // Wi-Fi survives for a moment: same boot, writer busy
+	mock.ResDropDials = 3  // then the clock is unreachable while it restarts
 	img := padded(resFixture(t, "atomic"))
-	res, err := resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true, Reboot: true})
+	var steps []string
+	inst := resInstaller(mock, nil)
+	inst.cfg.OnProgress = func(e ProgressEvent) { steps = append(steps, e.Step+":"+string(e.Level)) }
+	res, err := inst.WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Kind != ResAtomicstack || res.ResSHA256 != ResDigest(img) {
 		t.Fatalf("result %+v", res)
 	}
-	stop, write := -1, -1
+	cmd := launchCmd(t, mock)
+	for _, flag := range []string{" --detach ", " --log " + remoteResLogPath, " --stop-stock-ui ", " --reboot", " --sha256 "} {
+		if !strings.Contains(cmd, flag) {
+			t.Fatalf("launch %q lacks %q", cmd, flag)
+		}
+	}
+	for _, c := range mock.Commands {
+		for _, tool := range []string{"sleep", "setprop", "grep", "head", "tail"} {
+			if strings.Contains(c, tool+" ") {
+				t.Fatalf("stock shell lacks %s: %q", tool, c)
+			}
+		}
+	}
+	if !mock.Rebooted || mock.Dials < 6 {
+		t.Fatalf("rebooted=%v dials=%d", mock.Rebooted, mock.Dials)
+	}
+	// The digest comes from a fresh tc002-dualboot after the restart, and the log is removed.
+	digest, restaged := -1, -1
 	for i, c := range mock.Commands {
-		if strings.HasPrefix(c, "setprop ctl.stop zkdaemon; setprop ctl.stop zkswe") {
-			stop = i
-		}
-		if strings.Contains(c, " write-res ") {
-			write = i
+		if c == installertest.DualbootPath+" res-digest" {
+			digest = i
 		}
 	}
-	if stop < 0 || write < stop {
-		t.Fatalf("the watchdog and UI must stop before the write: %v", mock.Commands)
+	for i := range mock.PushedPaths {
+		if mock.PushedPaths[i] == installertest.DualbootPath {
+			restaged = i
+		}
 	}
-	if len(mock.Pushed[remoteResPath]) != 0 && !mock.Rebooted {
-		t.Fatal("staged image not removed")
+	if digest < 0 || restaged < 1 || mock.Pushed[installertest.ResLogPath] != nil {
+		t.Fatalf("digest=%d restaged=%d log=%q", digest, restaged, mock.Pushed[installertest.ResLogPath])
 	}
-	if !mock.Rebooted {
-		t.Fatal("no reboot")
+	if !slices.Contains(steps, "res:warning") || !slices.Contains(steps, "res-wait:warning") || !slices.Contains(steps, "res-verify:info") {
+		t.Fatalf("phases %v", steps)
+	}
+}
+
+func TestWriteResDetachedFailures(t *testing.T) {
+	img := padded(resFixture(t, "stock"))
+	for name, tc := range map[string]struct {
+		setup func(*installertest.MockTransport)
+		check func(error) bool
+	}{
+		"rolled back": {func(m *installertest.MockTransport) { m.ResResult = "rolled_back" }, func(err error) bool {
+			return strings.Contains(err.Error(), "res unchanged") && !errors.Is(err, ErrResRestoreNeeded)
+		}},
+		"failed unrestored": {func(m *installertest.MockTransport) { m.ResResult = "failed_unrestored" }, func(err error) bool {
+			return errors.Is(err, ErrResRestoreNeeded) && strings.Contains(err.Error(), "run restore now")
+		}},
+		"ui stop timeout": {func(m *installertest.MockTransport) { m.ResResult = "not_written" }, func(err error) bool {
+			return strings.Contains(err.Error(), "ui_stop_timeout") && strings.Contains(err.Error(), "res unchanged")
+		}},
+		"restart without result": {func(m *installertest.MockTransport) { m.ResResult = "none" }, func(err error) bool {
+			return errors.Is(err, ErrResOutcomeUnknown)
+		}},
+		"reconnect timeout": {func(m *installertest.MockTransport) { m.ResNeverBack = true }, func(err error) bool {
+			return errors.Is(err, ErrResOutcomeUnknown) && strings.Contains(err.Error(), "did not come back")
+		}},
+		"digest mismatch": {func(m *installertest.MockTransport) { m.ResDigestOut = strings.Repeat("ab", 32) }, func(err error) bool {
+			return errors.Is(err, ErrResRestoreNeeded)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mock := installertest.NewMockTransport()
+			mock.ResDropDials = 2
+			tc.setup(mock)
+			_, err := resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true})
+			if err == nil || !tc.check(err) {
+				t.Fatalf("error %v", err)
+			}
+			if !mock.ResLaunched {
+				t.Fatal("writer not launched")
+			}
+		})
+	}
+}
+
+func TestWriteResCancelWhileWaiting(t *testing.T) {
+	mock := installertest.NewMockTransport()
+	mock.ResNeverBack = true
+	ctx, cancel := context.WithCancel(context.Background())
+	inst := resInstaller(mock, nil)
+	inst.cfg.OnProgress = func(e ProgressEvent) {
+		if e.Step == "res-wait" {
+			cancel()
+		}
+	}
+	_, err := inst.WriteRes(ctx, WriteResOptions{Image: padded(resFixture(t, "stock")), Accept: true})
+	if !errors.Is(err, ErrResOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("error %v", err)
 	}
 }
 
@@ -116,30 +213,28 @@ func TestWriteResRefusals(t *testing.T) {
 		t.Fatalf("layout: %v", err)
 	}
 
-	// A failed write reports res unchanged and restarts the clock cleanly.
+	// The writer refuses synchronously: nothing ran, no restart, image removed.
 	mock = installertest.NewMockTransport()
-	mock.ResWriteFails = true
-	_, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true, Reboot: false})
-	if err == nil || !strings.Contains(err.Error(), "unchanged") || !mock.Rebooted {
-		t.Fatalf("failed write: %v rebooted=%v", err, mock.Rebooted)
-	}
-
-	// Services that do not stop: nothing is written, the clock restarts.
-	mock = installertest.NewMockTransport()
-	mock.ServicesKeepRunning = true
+	mock.ResRefuse = true
 	_, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: img, Accept: true})
-	for _, c := range mock.Commands {
-		if strings.Contains(c, " write-res ") {
-			t.Fatal("wrote while the stock UI was still running")
-		}
-	}
-	if err == nil || !mock.Rebooted {
-		t.Fatalf("services running: %v rebooted=%v", err, mock.Rebooted)
+	if err == nil || !strings.Contains(err.Error(), "nothing was written") || mock.Rebooted || mock.Pushed[remoteResPath] != nil {
+		t.Fatalf("refused: %v rebooted=%v", err, mock.Rebooted)
 	}
 
 	// A foreign image never reaches the device.
 	mock = installertest.NewMockTransport()
 	if _, err = resInstaller(mock, nil).WriteRes(context.Background(), WriteResOptions{Image: resFixture(t, "other"), Accept: true}); !errors.Is(err, ErrResImage) || len(mock.Commands) != 0 {
 		t.Fatalf("foreign: %v", err)
+	}
+}
+
+func TestParseResLog(t *testing.T) {
+	log := "[+0.0s] detached\n[+1.0s] ERROR: boom\n[+1.1s] RES_WRITE_RESULT rolled_back reason=write_failed image_sha256=a res_sha256=unknown\n[+1.2s] RES_WRITE_REBOOT\n"
+	st, f, errs := parseResLog(log)
+	if st != "rolled_back" || f["reason"] != "write_failed" || f["res_sha256"] != "unknown" || len(errs) != 1 || errs[0] != "boom" {
+		t.Fatalf("%q %v %v", st, f, errs)
+	}
+	if st, _, _ := parseResLog("[+0.0s] detached\n"); st != "" {
+		t.Fatalf("no result line parsed as %q", st)
 	}
 }

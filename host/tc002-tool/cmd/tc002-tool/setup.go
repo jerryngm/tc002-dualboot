@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
-	"github.com/awtrix-weather/tc002-tool/internal/runlog"
-	"github.com/awtrix-weather/tc002-tool/internal/setupflow"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/runlog"
+	"tc002-tool/internal/setupflow"
 	"golang.org/x/term"
 )
 
@@ -60,12 +60,12 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	usbApp := fs.String("usb-app", "", "Compatibility alias: awtrix|atomicstack installs and starts that app; stock keeps the drive's apps")
 	atomicTZ := fs.String("atomicstack-timezone", "", "Atomicstack time zone, an IANA name or POSIX TZ rule (default: this computer's zone)")
 	atomicNTP := fs.String("atomicstack-ntp", "", "Atomicstack NTP server IPv4 address (default "+installer.DefaultAtomicstackNTP+")")
-	internalApp := fs.String("internal-app", string(def.InternalApp), "Internal panel app: stock|atomicstack")
-	toolbox := fs.String("toolbox", string(def.Toolbox), "nshbox placement: usb|stock|both|neither")
+	internalApp := fs.String("internal-app", string(def.InternalApp), "Internal panel app: stock (unchanged). USB setup never writes internal storage; use `tc002-tool internal install` for Atomicstack")
+	toolbox := fs.String("toolbox", string(def.Toolbox), "nshbox on the USB drive: usb|neither (for the clock's internal storage use `tc002-tool toolbox install`)")
 	mcu := fs.Bool("mcu-update", false, "Approve the permanent AWTRIX microphone chip update for one stock clock (needs --mcu-clock and --usb-volume)")
 	mcuClock := fs.String("mcu-clock", "", "The clock id the MCU update is approved for, as the setup preview shows it (from the drive's tc002boot/mcu.status)")
 	rootfs := fs.String("rootfs", installer.RootfsKeep, "USB root filesystem mode: keep|clean|persistent")
-	experimental := fs.Bool("experimental", false, "Allow gated internal Atomicstack choices")
+	experimental := fs.Bool("experimental", false, "Allow experimental choices (--awtrix-web-update on)")
 	wifiSSID := fs.String("wifi-ssid", "", "Pre-enter the clock's Wi-Fi network name for the selected USB apps; the password is read without echo")
 	wifiReplace := fs.Bool("wifi-replace", false, "Replace a Wi-Fi network the clock already has (default keeps it)")
 	wifiPwFile := fs.String("wifi-password-file", "", "Read the Wi-Fi password from the first line of this file (unattended use)")
@@ -83,6 +83,10 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 	if fs.NArg() != 0 {
 		fmt.Fprintf(stderr, "error: unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	if msg := internalStorageFlag(*toolbox, *internalApp); msg != "" {
+		fmt.Fprintln(stderr, "error: "+msg)
 		return 2
 	}
 
@@ -209,6 +213,21 @@ func setupCmd(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		offerSaveDebugLog(rec, read, stderr)
 	}
 	return rc
+}
+
+// internalStorageFlag explains, before anything else runs, why a selection
+// that writes the clock's internal storage is not a USB setup choice.
+func internalStorageFlag(toolbox, internalApp string) string {
+	switch installer.ToolboxTarget(toolbox) {
+	case installer.ToolboxStock:
+		return "--toolbox stock: USB setup only writes the USB drive. Install nshbox on the clock's internal storage over Wi-Fi with `tc002-tool toolbox install --host <ip>` (or Software on the clock in TC002 Setup)."
+	case installer.ToolboxBoth:
+		return "--toolbox both: USB setup only writes the USB drive. Use --toolbox usb here, then `tc002-tool toolbox install --host <ip>` for the clock's internal storage (or Software on the clock in TC002 Setup)."
+	}
+	if installer.InternalAppChoice(internalApp) == installer.InternalAppAtomic {
+		return "--internal-app atomicstack: USB setup does not change the clock's internal app. Install internal Atomicstack over Wi-Fi with `tc002-tool internal install --host <ip> --build --experimental` (or Software on the clock in TC002 Setup)."
+	}
+	return ""
 }
 
 type setupFlow struct {

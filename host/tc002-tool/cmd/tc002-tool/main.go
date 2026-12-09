@@ -7,13 +7,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/awtrix-weather/tc002-tool/internal/switcher"
+	"tc002-tool/internal/switcher"
 	"golang.org/x/term"
 	"io"
 	"os"
 	"strings"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
+	"tc002-tool/internal/installer"
 )
 
 func main() {
@@ -39,7 +39,8 @@ Commands:
   ramlog-dump     Dump persistent kernel ramlog from Factory Mode
   rootfs          Recover the USB persistent root filesystem: reset it, boot once without it, or resume it after a hold (TC002BOOT only)
   setup           Choose USB apps, toolbox, Wi-Fi and SSH key; stage them on TC002BOOT (no device access)
-  internal        Experimental: install Atomicstack on internal storage, or restore the stock res (stock mode, ADB)
+  toolbox         Install, remove or check the nshbox tools on the clock's internal storage (stock mode, ADB)
+  internal        Experimental: build and install Atomicstack on internal storage, or restore the stock res (stock mode, ADB)
 
 Common flags (the IP may also be given as a positional argument):
   --host <ip[:port]>   Device address (all commands except switcher-password)
@@ -56,14 +57,17 @@ Per-command flags:
   restore-block4  --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes
   setup           --dry-run, --usb-apps awtrix,atomicstack|none, --usb-default keep|stock|awtrix|atomicstack,
                   --usb-app stock|awtrix|atomicstack (alias), --atomicstack-timezone <zone>,
-                  --atomicstack-ntp <ipv4>, --internal-app stock|atomicstack,
-                  --toolbox usb|stock|both|neither, --mcu-update --mcu-clock ID, --experimental, --json,
+                  --atomicstack-ntp <ipv4>, --toolbox usb|neither,
+                  --mcu-update --mcu-clock ID, --experimental, --json,
                   --usb-volume <TC002BOOT root>, --ssh-key <public key file>, --ssh-generate-drive-key,
                   --awtrix-version vX.Y.Z, --awtrix-web-update on|off (on needs --experimental),
                   --rootfs keep|clean|persistent
   rootfs          reset | safe-boot | resume --usb-volume <TC002BOOT root> [--dry-run]
-  internal        install --image <res-atomicstack.bin> --stock-backup <mtd3-res.bin> --experimental,
-                  restore --stock-backup <mtd3-res.bin>; both: --no-reboot, --yes
+  toolbox         install | remove | status, --yes (install, remove), --json
+  internal        build --out <file> [--backup <dir> | --stock-backup <mtd3-res.bin> | --host] [--runtime <tar.gz>],
+                  install --build [--backup <dir>] [--runtime <tar.gz>] [--no-mount-check] --experimental,
+                  install --image <res.bin> --stock-backup <mtd3-res.bin> --experimental,
+                  restore --stock-backup <mtd3-res.bin>; install/restore: --yes (the clock always restarts)
 
 Wi-Fi ADB (:5555) Note:
   Stock factory firmware exposes Wi-Fi ADB on TCP :5555.
@@ -378,6 +382,9 @@ func run(args []string) int {
 
 	case "internal":
 		return runInternal(ctx, rest)
+
+	case "toolbox":
+		return runToolboxCmd(ctx, rest)
 
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown command %q\n\n", cmd)

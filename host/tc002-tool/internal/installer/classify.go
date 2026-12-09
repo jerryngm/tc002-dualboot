@@ -5,8 +5,8 @@ import (
 	"errors"
 	"net"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
-	"github.com/awtrix-weather/tc002-tool/internal/runlog"
+	"tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/runlog"
 )
 
 // classifyError maps installer and package errors to typed debug-log reasons

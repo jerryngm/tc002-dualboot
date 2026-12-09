@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/assets"
-	"github.com/awtrix-weather/tc002-tool/internal/backup"
-	"github.com/awtrix-weather/tc002-tool/internal/installer/installertest"
+	"tc002-tool/internal/assets"
+	"tc002-tool/internal/backup"
+	"tc002-tool/internal/installer/installertest"
 )
 
 // The shared mock must keep the installer's status and plan shapes.

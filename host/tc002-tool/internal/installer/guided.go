@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/installer/packages"
 )
 
 // USBAppChoice identifies an application that can run on the panel when the
@@ -41,23 +41,33 @@ const (
 // literal address works before DNS is configured.
 const DefaultAtomicstackNTP = "162.159.200.123"
 
-// InternalAppChoice identifies the application that runs when the USB drive is absent.
+// InternalAppChoice identifies the application that runs when the USB drive
+// is absent. USB setup never changes it: internal Atomicstack is installed
+// over Wi-Fi with Installer.WriteRes (`tc002-tool internal install`).
 type InternalAppChoice string
 
 const (
-	InternalAppStock  InternalAppChoice = "stock"       // existing Ulanzi UI
-	InternalAppAtomic InternalAppChoice = "atomicstack" // Atomicstack (experimental)
+	InternalAppStock InternalAppChoice = "stock" // unchanged internal app
+	// InternalAppAtomic is refused by Validate; it is named only so older
+	// selections can be recognised and mapped.
+	InternalAppAtomic InternalAppChoice = "atomicstack"
 )
 
-// ToolboxTarget identifies where nshbox is placed.
+// ToolboxTarget identifies where USB setup places nshbox.
 type ToolboxTarget string
 
 const (
 	ToolboxUSB     ToolboxTarget = "usb"
-	ToolboxStock   ToolboxTarget = "stock"
-	ToolboxBoth    ToolboxTarget = "both"
 	ToolboxNeither ToolboxTarget = "neither"
+	// ToolboxStock and ToolboxBoth (internal /data) are refused by Validate;
+	// nshbox is installed there over Wi-Fi with Installer.InstallToolbox.
+	ToolboxStock ToolboxTarget = "stock"
+	ToolboxBoth  ToolboxTarget = "both"
 )
+
+// ClockSoftwareHint points to where software on the clock's internal storage
+// is installed instead of USB setup.
+const ClockSoftwareHint = "Use Software on the clock in TC002 Setup (or `tc002-tool toolbox install` and `tc002-tool internal install`)"
 
 // Selection is the single choice model shared by guided prompts, explicit
 // unattended flags and dry-run output. The zero value keeps current behavior:
@@ -253,17 +263,18 @@ func (s Selection) validate() error {
 		return fmt.Errorf("unknown default USB app %q (keep|stock|awtrix|atomicstack)", s.USBDefault)
 	}
 	switch s.InternalApp {
-	case InternalAppStock, InternalAppAtomic:
+	case InternalAppStock:
+	case InternalAppAtomic:
+		return fmt.Errorf("USB setup does not change the clock's internal app; install internal Atomicstack over Wi-Fi: %s", ClockSoftwareHint)
 	default:
-		return fmt.Errorf("unknown internal app %q (stock|atomicstack)", s.InternalApp)
+		return fmt.Errorf("unknown internal app %q (stock)", s.InternalApp)
 	}
 	switch s.Toolbox {
-	case ToolboxUSB, ToolboxStock, ToolboxBoth, ToolboxNeither:
+	case ToolboxUSB, ToolboxNeither:
+	case ToolboxStock, ToolboxBoth:
+		return fmt.Errorf("USB setup only puts nshbox on the USB drive (usb|neither); install it on the clock's internal storage over Wi-Fi: %s", ClockSoftwareHint)
 	default:
-		return fmt.Errorf("unknown toolbox target %q (usb|stock|both|neither)", s.Toolbox)
-	}
-	if s.InternalApp == InternalAppAtomic && !s.Experimental {
-		return fmt.Errorf("internal Atomicstack is gated until its hardware matrix passes; pass --experimental to preview it")
+		return fmt.Errorf("unknown toolbox target %q (usb|neither)", s.Toolbox)
 	}
 	if s.MCUUpdate && !s.HasUSBApp(USBAppAwtrix) && !s.hasInstalledUSBApp(USBAppAwtrix) {
 		return fmt.Errorf("the microphone MCU update applies only to USB AWTRIX (install it or use a drive that has it)")
@@ -370,11 +381,9 @@ const (
 	usbAtomicWifiPath = "TC002DATA:/misc/wifi/wpa_supplicant.conf"
 	usbAtomicConfig   = "TC002DATA:/tc002/apps/atomicstack-state/config/config.json"
 	usbToolboxPath    = "TC002DATA:/tc002/tools/bin/nshbox (mounted as /data/tc002/tools/bin/nshbox)"
-	stockToolboxPath  = "internal /data/bin/nshbox (JFFS2 data partition)"
 	usbSSHKeyPath     = "TC002DATA:/tc002/ssh/authorized_keys"
 	usbRootfsPath     = "TC002DATA:/tc002/rootfs/"
 	usbWebUpdatePath  = "TC002DATA:/tc002/apps/awtrix-web-update"
-	internalResPath   = "internal mtd3 res"
 	// SwitcherURL is where the USB boot switcher offers the installed apps.
 	SwitcherURL = "http://<clock-ip>:8088"
 )
@@ -502,39 +511,17 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 	}
 	p.USBBoot = usbBootText(sel, tags)
 
-	switch sel.InternalApp {
-	case InternalAppStock:
-		p.UnpluggedBoot = "Ulanzi UI from internal storage (unchanged)"
-	case InternalAppAtomic:
-		art := packages.PinnedArtifact(packages.AtomicstackPinned)
-		if !hasPackage(p.Packages, art) {
-			var err error
-			if art, err = r.Pinned(ctx, packages.AtomicstackPinned); err != nil {
-				return nil, fmt.Errorf("resolve Atomicstack: %w", err)
-			}
-			add(art)
-		}
-		p.Destinations = append(p.Destinations, Destination{Target: "internal", Path: internalResPath, What: "Atomicstack res image built from this clock's res backup",
-			Note: "returning to Ulanzi needs this clock's own res backup"})
-		p.UnpluggedBoot = "Atomicstack from internal storage (experimental)"
-		p.Warnings = append(p.Warnings, "Internal Atomicstack rewrites mtd3 res; the accepted backup's factory origin is checked structurally only.")
-	}
+	// USB setup never writes internal storage.
+	p.UnpluggedBoot = "Unchanged: the clock's internal app (the Ulanzi UI unless you replaced it)"
 
-	if sel.Toolbox != ToolboxNeither {
+	if sel.Toolbox == ToolboxUSB {
 		art, err := r.Pinned(ctx, packages.NshboxPinned)
 		if err != nil {
 			return nil, fmt.Errorf("resolve nshbox: %w", err)
 		}
 		a := add(art)
-		if sel.Toolbox == ToolboxUSB || sel.Toolbox == ToolboxBoth {
-			p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbToolboxPath, What: "nshbox " + art.Tag, Package: a,
-				Note: "boot BusyBox in /usr/local/bin is not replaced"})
-		}
-		if sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth {
-			p.Destinations = append(p.Destinations, Destination{Target: "internal", Path: stockToolboxPath, What: "nshbox " + art.Tag, Package: a,
-				Note: "writes the internal data partition"})
-			p.Warnings = append(p.Warnings, "Stock toolbox placement writes to the internal /data partition.")
-		}
+		p.Destinations = append(p.Destinations, Destination{Target: "usb", Path: usbToolboxPath, What: "nshbox " + art.Tag, Package: a,
+			Note: "boot BusyBox in /usr/local/bin is not replaced"})
 	}
 	if sel.SSHKey != "" {
 		k, err := ParseSSHPublicKey([]byte(sel.SSHKey))
@@ -571,9 +558,6 @@ func PreviewSetup(ctx context.Context, sel Selection, r Resolver, now time.Time)
 			What: "Root filesystem mode: clean",
 			Note: "root filesystem changes reset every boot; a previous persistent layer stays on TC002DATA unused until a reset"})
 	}
-	if sel.InternalApp == InternalAppAtomic || sel.Toolbox == ToolboxStock || sel.Toolbox == ToolboxBoth {
-		p.Warnings = append(p.Warnings, "Staging this selection is not available yet: only USB apps (AWTRIX NG, Atomicstack), USB nshbox and SSH keys can be written.")
-	}
 	return p, nil
 }
 
@@ -601,13 +585,4 @@ func usbBootText(sel Selection, tags map[USBAppChoice]string) string {
 		}
 		return label(app) + " (the previous app returns if the first boot is unhealthy)" + switcher
 	}
-}
-
-func hasPackage(list []packages.Artifact, art packages.Artifact) bool {
-	for _, a := range list {
-		if a.Repo == art.Repo && a.Tag == art.Tag && a.AssetName == art.AssetName {
-			return true
-		}
-	}
-	return false
 }

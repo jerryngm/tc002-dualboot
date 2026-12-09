@@ -23,11 +23,13 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"github.com/awtrix-weather/tc002-tool/internal/adb"
-	deviceassets "github.com/awtrix-weather/tc002-tool/internal/assets"
-	"github.com/awtrix-weather/tc002-tool/internal/backup"
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/switcher"
+	"tc002-tool/internal/adb"
+	deviceassets "tc002-tool/internal/assets"
+	"tc002-tool/internal/backup"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/resimage"
+	"tc002-tool/internal/switcher"
 )
 
 func init() {
@@ -209,6 +211,10 @@ func explain(err error) error {
 	var netErr net.Error
 	var connErr *adb.ConnectError
 	switch {
+	case errors.Is(err, installer.ErrResRestoreNeeded):
+		return wrap(codeResRestoreNeeded, "Writing the internal interface failed part-way and the clock restarted. When it is reachable again, run Restore now with this clock's backup.")
+	case errors.Is(err, installer.ErrResOutcomeUnknown):
+		return wrap("res_unknown", "The clock writes and restarts on its own, but it did not report back. Keep it powered, wait until it is back on the network, reconnect, and check its interface. If it does not start normally, run Restore with this clock's backup.")
 	case errors.Is(err, context.Canceled):
 		return wrap("cancelled", "Cancelled. Steps that already finished, such as a saved backup, are kept.")
 	case errors.Is(err, installer.ErrConfirmationDeclined):
@@ -221,10 +227,20 @@ func explain(err error) error {
 		return wrap("uboot_tail", "The safety check failed: the planned change would touch U-Boot code. Nothing was written.")
 	case errors.Is(err, deviceassets.ErrPlaceholderAssets):
 		return wrap("no_assets", "This build of the app does not include the programs it copies to the clock. Download a release build.")
+	case errors.Is(err, installer.ErrToolboxNotOurs):
+		return wrap("toolbox_not_ours", "The clock has a link or a different file at "+installer.StockToolboxPath+", so this app left it alone. Remove or rename it on the clock if you want this app to manage the tools.")
+	case errors.Is(err, packages.ErrDigestMismatch):
+		return wrap("download_mismatch", "The download did not match the reviewed release, so nothing was sent to the clock. Try again later.")
 	case errors.Is(err, installer.ErrResImage):
 		return wrap("res_image", "The selected image failed its checks. Nothing was sent to the clock.")
-	case strings.Contains(text, "run restore now"), strings.Contains(text, "write-res: transport lost"):
-		return wrap(codeResRestoreNeeded, "Writing the internal interface stopped part-way. Do not restart the clock: run Restore now with this clock's backup.")
+	case errors.Is(err, installer.ErrNoStockResBackup):
+		return wrap("no_res_backup", "No verified backup of this clock's internal interface was found. Make a backup on the Install page first; it saves mtd3-res.bin.")
+	case errors.Is(err, resimage.ErrInput):
+		return wrap("res_build", "The backup or the Atomicstack release could not be used to build the image. Nothing was sent to the clock.")
+	case errors.Is(err, installer.ErrResMountFailed):
+		return wrap("res_mount_failed", "The clock could not read the built image, so nothing was written. Its interface is unchanged.")
+	case strings.Contains(text, "res unchanged"), strings.Contains(text, "nothing was written and the stock UI keeps running"):
+		return wrap("res_unchanged", "The internal interface was not changed. The clock restarts into its previous interface if it had stopped it.")
 	case strings.Contains(text, "host restore-block4 succeeded"):
 		return wrap("block4_restored", "The boot settings failed their check after writing, so the original settings were written back from your backup. The clock keeps its stock firmware.")
 	case strings.Contains(text, "host restore-block4 recovery failed"):

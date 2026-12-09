@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/awtrix-weather/tc002-tool/internal/releaseimg"
+	"tc002-tool/internal/releaseimg"
 )
 
 const (

@@ -7,7 +7,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>TC002 Setup</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.awtrix-weather.tc002-setup</string>
+	<string>io.tc002-dualboot.tc002-setup</string>
 	<key>CFBundleExecutable</key>
 	<string>tc002-gui</string>
 	<key>CFBundlePackageType</key>

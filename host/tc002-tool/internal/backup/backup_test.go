@@ -1,10 +1,13 @@
 package backup
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const sampleProcMTD = `dev:    size   erasesize  name
@@ -114,11 +117,76 @@ func TestWriteAndVerifySHA256Sums(t *testing.T) {
 func TestVerifyDirectoryRequiresLocalManifestEntries(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "backup")
-	if err := os.Mkdir(dir, 0700); err != nil { t.Fatal(err) }
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	outside := filepath.Join(base, "outside.bin")
-	if err := os.WriteFile(outside, nil, 0600); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(outside, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	sum, _, err := VerifyFileSizeAndSHA256(outside, 0)
-	if err != nil { t.Fatal(err) }
-	if err := WriteSHA256Sums(dir, map[string]string{"../outside.bin": sum}); err != nil { t.Fatal(err) }
-	if err := VerifyDirectory(dir); err == nil { t.Fatal("accepted a manifest path outside the backup") }
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSHA256Sums(dir, map[string]string{"../outside.bin": sum}); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyDirectory(dir); err == nil {
+		t.Fatal("accepted a manifest path outside the backup")
+	}
+}
+
+func TestParseDirName(t *testing.T) {
+	now := time.Date(2026, 12, 3, 0, 39, 54, 0, time.UTC)
+	name := filepath.Base(TargetDirIn("/x", "ccc4b277a6e3", now))
+	dev, ts, ok := ParseDirName(name)
+	if !ok || dev != "ccc4b277a6e3" || !ts.Equal(now) {
+		t.Fatalf("ParseDirName(%q) = %q %v %v", name, dev, ts, ok)
+	}
+	if dev, _, ok := ParseDirName("tc002-unit-42-20261203-003954"); !ok || dev != "tc002-unit-42" || DeviceToken("tc002-unit-42") != dev {
+		t.Fatalf("hyphenated device id: %q %v", dev, ok)
+	}
+	for _, bad := range []string{"", "20261203-003954", "-20261203-003954", "x-2026120-003954", "x-20261340-003954", "x_20261203-003954", "a b-20261203-003954"} {
+		if _, _, ok := ParseDirName(bad); ok {
+			t.Errorf("ParseDirName(%q) accepted", bad)
+		}
+	}
+	if DeviceToken("") != "tc002" || DeviceToken("../a/b") != "ab" {
+		t.Fatalf("DeviceToken: %q %q", DeviceToken(""), DeviceToken("../a/b"))
+	}
+}
+
+func TestReadVerifiedFile(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("res image")
+	if err := os.WriteFile(filepath.Join(dir, "mtd3-res.bin"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "other.bin"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if err := WriteSHA256Sums(dir, map[string]string{"mtd3-res.bin": hex.EncodeToString(sum[:])}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadVerifiedFile(dir, "mtd3-res.bin", 64)
+	if err != nil || string(got) != string(data) {
+		t.Fatalf("ReadVerifiedFile = %q, %v", got, err)
+	}
+	for name, tc := range map[string]struct {
+		file string
+		max  int64
+	}{
+		"unlisted": {"other.bin", 64}, "too big": {"mtd3-res.bin", 4}, "escape": {"../mtd3-res.bin", 64}, "missing": {"nope.bin", 64},
+	} {
+		if _, err := ReadVerifiedFile(dir, tc.file, tc.max); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mtd3-res.bin"), []byte("tampered!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadVerifiedFile(dir, "mtd3-res.bin", 64); err == nil || !strings.Contains(err.Error(), "mismatch") {
+		t.Fatalf("tampered file: %v", err)
+	}
 }

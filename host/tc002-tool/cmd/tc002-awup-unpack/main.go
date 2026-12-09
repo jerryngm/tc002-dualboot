@@ -18,8 +18,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/awtrix-weather/tc002-tool/internal/releaseimg"
-	"github.com/awtrix-weather/tc002-tool/internal/squashfs"
+	"tc002-tool/internal/releaseimg"
+	"tc002-tool/internal/squashfs"
 )
 
 const (

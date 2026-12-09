@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"github.com/awtrix-weather/tc002-tool/internal/switcher"
+	"tc002-tool/internal/switcher"
 )
 
 // RootfsAction is a recovery request for the persistent root filesystem.

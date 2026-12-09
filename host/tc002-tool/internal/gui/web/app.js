@@ -1,5 +1,6 @@
 import {setLED} from './display.js';
 import {confirmAction, closePrompt, element, errorBlock, presentQuestion} from './prompts.js';
+import {renderClockSoftware} from './screens/clock-software.js';
 import {renderConnect} from './screens/connect.js';
 import {renderInstall} from './screens/install.js';
 import {renderInternalRes} from './screens/internal-res.js';
@@ -12,11 +13,14 @@ const view = document.getElementById('view');
 const status = document.getElementById('status');
 const progress = document.getElementById('progress');
 const cancel = document.getElementById('cancel');
-// The numbered entries follow the order required on a stock clock.
+// The numbered entries follow the order required on a stock clock. Software
+// on the clock sits under Manage next to Connect: it is a connected-clock
+// task like Maintenance, but it also suits clocks without dual-boot, which
+// Maintenance is not for.
 const navigation = [
   ['Start', [['home', '·', 'Home']]],
   ['First-time setup', [['install', '1', 'Install dual-boot'], ['writer', '2', 'Prepare USB drive'], ['setup', '3', 'Choose USB apps']]],
-  ['Manage', [['connect', '·', 'Connect to clock'], ['maintenance', '·', 'Maintenance']]],
+  ['Manage', [['connect', '·', 'Connect to clock'], ['clock-software', '·', 'Software on the clock'], ['maintenance', '·', 'Maintenance']]],
   ['Experimental', [['res', '!', 'Internal Atomicstack']]],
   ['App', [['how', '?', 'How it works'], ['about', 'i', 'About & help']]]
 ];
@@ -26,14 +30,15 @@ const screens = {
   writer: ['usb','amber','USB','DRIVE','Prepare USB drive','Start with an empty drive and a copy of the TC002 boot image.'],
   setup: ['usb','cyan','USB APPS','SETUP','Choose USB apps','Select a mounted TC002BOOT drive to begin.'],
   connect: ['wifi','cyan','CONNECT','WIFI','Connection','Connect to the clock over Wi-Fi.'],
+  'clock-software': ['chip','cyan','SOFTWARE','CLOCK','Software on the clock','Installs to the clock’s internal storage over Wi-Fi. Works without the USB drive.'],
   maintenance: ['cog','amber','TOOLS','MAINT','Maintenance','Back up, update or recover a clock with dual-boot.'],
   res: ['flask','red','EXPER','MTD3','Experimental','Replaces the clock’s internal interface.'],
   how: ['info','cyan','HOW','IT WORKS','Guide','How dual-boot, the boot switcher and the RAM unlock work.'],
   about: ['info','cyan','ABOUT','HELP','About','Version, files and licences.']
 };
-const aliases = {drive:'writer',maintain:'maintenance',internal:'res'};
+const aliases = {drive:'writer',maintain:'maintenance',internal:'res',software:'clock-software'};
 // Read-only lookups leave the panel showing the screen's own caption.
-const lookups = new Set(['setup.volumes','drive.list','drive.image','device.backups','res.inspect','device.status','device.plan']);
+const lookups = new Set(['setup.volumes','drive.list','drive.image','device.backups','res.inspect','device.status','device.plan','device.toolboxStatus']);
 const rail = document.getElementById('rail');
 for (const [group, entries] of navigation) {
   const section = element('section');
@@ -205,7 +210,7 @@ function renderAbout(section, about) {
   theme.checked = (document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')) === 'light';
   theme.onchange = () => { document.documentElement.dataset.theme = theme.checked ? 'light' : 'dark'; };
 }
-const renderers = {connect:renderConnect, install:renderInstall, maintenance:renderMaintenance, res:renderInternalRes, setup:renderSetup, writer:renderWriter};
+const renderers = {'clock-software':renderClockSoftware, connect:renderConnect, install:renderInstall, maintenance:renderMaintenance, res:renderInternalRes, setup:renderSetup, writer:renderWriter};
 async function route() {
   let target = location.hash.slice(1);
   if (Object.hasOwn(aliases,target)) target = aliases[target];

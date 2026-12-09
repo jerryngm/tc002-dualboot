@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
-	"github.com/awtrix-weather/tc002-tool/internal/runlog"
+	"tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/runlog"
 )
 
 type scripted struct {
@@ -30,7 +30,7 @@ func (s *scripted) AskText(context.Context, TextQuestion) (Secret, error) {
 
 func TestGuidedWifiAsksNameThenPasswordAndKeepsItOutOfJSON(t *testing.T) {
 	// The first password is too short and is asked for again.
-	p := &scripted{answers: []any{"awtrix", "yes", "no", "stock", "usb", "keep", "yes"}, texts: []string{"HomeNet", "short", "correct horse"}}
+	p := &scripted{answers: []any{"awtrix", "yes", "no", "usb", "keep", "yes"}, texts: []string{"HomeNet", "short", "correct horse"}}
 	sel, prev, err := RunGuided(context.Background(), p, withStockChip(DefaultGuidedSelection()), newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -69,14 +69,14 @@ func ids(qs []Question) []QuestionID {
 }
 
 func TestGuidedAwtrixFlowAsksMCUAndConfirms(t *testing.T) {
-	p := &scripted{answers: []any{"awtrix", "no", "no", "stock", "usb", "keep", "yes"}}
+	p := &scripted{answers: []any{"awtrix", "no", "no", "usb", "keep", "yes"}}
 	base := DefaultGuidedSelection()
 	base.MCUStatus = stockChip()
 	sel, prev, err := RunGuided(context.Background(), p, base, newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []QuestionID{QuestionUSBApps, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionRootfs, QuestionConfirm}
+	want := []QuestionID{QuestionUSBApps, QuestionWifi, QuestionMCUUpdate, QuestionToolbox, QuestionRootfs, QuestionConfirm}
 	if got := ids(p.asked); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("asked %v", got)
 	}
@@ -84,7 +84,7 @@ func TestGuidedAwtrixFlowAsksMCUAndConfirms(t *testing.T) {
 		prev == nil || len(prev.Packages) != 2 {
 		t.Fatalf("sel=%+v prev=%+v", sel, prev)
 	}
-	if p.asked[0].Default != "none" || p.asked[4].Default != "usb" {
+	if p.asked[0].Default != "none" || p.asked[3].Default != "usb" {
 		t.Fatal("fresh guided defaults must keep the drive's apps and preselect USB nshbox")
 	}
 	if p.asked[2].Default != "no" {
@@ -110,14 +110,14 @@ func optionLabels(q Question) string {
 
 func TestGuidedBothAsksDefaultAndTimezone(t *testing.T) {
 	// Both, default Atomicstack, time zone (empty keeps the detected one),
-	// Wi-Fi no, MCU no, internal stock, toolbox neither, confirm.
-	p := &scripted{answers: []any{"both", "atomicstack", "no", "no", "stock", "neither", "keep", "yes"}, texts: []string{""}}
+	// Wi-Fi no, MCU no, toolbox neither, confirm.
+	p := &scripted{answers: []any{"both", "atomicstack", "no", "no", "neither", "keep", "yes"}, texts: []string{""}}
 	sel, prev, err := RunGuidedWith(context.Background(), p, withStockChip(DefaultGuidedSelection()), newFake(), time.Now,
 		GuidedOptions{Timezone: "Australia/Sydney"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionWifi, QuestionMCUUpdate, QuestionInternalApp, QuestionToolbox, QuestionRootfs, QuestionConfirm}
+	want := []QuestionID{QuestionUSBApps, QuestionUSBDefault, QuestionWifi, QuestionMCUUpdate, QuestionToolbox, QuestionRootfs, QuestionConfirm}
 	if got := ids(p.asked); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("asked %v", got)
 	}
@@ -134,15 +134,15 @@ func TestGuidedBothAsksDefaultAndTimezone(t *testing.T) {
 }
 
 func TestGuidedAtomicstackOnly(t *testing.T) {
-	// An invalid zone is asked again; then Wi-Fi no, internal stock, toolbox usb, confirm.
-	p := &scripted{answers: []any{"atomicstack", "no", "stock", "usb", "keep", "yes"}, texts: []string{"not a zone!", "Europe/Berlin"}}
+	// An invalid zone is asked again; then Wi-Fi no, toolbox usb, confirm.
+	p := &scripted{answers: []any{"atomicstack", "no", "usb", "keep", "yes"}, texts: []string{"not a zone!", "Europe/Berlin"}}
 	tp := &textRecorder{scripted: p}
 	sel, prev, err := RunGuidedWith(context.Background(), tp, DefaultGuidedSelection(), newFake(), time.Now,
 		GuidedOptions{Timezone: "Australia/Sydney"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []QuestionID{QuestionUSBApps, QuestionWifi, QuestionInternalApp, QuestionToolbox, QuestionRootfs, QuestionConfirm}
+	want := []QuestionID{QuestionUSBApps, QuestionWifi, QuestionToolbox, QuestionRootfs, QuestionConfirm}
 	if got := ids(p.asked); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("asked %v (MCU and default questions must be skipped)", got)
 	}
@@ -170,7 +170,7 @@ func (r *textRecorder) AskText(ctx context.Context, q TextQuestion) (Secret, err
 }
 
 func TestGuidedSkipsMCUAndWifiForNone(t *testing.T) {
-	p := &scripted{answers: []any{"none", "stock", "neither", "keep", "yes"}}
+	p := &scripted{answers: []any{"none", "neither", "keep", "yes"}}
 	sel, prev, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -189,9 +189,9 @@ func TestGuidedSkipsMCUAndWifiForNone(t *testing.T) {
 }
 
 func TestGuidedBackClearsMCUWhenAppChanges(t *testing.T) {
-	// awtrix -> wifi no -> MCU yes -> internal: back, back(MCU), back(wifi) -> none -> internal stock -> toolbox -> confirm
+	// awtrix -> wifi no -> MCU yes -> toolbox: back, back(MCU), back(wifi) -> none -> toolbox -> confirm
 	// MCU confirm is answered yes too; going back over it and the MCU question must clear both.
-	p := &scripted{answers: []any{"awtrix", "no", "yes", "yes", ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, "none", "stock", "usb", "keep", "yes"}}
+	p := &scripted{answers: []any{"awtrix", "no", "yes", "yes", ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, ErrGuidedBack, "none", "usb", "keep", "yes"}}
 	base := DefaultGuidedSelection()
 	base.MCUStatus = stockChip()
 	sel, _, err := RunGuided(context.Background(), p, base, newFake(), time.Now)
@@ -204,7 +204,7 @@ func TestGuidedBackClearsMCUWhenAppChanges(t *testing.T) {
 }
 
 func TestGuidedBackFromTimezoneReturnsToApps(t *testing.T) {
-	p := &scripted{answers: []any{"atomicstack", "awtrix", "no", "no", "stock", "neither", "keep", "yes"}}
+	p := &scripted{answers: []any{"atomicstack", "awtrix", "no", "no", "neither", "keep", "yes"}}
 	tp := &backOnce{scripted: p}
 	sel, _, err := RunGuided(context.Background(), tp, withStockChip(DefaultGuidedSelection()), newFake(), time.Now)
 	if err != nil {
@@ -229,22 +229,39 @@ func (b *backOnce) AskText(ctx context.Context, q TextQuestion) (Secret, error) 
 	return b.scripted.AskText(ctx, q)
 }
 
-func TestGuidedRejectsDisabledInternalAtomicstack(t *testing.T) {
-	p := &scripted{answers: []any{"none", "atomicstack"}}
+func TestGuidedToolboxOffersOnlyUSBAndPointsToTheClock(t *testing.T) {
+	p := &scripted{answers: []any{"none", string(ToolboxStock)}}
 	_, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if !errors.Is(err, ErrInvalidAnswer) {
 		t.Fatalf("want ErrInvalidAnswer, got %v", err)
 	}
-	if !p.asked[1].Options[1].Disabled {
-		t.Fatal("internal Atomicstack option must be disabled without --experimental")
+	q := p.asked[1]
+	if q.ID != QuestionToolbox || optionValues(q) != "usb|neither" {
+		t.Fatalf("toolbox question %+v", q)
+	}
+	if !strings.Contains(q.Help, "Software on the clock") || !strings.Contains(q.Help, "tc002-tool toolbox install") {
+		t.Fatalf("help %q", q.Help)
 	}
 	if runlog.Classify(err) != runlog.ReasonInvalidSelection {
 		t.Fatalf("classify %v", runlog.Classify(err))
 	}
+	for _, id := range ids(p.asked) {
+		if id == "internalApp" {
+			t.Fatal("USB setup must not ask about the internal app")
+		}
+	}
+}
+
+func optionValues(q Question) string {
+	var v []string
+	for _, o := range q.Options {
+		v = append(v, o.Value)
+	}
+	return strings.Join(v, "|")
 }
 
 func TestGuidedCancelAtConfirm(t *testing.T) {
-	p := &scripted{answers: []any{"none", "stock", "usb", "keep", "no"}}
+	p := &scripted{answers: []any{"none", "usb", "keep", "no"}}
 	_, prev, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if !errors.Is(err, ErrGuidedCancelled) || prev != nil {
 		t.Fatalf("want cancel, got %v", err)
@@ -255,20 +272,36 @@ func TestGuidedCancelAtConfirm(t *testing.T) {
 }
 
 func TestGuidedUpdateKeepsCurrentSelection(t *testing.T) {
-	cur := Selection{USBApps: []USBAppChoice{USBAppAwtrix}, InternalApp: InternalAppStock, Toolbox: ToolboxBoth}
-	p := &scripted{answers: []any{"awtrix", "no", "no", "stock", "both", "keep", "yes"}}
+	cur := Selection{USBApps: []USBAppChoice{USBAppAwtrix}, InternalApp: InternalAppStock, Toolbox: ToolboxNeither}
+	p := &scripted{answers: []any{"awtrix", "no", "no", "neither", "keep", "yes"}}
 	if _, _, err := RunGuided(context.Background(), p, withStockChip(cur), newFake(), time.Now); err != nil {
 		t.Fatal(err)
 	}
-	if p.asked[0].Default != "awtrix" || p.asked[4].Default != "both" {
+	if p.asked[0].Default != "awtrix" || p.asked[3].Default != "neither" {
 		t.Fatal("update must default to the current selection")
+	}
+}
+
+// A previous selection that placed software on internal storage starts from
+// the nearest USB choice instead of failing.
+func TestGuidedMapsInternalStorageSelections(t *testing.T) {
+	for from, want := range map[ToolboxTarget]string{ToolboxBoth: "usb", ToolboxStock: "neither"} {
+		cur := Selection{InternalApp: InternalAppAtomic, Experimental: true, Toolbox: from}
+		p := &scripted{answers: []any{"none", want, "keep", "yes"}}
+		sel, _, err := RunGuided(context.Background(), p, cur, newFake(), time.Now)
+		if err != nil {
+			t.Fatalf("%s: %v", from, err)
+		}
+		if p.asked[1].ID != QuestionToolbox || p.asked[1].Default != want || sel.Toolbox != ToolboxTarget(want) || sel.InternalApp != InternalAppStock {
+			t.Fatalf("%s: default %q, sel %+v", from, p.asked[1].Default, sel)
+		}
 	}
 }
 
 func TestGuidedResolveFailureClassified(t *testing.T) {
 	r := newFake()
 	r.fail = errors.New("boom")
-	p := &scripted{answers: []any{"awtrix", "no", "no", "stock", "usb"}}
+	p := &scripted{answers: []any{"awtrix", "no", "no", "usb"}}
 	_, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), r, time.Now)
 	if err == nil {
 		t.Fatal("want error")
@@ -278,7 +311,7 @@ func TestGuidedResolveFailureClassified(t *testing.T) {
 func TestGuidedNoneAsksWhichInstalledAppStarts(t *testing.T) {
 	base := DefaultGuidedSelection()
 	base.InstalledUSBApps = []USBAppChoice{USBAppAwtrix, USBAppAtomic}
-	p := &scripted{answers: []any{"none", "atomicstack", "stock", "neither", "keep", "yes"}}
+	p := &scripted{answers: []any{"none", "atomicstack", "neither", "keep", "yes"}}
 	sel, prev, err := RunGuided(context.Background(), p, base, newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -302,7 +335,7 @@ func withStockChip(s Selection) Selection {
 }
 
 func TestGuidedRootfsQuestionDefaultsToKeepAndFollowsToolbox(t *testing.T) {
-	p := &scripted{answers: []any{"none", "stock", "usb", "persistent", "yes"}}
+	p := &scripted{answers: []any{"none", "usb", "persistent", "yes"}}
 	sel, _, err := RunGuided(context.Background(), p, DefaultGuidedSelection(), newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)

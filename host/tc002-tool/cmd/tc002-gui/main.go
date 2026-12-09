@@ -8,8 +8,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/awtrix-weather/tc002-tool/internal/diskwriter"
-	"github.com/awtrix-weather/tc002-tool/internal/gui"
+	"tc002-tool/internal/diskwriter"
+	"tc002-tool/internal/gui"
 )
 
 var toolVersion = "dev"

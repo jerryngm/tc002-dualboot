@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/installer/packages"
 )
 
 type fakeResolver struct {
@@ -53,9 +53,9 @@ func TestPreviewDefaultGuided(t *testing.T) {
 	}
 }
 
-func TestPreviewAwtrixBothToolbox(t *testing.T) {
+func TestPreviewAwtrixUSBToolbox(t *testing.T) {
 	r := newFake()
-	sel := Selection{USBApps: []USBAppChoice{USBAppAwtrix}, Toolbox: ToolboxBoth}
+	sel := Selection{USBApps: []USBAppChoice{USBAppAwtrix}, Toolbox: ToolboxUSB}
 	p, err := PreviewSetup(context.Background(), sel, r, time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -75,8 +75,26 @@ func TestPreviewAwtrixBothToolbox(t *testing.T) {
 			mcu++
 		}
 	}
-	if internal != 1 || mcu != 0 {
-		t.Fatalf("want 1 internal write and no MCU change, got %+v", p.Destinations)
+	if internal != 0 || mcu != 0 {
+		t.Fatalf("USB setup must not write internal storage or the MCU, got %+v", p.Destinations)
+	}
+}
+
+// Internal storage is installed over Wi-Fi; USB setup refuses it before
+// resolving anything and says where to go instead.
+func TestPreviewRefusesInternalStorage(t *testing.T) {
+	for _, sel := range []Selection{
+		{Toolbox: ToolboxStock}, {Toolbox: ToolboxBoth},
+		{InternalApp: InternalAppAtomic, Experimental: true},
+	} {
+		r := newFake()
+		_, err := PreviewSetup(context.Background(), sel, r, time.Now())
+		if !errors.Is(err, ErrInvalidSelection) || !strings.Contains(err.Error(), "Software on the clock") || !strings.Contains(err.Error(), "tc002-tool toolbox install") {
+			t.Errorf("%+v: %v", sel, err)
+		}
+		if len(r.calls) != 0 {
+			t.Errorf("%+v: resolved %v", sel, r.calls)
+		}
 	}
 }
 
@@ -99,7 +117,7 @@ func TestPreviewMCUOnlyWhenExplicit(t *testing.T) {
 
 func TestPreviewAtomicstackGating(t *testing.T) {
 	if _, err := PreviewSetup(context.Background(), Selection{InternalApp: InternalAppAtomic}, newFake(), time.Now()); err == nil {
-		t.Fatal("internal Atomicstack must require --experimental")
+		t.Fatal("internal Atomicstack is not a USB setup choice")
 	}
 	// USB Atomicstack passed its hardware trial and is not gated.
 	r := newFake()
@@ -114,15 +132,6 @@ func TestPreviewAtomicstackGating(t *testing.T) {
 		if strings.Contains(w, "not available") {
 			t.Fatalf("USB Atomicstack must be stageable: %q", w)
 		}
-	}
-	// USB and internal Atomicstack share one download.
-	r = newFake()
-	p, err = PreviewSetup(context.Background(), Selection{USBApps: []USBAppChoice{USBAppAtomic}, InternalApp: InternalAppAtomic, Experimental: true}, r, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r.calls["atomicstack"] != 1 || len(p.Packages) != 1 {
-		t.Fatalf("Atomicstack must resolve once: calls=%v packages=%d", r.calls, len(p.Packages))
 	}
 }
 
@@ -208,8 +217,11 @@ func TestSelectionValidationMatrix(t *testing.T) {
 		{"mcu with both", Selection{USBApps: []USBAppChoice{aw, at}, MCUUpdate: true}, true},
 		{"wifi with atomicstack", Selection{USBApps: []USBAppChoice{at}, WifiSSID: "HomeNet"}, true},
 		{"wifi without apps", Selection{USBDefault: USBDefaultStock, WifiSSID: "HomeNet"}, false},
-		{"internal atomicstack gated", Selection{InternalApp: InternalAppAtomic}, false},
-		{"internal atomicstack experimental", Selection{InternalApp: InternalAppAtomic, Experimental: true}, true},
+		{"internal atomicstack", Selection{InternalApp: InternalAppAtomic}, false},
+		{"internal atomicstack experimental", Selection{InternalApp: InternalAppAtomic, Experimental: true}, false},
+		{"toolbox usb", Selection{Toolbox: ToolboxUSB}, true},
+		{"toolbox internal", Selection{Toolbox: ToolboxStock}, false},
+		{"toolbox both", Selection{Toolbox: ToolboxBoth}, false},
 	}
 	for _, c := range cases {
 		err := c.sel.Normalize().Validate()

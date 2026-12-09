@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/backup"
-	"github.com/awtrix-weather/tc002-tool/internal/installer/installertest"
+	"tc002-tool/internal/backup"
+	"tc002-tool/internal/installer/installertest"
 )
 
 // H3: `install --yes` without erase-window consent must fail before any

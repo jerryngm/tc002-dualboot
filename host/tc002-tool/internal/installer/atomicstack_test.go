@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/installer/packages"
 )
 
 var atomicURL = packages.PinnedArtifact(packages.AtomicstackPinned).URL

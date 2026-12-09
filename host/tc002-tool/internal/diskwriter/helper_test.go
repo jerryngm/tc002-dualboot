@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage"
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage/usbimagetest"
+	"tc002-tool/internal/usbimage"
+	"tc002-tool/internal/usbimage/usbimagetest"
 )
 
 // fakeDevice is a temp file standing in for a whole disk.

@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
-	"github.com/awtrix-weather/tc002-tool/internal/runlog"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/runlog"
 )
 
 type offlineResolver struct{}
@@ -53,7 +53,7 @@ func TestSetupUnattendedRequiresUSBVolume(t *testing.T) {
 
 func TestSetupDryRunJSON(t *testing.T) {
 	withOffline(t, false)
-	rc, out, errs := runSetupTest([]string{"--dry-run", "--json", "--usb-app", "awtrix", "--toolbox", "both"}, "")
+	rc, out, errs := runSetupTest([]string{"--dry-run", "--json", "--usb-app", "awtrix", "--toolbox", "usb"}, "")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
@@ -71,6 +71,9 @@ func TestSetupRejectsBadInput(t *testing.T) {
 	for _, args := range [][]string{
 		{"--dry-run", "--usb-app", "bogus"},
 		{"--dry-run", "--internal-app", "atomicstack"},
+		{"--dry-run", "--internal-app", "bogus"},
+		{"--dry-run", "--toolbox", "stock"},
+		{"--dry-run", "--toolbox", "both"},
 		{"--dry-run", "--mcu-update"},
 		{"--dry-run", "10.0.0.2"},
 		{"--dry-run", "--usb-app", "awtrix", "--usb-apps", "awtrix"},
@@ -95,10 +98,10 @@ func TestSetupRejectsBadInput(t *testing.T) {
 func TestSetupGuidedDryRunThenSaveLog(t *testing.T) {
 	withOffline(t, true)
 	logPath := filepath.Join(t.TempDir(), "guided.jsonl")
-	// USB apps 1 (AWTRIX), Wi-Fi default (no), internal default, toolbox default (usb),
+	// USB apps 1 (AWTRIX), Wi-Fi default (no), toolbox default (usb), root filesystem default,
 	// SSH key default (none found), confirm default, save log path. Without a
 	// drive the chip state is unknown: no MCU question, a note in the preview.
-	rc, out, errs := runSetupTest([]string{"--dry-run"}, "1\n\n\n\n\n\n\n"+logPath+"\n")
+	rc, out, errs := runSetupTest([]string{"--dry-run"}, "1\n\n\n\n\n\n"+logPath+"\n")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}
@@ -163,13 +166,24 @@ func TestSetupUnattendedStageRefusesUnsupportedMedia(t *testing.T) {
 	}
 }
 
-func TestSetupStageOutOfScopeSelection(t *testing.T) {
+// Internal-storage choices fail before anything runs and name the command
+// that installs them over Wi-Fi.
+func TestSetupRefusesInternalStorageEarly(t *testing.T) {
 	withOffline(t, false)
-	withVolumeCheck(t, func(string) error { return nil })
+	withVolumeCheck(t, func(string) error { t.Fatal("volume checked"); return nil })
 	vol := t.TempDir()
-	rc, _, errs := runSetupTest([]string{"--usb-volume", vol, "--toolbox", "stock"}, "")
-	if rc != 1 || !strings.Contains(errs, "not implemented") {
-		t.Fatalf("rc=%d stderr=%s", rc, errs)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--toolbox", "stock"}, "tc002-tool toolbox install"},
+		{[]string{"--toolbox", "both"}, "--toolbox usb"},
+		{[]string{"--internal-app", "atomicstack", "--experimental"}, "tc002-tool internal install"},
+	} {
+		rc, _, errs := runSetupTest(append([]string{"--usb-volume", vol}, tc.args...), "")
+		if rc != 2 || !strings.Contains(errs, tc.want) || !strings.Contains(errs, "Software on the clock") {
+			t.Fatalf("%v: rc=%d stderr=%s", tc.args, rc, errs)
+		}
 	}
 	if entries, _ := os.ReadDir(vol); len(entries) != 0 {
 		t.Fatalf("volume modified: %v", entries)
@@ -383,10 +397,10 @@ func TestSetupGuidedBothApps(t *testing.T) {
 	withOffline(t, true)
 	logPath := filepath.Join(t.TempDir(), "both.jsonl")
 	// Apps 3 (Both), default (AWTRIX), time zone default, Wi-Fi default (no),
-	// internal default, toolbox default, SSH default (none found), confirm
+	// toolbox default, root filesystem default, SSH default (none found), confirm
 	// default, save log. Without a drive the chip state is unknown, so the MCU
 	// question is not asked.
-	rc, out, errs := runSetupTest([]string{"--dry-run"}, "3\n\n\n\n\n\n\n\n\n"+logPath+"\n")
+	rc, out, errs := runSetupTest([]string{"--dry-run"}, "3\n\n\n\n\n\n\n\n"+logPath+"\n")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)
 	}

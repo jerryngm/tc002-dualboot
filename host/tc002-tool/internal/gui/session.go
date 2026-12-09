@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/runlog"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/runlog"
 )
 
 type Handler func(context.Context, *Session, json.RawMessage) (any, error)

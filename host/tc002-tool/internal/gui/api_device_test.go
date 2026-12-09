@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/adb"
-	"github.com/awtrix-weather/tc002-tool/internal/backup"
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/installer/installertest"
+	"tc002-tool/internal/adb"
+	"tc002-tool/internal/backup"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/installer/installertest"
 )
 
 // isolateHome points the backup and log directories at a temporary folder.
@@ -36,6 +37,9 @@ func useMock(t *testing.T, mock *installertest.MockTransport) *int {
 	configureInstaller = func(cfg *installer.Config) {
 		cfg.Dial = func(context.Context, string) (installer.Transport, error) {
 			*dials++
+			if err := mock.Dial(); err != nil {
+				return nil, err
+			}
 			return mock, nil
 		}
 		cfg.LoadAssets = installertest.FakeAssets
@@ -429,9 +433,9 @@ func TestLocalBackupInspection(t *testing.T) {
 }
 
 func TestExplainKeepsTechnicalDetail(t *testing.T) {
-	err := explain(errors.New("write-res failed and the previous res could not be restored; do not reboot, run restore now: rc=2"))
+	err := explain(fmt.Errorf("%w: write-res failed (write_failed): CRITICAL: write failed at 0x020000", installer.ErrResRestoreNeeded))
 	var f *friendlyError
-	if !errors.As(err, &f) || f.Code() != codeResRestoreNeeded || !strings.Contains(err.Error(), "rc=2") {
+	if !errors.As(err, &f) || f.Code() != codeResRestoreNeeded || !strings.Contains(err.Error(), "0x020000") {
 		t.Fatalf("explain: %v", err)
 	}
 	err = explain(&adb.ConnectError{Addr: "192.0.2.1:5555", Err: errors.New("connection refused")})

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage"
+	"tc002-tool/internal/usbimage"
 )
 
 const remountTimeout = 15 * time.Second

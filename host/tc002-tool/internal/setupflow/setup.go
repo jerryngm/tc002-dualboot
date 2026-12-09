@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
-	"github.com/awtrix-weather/tc002-tool/internal/runlog"
-	"github.com/awtrix-weather/tc002-tool/internal/switcher"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/runlog"
+	"tc002-tool/internal/switcher"
 )
 
 type Deps struct {

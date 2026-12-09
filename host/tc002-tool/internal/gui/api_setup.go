@@ -10,10 +10,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/runlog"
-	"github.com/awtrix-weather/tc002-tool/internal/setupflow"
-	"github.com/awtrix-weather/tc002-tool/internal/switcher"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/runlog"
+	"tc002-tool/internal/setupflow"
+	"tc002-tool/internal/switcher"
 )
 
 func init() {
@@ -101,7 +101,7 @@ func setupOnVolume(ctx context.Context, s *Session, rec *runlog.Recorder, req se
 	if err == nil {
 		keys = append(keys, drive.Public)
 	}
-	prompter := &setupPrompter{Session: s, keys: keys, experimental: req.Experimental}
+	prompter := &setupPrompter{Session: s, keys: keys}
 	defer prompter.clear()
 	sel, p, err := deps.Guided(ctx, rec, prompter, base, keys, "")
 	if err != nil {
@@ -137,9 +137,8 @@ func setupOnVolume(ctx context.Context, s *Session, rec *runlog.Recorder, req se
 
 type setupPrompter struct {
 	*Session
-	keys         []installer.SSHPublicKey
-	passwords    []installer.Secret
-	experimental bool
+	keys      []installer.SSHPublicKey
+	passwords []installer.Secret
 }
 
 func (p *setupPrompter) clear() {
@@ -155,15 +154,6 @@ func (p *setupPrompter) AskText(ctx context.Context, q installer.TextQuestion) (
 	return value, err
 }
 func (p *setupPrompter) Ask(ctx context.Context, q installer.Question) (string, error) {
-	if !p.experimental && (q.ID == installer.QuestionInternalApp || q.ID == installer.QuestionToolbox) {
-		q.Options = slices.DeleteFunc(q.Options, func(o installer.Option) bool { return o.Disabled })
-	}
-	for i, option := range q.Options {
-		if q.ID == installer.QuestionToolbox && (option.Value == string(installer.ToolboxStock) || option.Value == string(installer.ToolboxBoth)) || q.ID == installer.QuestionInternalApp && option.Value == string(installer.InternalAppAtomic) {
-			q.Options[i].Disabled = true
-			q.Options[i].Reason = "USB setup can only stage packages on the USB drive."
-		}
-	}
 	if q.ID == installer.QuestionSSHKey {
 		for i, k := range p.keys {
 			q.Options[i].Label = k.TypeLabel()

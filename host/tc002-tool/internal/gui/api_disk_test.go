@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/awtrix-weather/tc002-tool/internal/diskwriter"
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage"
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage/usbimagetest"
+	"tc002-tool/internal/diskwriter"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/usbimage"
+	"tc002-tool/internal/usbimage/usbimagetest"
 )
 
 var testStick = diskwriter.Disk{ID: "sdd", Path: "/dev/sdd", Size: 16008609792, Model: "Ultra", Serial: "4C53", Bus: "USB", Labels: []string{"UNTITLED"}}

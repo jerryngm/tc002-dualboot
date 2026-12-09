@@ -11,9 +11,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/awtrix-weather/tc002-tool/internal/diskwriter"
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage"
+	"tc002-tool/internal/diskwriter"
+	"tc002-tool/internal/installer"
+	"tc002-tool/internal/usbimage"
 )
 
 func init() {

@@ -10,19 +10,18 @@ import (
 	"os"
 	"strings"
 
-	"github.com/awtrix-weather/tc002-tool/internal/squashfs"
+	"tc002-tool/internal/squashfs"
 )
 
 // The res partition (mtd3) holds the panel app as an 8 MiB SquashFS. These
 // operations replace it from stock mode over ADB: install Atomicstack built
 // from this clock's own res backup, or restore that backup.
 const (
-	ResSize          = 8 << 20
-	remoteResPath    = "/tmp/res.img"
-	resStockMarker   = "lib/libzkgui.so"
-	resAtomicMarker  = "lib/libtc002-bootstrap.so"
-	resEasyUIConfig  = "etc/EasyUI.cfg"
-	resWriteOKMarker = "RES_WRITE_OK"
+	ResSize         = 8 << 20
+	remoteResPath   = "/tmp/res.img"
+	resStockMarker  = "lib/libzkgui.so"
+	resAtomicMarker = "lib/libtc002-bootstrap.so"
+	resEasyUIConfig = "etc/EasyUI.cfg"
 )
 
 // ErrResImage reports a res image or backup that fails its checks.
@@ -95,8 +94,6 @@ type WriteResOptions struct {
 	Image []byte // validated with CheckResImage first
 	// Accept skips the interactive consent (the caller showed it already).
 	Accept bool
-	// Reboot restarts the clock after a verified write.
-	Reboot bool
 }
 
 // WriteResResult reports a verified write.
@@ -105,31 +102,62 @@ type WriteResResult struct {
 	ResSHA256 string // digest of the whole partition after the write
 }
 
-// WriteRes replaces the clock's res partition from stock mode. The stock UI
-// and its watchdog are stopped first: zkdaemon's auto recovery would
-// otherwise erase /data when the UI disappears. The write is verified by
-// reading back the whole partition and, if it fails, the previous contents
-// are written back by tc002-dualboot itself.
+// Errors of a res write whose result needs the user's attention.
+var (
+	// ErrResRestoreNeeded: res may be partly written; write the stock backup now.
+	ErrResRestoreNeeded = errors.New("res write failed part-way; run restore now")
+	// ErrResOutcomeUnknown: the clock did not report a result (yet).
+	ErrResOutcomeUnknown = errors.New("res write outcome unknown")
+)
+
+// The on-clock writer keeps its log on /data, which survives the restart that
+// ends every write (/tmp does not). A successful run removes it.
+const (
+	remoteResLogPath  = "/data/tc002-res-write.log"
+	resAcceptedMarker = "RES_WRITE_ACCEPTED"
+	resResultPrefix   = "RES_WRITE_RESULT "
+	resDigestPrefix   = "RES_SHA256 "
+	resUIStopTimeout  = 15 // seconds the writer waits for the stock UI to stop
+	bootIDCmd         = "cat /proc/sys/kernel/random/boot_id"
+)
+
+// WriteRes replaces the clock's res partition from stock mode.
+//
+// Stopping the stock UI drops the clock's Wi-Fi, so the whole critical
+// sequence runs on the clock in one detached tc002-dualboot process: it stops
+// zkdaemon before zkswe (zkdaemon's recovery would wipe /data once the UI is
+// gone), writes and reads back res, restores the previous contents of a
+// failed block, logs a result line to /data and restarts the clock. The host
+// only launches it, then waits for the clock to come back and checks the log
+// and a fresh digest of the partition.
 func (in *Installer) WriteRes(ctx context.Context, opts WriteResOptions) (*WriteResResult, error) {
 	kind, err := CheckResImage(opts.Image)
 	if err != nil {
 		return nil, err
 	}
-	want := ResDigest(trimErased(opts.Image))
+	data := trimErased(opts.Image)
+	want := ResDigest(data)
 	if err := in.requireConfirm(ConfirmRequest{
 		Kind:  ConfirmResWrite,
 		Title: "Replace the clock's internal app (res partition)",
-		Message: fmt.Sprintf("Writes %s to internal flash (mtd3). The clock restarts afterwards. "+
-			"Keep it on stable power until it is back. The backup used for restore is the only way back to this clock's own Ulanzi UI.", kind),
+		Message: fmt.Sprintf("Writes %s to internal flash (mtd3). The clock stops its interface (its Wi-Fi drops), writes, "+
+			"and restarts by itself. Keep it on stable power until it is back. "+
+			"The backup used for restore is the only way back to this clock's own Ulanzi UI.", kind),
 	}, opts.Accept); err != nil {
 		return nil, err
 	}
 
-	tr, _, err := in.connectAndStageDualboot(ctx)
+	tr, bundle, err := in.connectAndStageDualboot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tr.Close()
+	closeTr := func() {
+		if tr != nil {
+			_ = tr.Close()
+			tr = nil
+		}
+	}
+	defer closeTr()
 	st, err := runStatus(ctx, tr)
 	if err != nil {
 		return nil, err
@@ -142,43 +170,169 @@ func (in *Installer) WriteRes(ctx context.Context, opts WriteResOptions) (*Write
 		return nil, fmt.Errorf("%w: mtd3 is not the 8 MiB res partition on this clock", ErrUnsupportedState)
 	}
 
-	data := trimErased(opts.Image)
 	in.emit("res", LevelInfo, fmt.Sprintf("Staging the %s image (%d bytes) to %s", kind, len(data), remoteResPath))
 	if err := in.stageAndVerify(ctx, tr, data, "", remoteResPath, 0o644); err != nil {
 		return nil, err
 	}
 	imgSHA := sha256.Sum256(data)
-	// Stop the watchdog daemon before the UI: with the UI gone it would wipe /data.
-	in.emit("res", LevelInfo, "Stopping the stock UI and its watchdog")
-	out, _, err := tr.Shell(ctx, "setprop ctl.stop zkdaemon; setprop ctl.stop zkswe; sleep 1; "+
-		"echo zkdaemon=$(getprop init.svc.zkdaemon) zkswe=$(getprop init.svc.zkswe)")
-	if err != nil || !strings.Contains(out, "zkdaemon=stopped") || !strings.Contains(out, "zkswe=stopped") {
-		_, _, _ = tr.Shell(ctx, "sync; reboot")
-		return nil, fmt.Errorf("the stock UI or its watchdog did not stop (%s); nothing was written, the clock is restarting", strings.TrimSpace(out))
-	}
+	bootID := readBootID(ctx, tr)
 
-	in.emit("res", LevelWarning, "Writing internal flash (res). Do not unplug power.")
-	cmd := fmt.Sprintf("%s write-res --src %s --sha256 %s; echo rc=$?", remoteDualbootPath, remoteResPath, hex.EncodeToString(imgSHA[:]))
-	out, _, err = tr.Shell(ctx, cmd)
-	_, _, _ = tr.Shell(ctx, "rm -f "+remoteResPath)
+	// From here until the writer is detached the step must not be interrupted.
+	in.emit("res", LevelWarning, "Starting the write on the clock. Do not unplug power.")
+	cmd := fmt.Sprintf("%s write-res --src %s --sha256 %s --detach --log %s --stop-stock-ui --ui-stop-timeout %d --reboot",
+		remoteDualbootPath, remoteResPath, hex.EncodeToString(imgSHA[:]), remoteResLogPath, resUIStopTimeout)
+	out, rc, err := tr.Shell(context.WithoutCancel(ctx), cmd)
 	if err != nil {
-		return nil, fmt.Errorf("write-res: transport lost (%v); reconnect and check the clock before retrying", err)
+		return nil, fmt.Errorf("%w: the link dropped while starting the write (%v); the clock may be writing and restart by itself. "+
+			"Wait two minutes, reconnect and check the clock before retrying", ErrResOutcomeUnknown, err)
 	}
-	if !strings.Contains(out, resWriteOKMarker) || !strings.Contains(out, "res_sha256="+want) {
-		if strings.Contains(out, "rc=2") {
-			return nil, fmt.Errorf("write-res failed and the previous res could not be restored; do not reboot, run restore now: %s", strings.TrimSpace(out))
+	if rc != 0 || !strings.Contains(out, resAcceptedMarker) {
+		_, _, _ = tr.Shell(context.WithoutCancel(ctx), "rm -f "+remoteResPath)
+		return nil, fmt.Errorf("write-res refused (rc=%d); nothing was written and the stock UI keeps running: %s", rc, strings.TrimSpace(out))
+	}
+	// The stock UI stops next and takes Wi-Fi with it: the link is gone.
+	closeTr()
+	in.emit("res-wait", LevelWarning, "The clock is writing res and will restart; do not unplug power. "+
+		"Its Wi-Fi is off until it is back. Cancel only stops this app from waiting; it cannot stop the clock.")
+
+	tr, logText, err := in.awaitResWrite(ctx, bootID)
+	if err != nil {
+		return nil, err
+	}
+	in.emit("res-verify", LevelInfo, "The clock is back: checking the write log and the res partition")
+	status, fields, errLines := parseResLog(logText)
+	detail := strings.Join(errLines, "; ")
+	switch status {
+	case "ok":
+	case "rolled_back":
+		return nil, fmt.Errorf("write-res failed; res unchanged and the clock restarted: %s", detail)
+	case "not_written":
+		return nil, fmt.Errorf("nothing was written (%s); res unchanged and the clock restarted: %s", fields["reason"], detail)
+	case "failed_unrestored":
+		return nil, fmt.Errorf("%w: write-res failed and the previous res could not be put back (%s): %s", ErrResRestoreNeeded, fields["reason"], detail)
+	default:
+		return nil, fmt.Errorf("%w: the clock restarted without a result from the writer (log: %q); reconnect and check the clock, then retry or restore",
+			ErrResOutcomeUnknown, strings.TrimSpace(lastLines(logText, 6)))
+	}
+	if fields["res_sha256"] != want {
+		return nil, fmt.Errorf("%w: the clock reports res SHA-256 %s, expected %s", ErrResRestoreNeeded, fields["res_sha256"], want)
+	}
+	// Independent check: a fresh read of the whole partition by a new process.
+	if err := in.stageAndVerify(ctx, tr, bundle.Dualboot, bundle.DualbootSHA256, remoteDualbootPath, 0o755); err != nil {
+		return nil, fmt.Errorf("%w: the log reports success but the readback could not run: %v", ErrResOutcomeUnknown, err)
+	}
+	dout, drc, derr := tr.Shell(ctx, remoteDualbootPath+" res-digest")
+	got := ""
+	if derr == nil && drc == 0 {
+		if _, after, ok := strings.Cut(dout, resDigestPrefix); ok {
+			got = strings.TrimSpace(strings.SplitN(after, "\n", 2)[0])
 		}
-		// Restarting the UI by hand leaves Wi-Fi down and could let zkdaemon's
-		// recovery run; a clean reboot brings the stock system back.
-		_, _, _ = tr.Shell(ctx, "sync; reboot")
-		return nil, fmt.Errorf("write-res refused or failed; res is unchanged and the clock is restarting: %s", strings.TrimSpace(out))
 	}
-	in.emit("res", LevelSuccess, "res written and read back (SHA-256 "+want[:16]+"…)")
-	if opts.Reboot {
-		in.emit("res", LevelInfo, "Restarting the clock")
-		_, _, _ = tr.Shell(ctx, "sync; reboot")
+	if got == "" {
+		return nil, fmt.Errorf("%w: the log reports success but res-digest failed (rc=%d, err=%v): %s", ErrResOutcomeUnknown, drc, derr, strings.TrimSpace(dout))
 	}
+	if got != want {
+		return nil, fmt.Errorf("%w: res reads back as %s, expected %s", ErrResRestoreNeeded, got, want)
+	}
+	_, _, _ = tr.Shell(ctx, "rm -f "+remoteResLogPath)
+	in.emit("res", LevelSuccess, "res written, read back after the restart (SHA-256 "+want[:16]+"…)")
 	return &WriteResResult{Kind: kind, ResSHA256: want}, nil
+}
+
+// awaitResWrite waits for the clock to restart after a detached write and
+// returns a connection to it with the writer's log. A connection to the same
+// boot (Wi-Fi survived) means the writer is still busy.
+func (in *Installer) awaitResWrite(ctx context.Context, bootID string) (Transport, string, error) {
+	unknown := func(why string, cause error) error {
+		return fmt.Errorf("%w: %s; the clock finishes the write and restarts by itself. "+
+			"Reconnect it, then check the internal interface (run Restore if it does not start): %w", ErrResOutcomeUnknown, why, cause)
+	}
+	if err := sleepCtx(ctx, in.cfg.RebootWait); err != nil {
+		return nil, "", unknown("stopped waiting", err)
+	}
+	in.emit("res-wait", LevelInfo, "Waiting for the clock to restart")
+	deadline := in.cfg.Now().Add(in.cfg.ResWriteTimeout)
+	var lastErr error = errors.New("no connection yet")
+	saidBusy := false
+	for {
+		tr, err := in.cfg.Dial(ctx, in.cfg.Addr)
+		if err == nil {
+			now := readBootID(ctx, tr)
+			logText, rc, lerr := tr.Shell(ctx, "cat "+remoteResLogPath)
+			if lerr != nil || rc != 0 {
+				logText = ""
+			}
+			rebooted := bootID == "" || now == "" || now != bootID
+			_, hasResult := findResResult(logText)
+			switch {
+			case rebooted && (hasResult || (bootID != "" && now != "")):
+				return tr, logText, nil
+			case !rebooted && !saidBusy:
+				saidBusy = true
+				in.emit("res-wait", LevelInfo, "The clock is still writing (it has not restarted yet)")
+			}
+			_ = tr.Close()
+			lastErr = errors.New("the clock has not restarted yet")
+		} else {
+			lastErr = err
+		}
+		if in.cfg.Now().After(deadline) {
+			return nil, "", unknown(fmt.Sprintf("the clock did not come back within %s", in.cfg.ResWriteTimeout), lastErr)
+		}
+		if err := sleepCtx(ctx, in.cfg.ReconnectPoll); err != nil {
+			return nil, "", unknown("stopped waiting", err)
+		}
+	}
+}
+
+// readBootID returns the kernel's per-boot UUID, or "" when unavailable.
+func readBootID(ctx context.Context, tr Transport) string {
+	out, rc, err := tr.Shell(ctx, bootIDCmd)
+	if err != nil || rc != 0 {
+		return ""
+	}
+	id := strings.TrimSpace(out)
+	if len(id) < 8 || strings.ContainsAny(id, " :\n") {
+		return ""
+	}
+	return id
+}
+
+// findResResult returns the last RES_WRITE_RESULT line of the writer's log.
+func findResResult(logText string) (string, bool) {
+	line, found := "", false
+	for _, l := range strings.Split(logText, "\n") {
+		if i := strings.Index(l, resResultPrefix); i >= 0 {
+			line, found = strings.TrimSpace(l[i+len(resResultPrefix):]), true
+		}
+	}
+	return line, found
+}
+
+// parseResLog returns the result status ("" without a result line), its
+// key=value fields and the writer's ERROR lines.
+func parseResLog(logText string) (string, map[string]string, []string) {
+	fields := map[string]string{}
+	var errLines []string
+	for _, l := range strings.Split(logText, "\n") {
+		if i := strings.Index(l, "ERROR: "); i >= 0 {
+			errLines = append(errLines, strings.TrimSpace(l[i+len("ERROR: "):]))
+		}
+	}
+	line, ok := findResResult(logText)
+	if !ok {
+		return "", fields, errLines
+	}
+	parts := strings.Fields(line)
+	if len(parts) == 0 {
+		return "", fields, errLines
+	}
+	for _, f := range parts[1:] {
+		if k, v, ok := strings.Cut(f, "="); ok {
+			fields[k] = v
+		}
+	}
+	return parts[0], fields, errLines
 }
 
 // ReadResImage loads a local res image or backup.

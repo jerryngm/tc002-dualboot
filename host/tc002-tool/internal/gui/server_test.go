@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
+	"tc002-tool/internal/installer"
 )
 
 func TestLoopbackAuthentication(t *testing.T) {

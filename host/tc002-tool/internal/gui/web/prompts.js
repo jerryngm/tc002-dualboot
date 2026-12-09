@@ -233,7 +233,7 @@ const stages = [
   ['Apps', ['usbApps']],
   ['Boot', ['usbDefault', 'atomicstackTimezone']],
   ['Wi-Fi', ['wifi']],
-  ['System', ['mcuUpdate', 'mcuConfirm', 'internalApp', 'toolbox', 'rootfs']],
+  ['System', ['mcuUpdate', 'mcuConfirm', 'toolbox', 'rootfs']],
   ['SSH key', ['sshKey']],
   ['Review', ['confirm']],
 ];
@@ -282,6 +282,12 @@ export async function presentQuestion(data, answer, cancel, reportError) {
   heading.tabIndex = -1;
   page.replaceChildren(setupHeader('Choose apps for the USB drive'), stepper(q.id), heading);
   if (q.help) page.append(element('p', q.help, 'prose muted'));
+  // Navigation is held while setup runs, so this is a pointer, not a link.
+  if (q.id === 'toolbox') {
+    const note = element('div', null, 'callout info');
+    note.append(element('span', 'ON THE CLOCK ITSELF', 'tag'), element('p', 'To put the tools on the clock’s internal storage, finish or cancel this setup, then open Software on the clock under Manage. It installs over Wi-Fi and works without the USB drive.'));
+    page.append(note);
+  }
   if (q.error) page.append(element('p', q.error, 'callout warning'));
   let value;
   const next = button(q.preview ? 'Write to drive' : 'Next', () => submit({value:value()}), 'primary');

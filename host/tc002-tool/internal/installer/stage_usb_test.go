@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/installer/packages"
 )
 
 func shaHex(b []byte) string {
@@ -345,8 +345,8 @@ func TestStageRefusesOutOfScopeBeforeAnyWrite(t *testing.T) {
 		{InternalApp: InternalAppAtomic, Toolbox: ToolboxNeither, Experimental: true},
 	} {
 		err := f.stager(root, sel).Stage(context.Background())
-		if !errors.Is(err, ErrNotImplemented) {
-			t.Errorf("%+v: error = %v, want ErrNotImplemented", sel, err)
+		if !errors.Is(err, ErrInvalidSelection) {
+			t.Errorf("%+v: error = %v, want ErrInvalidSelection", sel, err)
 		}
 	}
 	if len(f.doer.calls) != 0 {

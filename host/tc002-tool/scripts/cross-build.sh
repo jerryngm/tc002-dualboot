@@ -12,7 +12,7 @@ case "$raw_write_gate" in
 esac
 gui_flags=""
 if [ -n "$raw_write_gate" ]; then
-	gui_flags="-X github.com/awtrix-weather/tc002-tool/internal/diskwriter.buildGate=$raw_write_gate"
+	gui_flags="-X tc002-tool/internal/diskwriter.buildGate=$raw_write_gate"
 fi
 
 mkdir -p "$output_dir"

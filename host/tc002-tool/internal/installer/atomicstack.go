@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/installer/packages"
 )
 
 // atomicstackPinned is the reviewed Atomicstack release the stager accepts.

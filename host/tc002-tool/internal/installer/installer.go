@@ -8,16 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/awtrix-weather/tc002-tool/internal/switcher"
+	"tc002-tool/internal/switcher"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/awtrix-weather/tc002-tool/internal/adb"
-	"github.com/awtrix-weather/tc002-tool/internal/assets"
-	"github.com/awtrix-weather/tc002-tool/internal/backup"
+	"tc002-tool/internal/adb"
+	"tc002-tool/internal/assets"
+	"tc002-tool/internal/backup"
 )
 
 const (
@@ -60,6 +60,9 @@ type Config struct {
 	RebootWait       time.Duration
 	ReconnectTimeout time.Duration
 	ReconnectPoll    time.Duration
+	// ResWriteTimeout bounds the wait for a clock that writes res on its own
+	// and restarts (stopping its UI, the write and the restart).
+	ResWriteTimeout time.Duration
 }
 
 // Installer orchestrates all TC002 dual-boot host operations with zero CLI I/O
@@ -89,6 +92,9 @@ func New(cfg Config) *Installer {
 	}
 	if cfg.ReconnectPoll <= 0 {
 		cfg.ReconnectPoll = 3 * time.Second
+	}
+	if cfg.ResWriteTimeout <= 0 {
+		cfg.ResWriteTimeout = 10 * time.Minute
 	}
 	return &Installer{cfg: cfg}
 }
@@ -140,6 +146,13 @@ func (in *Installer) stageAndVerify(ctx context.Context, tr Transport, data []by
 	if !strings.HasPrefix(remotePath, "/tmp/") {
 		return fmt.Errorf("installer: refusing non-/tmp staging path %q", remotePath)
 	}
+	return in.pushAndVerify(ctx, tr, data, wantSHA, remotePath, mode)
+}
+
+// pushAndVerify pushes data to remotePath, makes it executable when mode asks
+// for it and verifies the remote file's SHA-256: with sha256sum on the clock
+// where it exists, else by reading the file back. Callers restrict the path.
+func (in *Installer) pushAndVerify(ctx context.Context, tr Transport, data []byte, wantSHA string, remotePath string, mode os.FileMode) error {
 	if wantSHA == "" {
 		sum := sha256.Sum256(data)
 		wantSHA = hex.EncodeToString(sum[:])

@@ -235,14 +235,14 @@ func TestPreviewMCUStates(t *testing.T) {
 
 func TestGuidedMCUAsksOnlyForEligibleChipAndConfirmsClock(t *testing.T) {
 	// Eligible: MCU yes, then the clock confirmation.
-	p := &scripted{answers: []any{"awtrix", "no", "yes", "yes", "stock", "neither", "keep", "yes"}}
+	p := &scripted{answers: []any{"awtrix", "no", "yes", "yes", "neither", "keep", "yes"}}
 	base := DefaultGuidedSelection()
 	base.MCUStatus = stockChip()
 	sel, prev, err := RunGuided(context.Background(), p, base, newFake(), time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []QuestionID{QuestionUSBApps, QuestionWifi, QuestionMCUUpdate, QuestionMCUConfirm, QuestionInternalApp, QuestionToolbox, QuestionRootfs, QuestionConfirm}
+	want := []QuestionID{QuestionUSBApps, QuestionWifi, QuestionMCUUpdate, QuestionMCUConfirm, QuestionToolbox, QuestionRootfs, QuestionConfirm}
 	if got := ids(p.asked); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("asked %v", got)
 	}
@@ -254,14 +254,14 @@ func TestGuidedMCUAsksOnlyForEligibleChipAndConfirmsClock(t *testing.T) {
 	}
 
 	// Declining the confirmation drops the update.
-	p = &scripted{answers: []any{"awtrix", "no", "yes", "no", "stock", "neither", "keep", "yes"}}
+	p = &scripted{answers: []any{"awtrix", "no", "yes", "no", "neither", "keep", "yes"}}
 	if sel, _, err = RunGuided(context.Background(), p, base, newFake(), time.Now); err != nil || sel.MCUUpdate || sel.MCUClock != "" {
 		t.Fatalf("declined: %+v %v", sel, err)
 	}
 
 	// A capable or unknown chip is never asked about.
 	for _, st := range []*MCUStatus{nil, {Read: true, UID: benchUID, Version: "V1.0.17", Installed: 13, PCM: true, Stream: true}} {
-		p = &scripted{answers: []any{"awtrix", "no", "stock", "neither", "keep", "yes"}}
+		p = &scripted{answers: []any{"awtrix", "no", "neither", "keep", "yes"}}
 		base.MCUStatus = st
 		if sel, _, err = RunGuided(context.Background(), p, base, newFake(), time.Now); err != nil || sel.MCUUpdate {
 			t.Fatalf("%+v: %+v %v", st, sel, err)

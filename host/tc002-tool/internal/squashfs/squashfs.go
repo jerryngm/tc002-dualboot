@@ -1,9 +1,13 @@
-// Package squashfs is a minimal, bounded, read-only SquashFS 4.0 reader for
-// xz-compressed images made of directories and regular files. The host uses it
-// to verify and repack AWTRIX release images without trusting them: the image
-// is hostile data, every on-disk size is bounded before use, and anything
-// outside the supported subset (symlinks, devices, fifos, sockets, xattrs,
-// other compressors) is rejected.
+// Package squashfs is a minimal, bounded SquashFS 4.0 reader and writer for
+// xz-compressed images.
+//
+// The reader verifies and repacks images without trusting them: the image is
+// hostile data, every on-disk size is bounded before use, and anything outside
+// the supported subset (devices, fifos, sockets, xattrs, other compressors) is
+// rejected. Walk and ReadFile accept directories and regular files only;
+// WalkAll also reports symbolic links, with a bounded target length.
+//
+// The writer (writer.go) produces images the TC002 kernel can mount.
 package squashfs
 
 import (
@@ -39,6 +43,7 @@ const (
 	maxEntries          = 8192 // entries in the whole tree
 	maxDepth            = 16
 	maxNameLen          = 255
+	maxSymlinkLen       = 4095 // PATH_MAX less the terminating NUL
 	maxFileSize         = 64 << 20
 	maxTotalBytes       = 64 << 20 // file bytes returned over the life of an FS
 	maxFragCache        = 32 << 20
@@ -48,8 +53,11 @@ const (
 	maxDirRun           = 256
 	inodeDir            = 1
 	inodeFile           = 2
+	inodeSymlink        = 3
 	inodeExtDir         = 8
 	inodeExtFile        = 9
+	inodeExtSymlink     = 10
+	maxIDs              = 1 << 16 // the superblock count is 16 bits
 	metaStoredFlag      = 0x8000
 	dataStoredFlag      = 1 << 24
 )
@@ -59,6 +67,10 @@ type FS struct {
 	data      []byte
 	blockSize uint32
 	rootRef   uint64
+	modTime   uint32
+	idCount   uint16
+	idStart   uint64
+	ids       []uint32 // loaded by WalkAll
 	inodes    metaTable
 	dirs      metaTable
 	frags     []fragEntry
@@ -91,9 +103,22 @@ func (t *metaTable) at(block, off uint64) (int, error) {
 	return pos, nil
 }
 
+type inodeKind uint8
+
+const (
+	kindDir inodeKind = iota
+	kindFile
+	kindLink
+)
+
 type inode struct {
-	file      bool
+	kind      inodeKind
 	perm      fs.FileMode
+	mode      uint16 // permission, setuid, setgid and sticky bits as stored
+	uidIdx    uint16
+	gidIdx    uint16
+	mtime     uint32
+	target    string // symlinks
 	dirBlock  uint32
 	dirOffset uint16
 	dirSize   uint32 // listing size as stored (includes 3 bytes)
@@ -134,7 +159,8 @@ func Open(data []byte) (f *FS, err error) {
 	if used > uint64(len(data)) || used < superblockSize {
 		return nil, fmt.Errorf("%w: image shorter than its recorded size", ErrCorrupt)
 	}
-	f = &FS{data: data[:used], blockSize: bs, rootRef: le.Uint64(sb[32:]), fragCache: map[uint32][]byte{}}
+	f = &FS{data: data[:used], blockSize: bs, rootRef: le.Uint64(sb[32:]), fragCache: map[uint32][]byte{},
+		modTime: le.Uint32(sb[8:]), idCount: le.Uint16(sb[26:]), idStart: le.Uint64(sb[48:])}
 
 	idTable, xattrTable := le.Uint64(sb[48:]), le.Uint64(sb[56:])
 	inodeStart, dirStart := le.Uint64(sb[64:]), le.Uint64(sb[72:])
@@ -276,9 +302,35 @@ func (f *FS) loadInode(ref uint64) (*inode, error) {
 	}
 	le := binary.LittleEndian
 	typ, mode := le.Uint16(b[pos:]), le.Uint16(b[pos+2:])
-	in := &inode{perm: fs.FileMode(mode & 0o777)}
+	in := &inode{perm: fs.FileMode(mode & 0o777), mode: mode & 0o7777,
+		uidIdx: le.Uint16(b[pos+4:]), gidIdx: le.Uint16(b[pos+6:]), mtime: le.Uint32(b[pos+8:])}
 	p := pos + 16
 	switch typ {
+	case inodeSymlink, inodeExtSymlink:
+		if err := need(16 + 8); err != nil {
+			return nil, err
+		}
+		size := le.Uint32(b[p+4:])
+		if size == 0 || size > maxSymlinkLen {
+			return nil, fmt.Errorf("%w: symlink target of %d bytes", ErrBound, size)
+		}
+		n := int(size)
+		if err := need(16 + 8 + n); err != nil {
+			return nil, err
+		}
+		if typ == inodeExtSymlink {
+			if err := need(16 + 8 + n + 4); err != nil {
+				return nil, err
+			}
+			if le.Uint32(b[p+8+n:]) != noXattr {
+				return nil, fmt.Errorf("%w: extended attributes", ErrUnsupported)
+			}
+		}
+		target := string(b[p+8 : p+8+n])
+		if strings.IndexByte(target, 0) >= 0 {
+			return nil, fmt.Errorf("%w: symlink target contains NUL", ErrCorrupt)
+		}
+		in.kind, in.target = kindLink, target
 	case inodeDir:
 		if err := need(16 + 16); err != nil {
 			return nil, err
@@ -296,7 +348,7 @@ func (f *FS) loadInode(ref uint64) (*inode, error) {
 		if err := need(16 + 16); err != nil {
 			return nil, err
 		}
-		in.file = true
+		in.kind = kindFile
 		in.blocks, in.fragIdx, in.fragOff = uint64(le.Uint32(b[p:])), le.Uint32(b[p+4:]), le.Uint32(b[p+8:])
 		in.fileSize = uint64(le.Uint32(b[p+12:]))
 		in.sizesPos = p + 16
@@ -307,12 +359,12 @@ func (f *FS) loadInode(ref uint64) (*inode, error) {
 		if le.Uint32(b[p+36:]) != noXattr {
 			return nil, fmt.Errorf("%w: extended attributes", ErrUnsupported)
 		}
-		in.file = true
+		in.kind = kindFile
 		in.blocks, in.fileSize = le.Uint64(b[p:]), le.Uint64(b[p+8:])
 		in.fragIdx, in.fragOff = le.Uint32(b[p+28:]), le.Uint32(b[p+32:])
 		in.sizesPos = p + 40
 	default:
-		return nil, fmt.Errorf("%w: inode type %d (only regular files and directories are allowed)", ErrUnsupported, typ)
+		return nil, fmt.Errorf("%w: inode type %d (only regular files, directories and symlinks are allowed)", ErrUnsupported, typ)
 	}
 	return in, nil
 }
@@ -377,11 +429,148 @@ func (f *FS) readDir(in *inode) ([]dirEntry, error) {
 // ErrUnsupported before fn sees them. Directories carry fs.ModeDir.
 func (f *FS) Walk(fn func(path string, mode fs.FileMode, size int64) error) (err error) {
 	defer recoverCorrupt(&err)
+	return f.walk(func(p string, in *inode) error {
+		switch in.kind {
+		case kindFile:
+			return fn(p, in.perm, int64(in.fileSize))
+		case kindDir:
+			return fn(p, in.perm|fs.ModeDir, 0)
+		}
+		return fmt.Errorf("%w: %s is a symlink (only regular files and directories are allowed)", ErrUnsupported, p)
+	})
+}
+
+// Entry describes one inode reported by WalkAll.
+type Entry struct {
+	Path string
+	// Mode carries fs.ModeDir or fs.ModeSymlink for those types, the
+	// permission bits, and fs.ModeSetuid, fs.ModeSetgid and fs.ModeSticky.
+	Mode     fs.FileMode
+	UID, GID uint32
+	ModTime  uint32 // seconds since the Unix epoch
+	Size     int64  // regular files
+	Target   string // symlinks
+}
+
+// ModeFromUnix converts stored permission, setuid, setgid and sticky bits.
+func ModeFromUnix(bits uint16) fs.FileMode {
+	m := fs.FileMode(bits & 0o777)
+	if bits&0o4000 != 0 {
+		m |= fs.ModeSetuid
+	}
+	if bits&0o2000 != 0 {
+		m |= fs.ModeSetgid
+	}
+	if bits&0o1000 != 0 {
+		m |= fs.ModeSticky
+	}
+	return m
+}
+
+// unixMode is the inverse of ModeFromUnix for the permission part of m.
+func unixMode(m fs.FileMode) uint16 {
+	bits := uint16(m.Perm())
+	if m&fs.ModeSetuid != 0 {
+		bits |= 0o4000
+	}
+	if m&fs.ModeSetgid != 0 {
+		bits |= 0o2000
+	}
+	if m&fs.ModeSticky != 0 {
+		bits |= 0o1000
+	}
+	return bits
+}
+
+// ModTime is the image's creation time from the superblock.
+func (f *FS) ModTime() uint32 { return f.modTime }
+
+// WalkAll is Walk with symlinks, ownership and modification times. The root
+// itself is reported first with the path ".".
+func (f *FS) WalkAll(fn func(Entry) error) (err error) {
+	defer recoverCorrupt(&err)
+	if err := f.loadIDs(); err != nil {
+		return fmt.Errorf("id table: %w", err)
+	}
+	entry := func(p string, in *inode) (Entry, error) {
+		if int(in.uidIdx) >= len(f.ids) || int(in.gidIdx) >= len(f.ids) {
+			return Entry{}, fmt.Errorf("%w: %s has an owner index past the id table", ErrCorrupt, p)
+		}
+		e := Entry{Path: p, Mode: ModeFromUnix(in.mode), UID: f.ids[in.uidIdx], GID: f.ids[in.gidIdx], ModTime: in.mtime}
+		switch in.kind {
+		case kindDir:
+			e.Mode |= fs.ModeDir
+		case kindLink:
+			e.Mode |= fs.ModeSymlink
+			e.Target = in.target
+		case kindFile:
+			e.Size = int64(in.fileSize)
+		}
+		return e, nil
+	}
 	root, err := f.loadInode(f.rootRef)
 	if err != nil {
 		return err
 	}
-	if root.file {
+	if root.kind != kindDir {
+		return fmt.Errorf("%w: root is not a directory", ErrCorrupt)
+	}
+	e, err := entry(".", root)
+	if err != nil {
+		return err
+	}
+	if err := fn(e); err != nil {
+		return err
+	}
+	return f.walk(func(p string, in *inode) error {
+		e, err := entry(p, in)
+		if err != nil {
+			return err
+		}
+		return fn(e)
+	})
+}
+
+// loadIDs reads the uid/gid table: an index of metadata block pointers at
+// idStart, each block holding up to 2048 little-endian 32-bit ids.
+func (f *FS) loadIDs() error {
+	if f.ids != nil {
+		return nil
+	}
+	n := uint64(f.idCount)
+	if n == 0 {
+		return fmt.Errorf("%w: no ids", ErrCorrupt)
+	}
+	blocks := (n*4 + metaBlockMax - 1) / metaBlockMax
+	if f.idStart > uint64(len(f.data)) || blocks*8 > uint64(len(f.data))-f.idStart {
+		return fmt.Errorf("%w: id index past end", ErrCorrupt)
+	}
+	var raw []byte
+	for i := uint64(0); i < blocks; i++ {
+		block, _, err := f.readMeta(binary.LittleEndian.Uint64(f.data[f.idStart+i*8:]))
+		if err != nil {
+			return err
+		}
+		raw = append(raw, block...)
+	}
+	if uint64(len(raw)) < n*4 {
+		return fmt.Errorf("%w: id table too short", ErrCorrupt)
+	}
+	ids := make([]uint32, n)
+	for i := range ids {
+		ids[i] = binary.LittleEndian.Uint32(raw[i*4:])
+	}
+	f.ids = ids
+	return nil
+}
+
+// walk visits every inode below the root depth-first in stored order.
+func (f *FS) walk(fn func(path string, in *inode) error) error {
+	root, err := f.loadInode(f.rootRef)
+	if err != nil {
+		return err
+	}
+	if root.kind != kindDir {
 		return fmt.Errorf("%w: root is not a directory", ErrCorrupt)
 	}
 	count := 0
@@ -403,20 +592,16 @@ func (f *FS) Walk(fn func(path string, mode fs.FileMode, size int64) error) (err
 				return fmt.Errorf("%s%s: %w", prefix, e.name, err)
 			}
 			p := prefix + e.name
-			if in.file {
-				if in.fileSize > maxFileSize {
-					return fmt.Errorf("%w: %s is %d bytes", ErrBound, p, in.fileSize)
-				}
-				if err := fn(p, in.perm, int64(in.fileSize)); err != nil {
+			if in.kind == kindFile && in.fileSize > maxFileSize {
+				return fmt.Errorf("%w: %s is %d bytes", ErrBound, p, in.fileSize)
+			}
+			if err := fn(p, in); err != nil {
+				return err
+			}
+			if in.kind == kindDir {
+				if err := walk(in, p+"/", depth+1); err != nil {
 					return err
 				}
-				continue
-			}
-			if err := fn(p, in.perm|fs.ModeDir, 0); err != nil {
-				return err
-			}
-			if err := walk(in, p+"/", depth+1); err != nil {
-				return err
 			}
 		}
 		return nil
@@ -436,7 +621,7 @@ func (f *FS) ReadFile(path string) (data []byte, err error) {
 		return nil, fmt.Errorf("%w: path deeper than %d", ErrBound, maxDepth)
 	}
 	for _, part := range parts {
-		if part == "" || part == "." || part == ".." || in.file {
+		if part == "" || part == "." || part == ".." || in.kind != kindDir {
 			return nil, fmt.Errorf("%w: %q", ErrNotFound, path)
 		}
 		entries, err := f.readDir(in)
@@ -457,8 +642,8 @@ func (f *FS) ReadFile(path string) (data []byte, err error) {
 			return nil, fmt.Errorf("%w: %q", ErrNotFound, path)
 		}
 	}
-	if !in.file {
-		return nil, fmt.Errorf("%w: %q is a directory", ErrNotFound, path)
+	if in.kind != kindFile {
+		return nil, fmt.Errorf("%w: %q is not a regular file", ErrNotFound, path)
 	}
 	return f.readContent(in)
 }

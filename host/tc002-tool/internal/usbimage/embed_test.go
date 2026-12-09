@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage/usbimagetest"
+	"tc002-tool/internal/usbimage/usbimagetest"
 )
 
 func TestEmbeddedPlaceholderFailsClosed(t *testing.T) {

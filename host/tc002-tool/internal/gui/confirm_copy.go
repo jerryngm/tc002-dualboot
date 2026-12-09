@@ -1,6 +1,6 @@
 package gui
 
-import "github.com/awtrix-weather/tc002-tool/internal/installer"
+import "tc002-tool/internal/installer"
 
 // Confirmation kinds raised by the GUI itself rather than by the engine.
 const (
@@ -10,6 +10,10 @@ const (
 	ConfirmStageUSB installer.ConfirmKind = "stage_usb"
 	// ConfirmStage1Upgrade precedes replacing the boot helper (stage1) on the clock.
 	ConfirmStage1Upgrade installer.ConfirmKind = "stage1_upgrade"
+	// ConfirmToolboxInstall precedes writing nshbox to the clock's internal /data.
+	ConfirmToolboxInstall installer.ConfirmKind = "toolbox_install"
+	// ConfirmToolboxRemove precedes deleting nshbox from the clock's internal /data.
+	ConfirmToolboxRemove installer.ConfirmKind = "toolbox_remove"
 )
 
 // Modal levels and confirmation modes understood by the web frontend.
@@ -102,6 +106,26 @@ var confirmCopy = map[installer.ConfirmKind]ConfirmCopy{
 		Mode:     modeHold,
 		Action:   "Hold to update",
 		Checks:   []string{"The clock is on its power supply."},
+	},
+	ConfirmToolboxInstall: {
+		Level:    levelWarning,
+		Title:    "Install the command-line tools on the clock",
+		Risk:     "nshbox is downloaded, checked against its reviewed SHA-256 and copied to /data/bin/nshbox on the clock's internal storage. The copy is checked on the clock before it takes the name. An older nshbox file there is replaced. No other file changes and no command links are created.",
+		BackedUp: "Nothing is backed up. Boot settings, the interface and the USB drive are not changed.",
+		Recovery: "Remove the tools here at any time. The clock does not need nshbox to start.",
+		Mode:     modeHold,
+		Action:   "Hold to install",
+		Checks:   []string{"The clock is on its power supply."},
+	},
+	ConfirmToolboxRemove: {
+		Level:    levelWarning,
+		Title:    "Remove the command-line tools from the clock",
+		Risk:     "/data/bin/nshbox is deleted from the clock's internal storage if it is the nshbox this app installs. A link or a different file at that path is left alone.",
+		BackedUp: "Nothing is backed up. Nothing else on the clock changes.",
+		Recovery: "Install the tools again here at any time.",
+		Mode:     modeHold,
+		Action:   "Hold to remove",
+		Checks:   []string{},
 	},
 }
 

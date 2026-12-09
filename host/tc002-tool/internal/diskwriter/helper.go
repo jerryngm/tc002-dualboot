@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/awtrix-weather/tc002-tool/internal/usbimage"
+	"tc002-tool/internal/usbimage"
 )
 
 // HelperCommand is the hidden tc002-gui subcommand that runs elevated.

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
+	"tc002-tool/internal/installer"
 )
 
 // rootfsVerifyVolume is replaced in tests to skip OS volume identity checks.

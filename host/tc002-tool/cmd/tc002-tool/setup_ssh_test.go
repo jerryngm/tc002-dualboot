@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/awtrix-weather/tc002-tool/internal/installer"
+	"tc002-tool/internal/installer"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -129,8 +129,8 @@ func TestSetupGuidedOffersDiscoveredKey(t *testing.T) {
 	home := t.TempDir()
 	line, _ := writeKeyPair(t, home)
 	setupHomeDir = func() (string, error) { return home, nil }
-	// USB app default (stock), internal default, toolbox default (usb), SSH key default
-	// (the discovered key), confirm default, then skip the debug log.
+	// USB app default (none), toolbox default (usb), root filesystem default,
+	// SSH key default (the discovered key), confirm default, then skip the debug log.
 	rc, out, errs := runSetupTest([]string{"--dry-run"}, "\n\n\n\n\n\n")
 	if rc != 0 {
 		t.Fatalf("rc=%d stderr=%s", rc, errs)

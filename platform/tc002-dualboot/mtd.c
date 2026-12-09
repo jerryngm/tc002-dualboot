@@ -500,6 +500,18 @@ static int validate_open_res(int fd, const char *mtd_path, int *is_char_out, cha
     return -1;
 }
 
+int mtd_res_check(const char *mtd_path, char *errbuf, size_t errlen) {
+    int fd = open(mtd_path, O_RDONLY);
+    if (fd < 0) {
+        snprintf(errbuf, errlen, "open(%s) failed: %s", mtd_path, strerror(errno));
+        return -1;
+    }
+    int is_char = 0;
+    int rc = validate_open_res(fd, mtd_path, &is_char, errbuf, errlen);
+    close(fd);
+    return rc;
+}
+
 /* Erase (or, for a test image, fill with 0xFF) and program one erase block. */
 static int program_block(int fd, int is_char, uint32_t off, const uint8_t *data,
                          char *errbuf, size_t errlen) {

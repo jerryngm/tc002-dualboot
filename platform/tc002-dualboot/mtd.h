@@ -62,6 +62,10 @@ int mtd_resolve_res_path(const char *root_prefix, char *out_path, size_t out_cap
  */
 int mtd_write_res(const char *mtd_path, const uint8_t *new_img, char *errbuf, size_t errlen);
 
+/* Opens mtd_path read-only and checks it is the 8 MiB NOR res partition
+ * (or an 8 MiB test image). Returns 0 or -1 with errbuf set. */
+int mtd_res_check(const char *mtd_path, char *errbuf, size_t errlen);
+
 /* SHA-256 of the whole res partition, read from the device (or test image). */
 int mtd_res_sha256_hex(const char *mtd_path, char out_hex[65]);
 
