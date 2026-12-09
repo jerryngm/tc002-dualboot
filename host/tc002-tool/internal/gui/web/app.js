@@ -1,7 +1,7 @@
 import {setLED} from './display.js';
 import {confirmAction, closePrompt, element, errorBlock, presentQuestion} from './prompts.js';
 import {renderClockSoftware} from './screens/clock-software.js';
-import {renderConnect} from './screens/connect.js';
+import {moveClock, renderConnect} from './screens/connect.js';
 import {renderInstall} from './screens/install.js';
 import {renderInternalRes} from './screens/internal-res.js';
 import {renderJourney} from './screens/journeys.js';
@@ -123,7 +123,10 @@ function run(action, args = {}, hooks = {}) {
   });
 }
 function navigate(route) { location.hash = route; }
+// suggestAddr offers the running operation an address where a restarted
+// clock may be; the server validates it and the engine checks the clock.
 const ui = {run,navigate,confirm:confirmAction,cancel:cancelOperation,lockCancel,guard,
+  suggestAddr: addr => post('candidate', {addr}),
   setStatus: text => { status.textContent = text; }};
 source.onmessage = ({data:raw}) => {
   const event = JSON.parse(raw);
@@ -153,6 +156,8 @@ function handleEvent({type,data,operationId,detail,code}) {
     progress.hidden = false;
     if (total > 0) { progress.max = total; progress.value = current; } else progress.removeAttribute('value');
     setLED({icon:'usb', text:data.Step || 'Setup', color:'cyan', progress:total > 0 ? current/total : null});
+    // The clock came back at a new address: every screen follows it.
+    if (data.Addr) moveClock(data.Addr);
     pending?.hooks?.onProgress?.(data);
   } else if (type === 'question' && questionID !== data.id) {
     questionID = data.id;

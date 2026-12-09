@@ -207,6 +207,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid or expired answer", 409)
 			return
 		}
+	case "POST /api/candidate":
+		var req struct{ Addr string }
+		if !decode(w, r, &req, 1<<10) {
+			return
+		}
+		addr, err := parseClockAddr(req.Addr)
+		if err != nil {
+			message := err.Error()
+			var friendly userError
+			if errors.As(err, &friendly) {
+				message = friendly.UserMessage()
+			}
+			http.Error(w, message, 400)
+			return
+		}
+		if err := s.session.addCandidate(addr); err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
 	case "GET /api/events":
 		s.stream(w, r)
 		return

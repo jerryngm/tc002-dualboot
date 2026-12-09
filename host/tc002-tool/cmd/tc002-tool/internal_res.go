@@ -26,9 +26,11 @@ which also turns its Wi-Fi off, so the clock writes on its own and restarts.`
 // Test seams: the installer for an address, the runtime source and the
 // backup directory.
 var (
-	internalInstaller = func(addr string, yes bool) *installer.Installer { return newCLIInstaller(addr, yes, true) }
-	resBuildOptions   = func() installer.ResBuildOptions { return installer.ResBuildOptions{} }
-	resBackupBase     = backup.BaseDir
+	internalInstaller = func(addr string, yes, scan bool) *installer.Installer {
+		return newCLIInstallerScan(addr, yes, true, scan)
+	}
+	resBuildOptions = func() installer.ResBuildOptions { return installer.ResBuildOptions{} }
+	resBackupBase   = backup.BaseDir
 )
 
 // runInternal builds, installs or restores the clock's internal res
@@ -57,6 +59,7 @@ func runInternalRes(ctx context.Context, args []string, stdout, stderr io.Writer
 	noMountCheck := fs.Bool("no-mount-check", false, "Skip the on-clock kernel mount check of a built image")
 	noReboot := fs.Bool("no-reboot", false, "No longer supported: the clock always restarts after a res write")
 	yes := fs.Bool("yes", false, "Skip the confirmation prompt")
+	noScan := scanFlag(fs)
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -99,7 +102,7 @@ func runInternalRes(ctx context.Context, args []string, stdout, stderr io.Writer
 		return usageErr("internal build needs --backup, --stock-backup, or --host to pick this clock's newest backup")
 	}
 
-	inst := internalInstaller(target, *yes)
+	inst := internalInstaller(target, *yes, !*noScan)
 	// The stock backup must be usable before anything is written: it is the way back.
 	sb, err := selectStockBackup(ctx, inst, *backupDir, *stock, stderr)
 	if err != nil {
@@ -157,6 +160,7 @@ func runInternalRes(ctx context.Context, args []string, stdout, stderr io.Writer
 
 	fmt.Fprintln(stderr, "Phases: staging the image -> writing on the clock (it stops its interface and Wi-Fi) -> waiting for its restart -> verifying.")
 	res, err := inst.WriteRes(ctx, installer.WriteResOptions{Image: img, Accept: *yes})
+	printMoved(stdout, target, inst)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		switch {

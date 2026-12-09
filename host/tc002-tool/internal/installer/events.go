@@ -22,6 +22,9 @@ type ProgressEvent struct {
 	Message   string
 	Current   int64
 	Total     int64
+	// Addr is set on the "reconnect" event that reports the clock at a new
+	// address (host:port) after a restart.
+	Addr string `json:"Addr,omitempty"`
 }
 
 // ProgressCallback receives structured progress events.

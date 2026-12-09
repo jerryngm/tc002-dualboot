@@ -21,6 +21,7 @@ type internalFixture struct {
 	stock   []byte
 	tgzPath string
 	dir     string // newest backup of the mock clock
+	scan    []bool // whether each engine may look for a moved clock
 }
 
 // withInternalMock routes `internal` to mock with a synthetic stock backup in
@@ -45,7 +46,8 @@ func withInternalMock(t *testing.T) *internalFixture {
 		t.Fatal(err)
 	}
 	oldI, oldO, oldB := internalInstaller, resBuildOptions, resBackupBase
-	internalInstaller = func(addr string, yes bool) *installer.Installer {
+	internalInstaller = func(addr string, yes, scan bool) *installer.Installer {
+		f.scan = append(f.scan, scan)
 		return installer.New(installer.Config{Addr: addr, LoadAssets: installertest.FakeAssets,
 			RebootWait: time.Millisecond, ReconnectPoll: time.Millisecond, ResWriteTimeout: 2 * time.Second,
 			Dial: func(context.Context, string) (installer.Transport, error) {
@@ -165,6 +167,37 @@ func TestInternalRestoreWritesTheStockFile(t *testing.T) {
 	rc, stdout, stderr := runInternalTest("restore", "--host", "192.168.1.50", "--stock-backup", filepath.Join(f.dir, "mtd3-res.bin"), "--yes")
 	if rc != 0 || !strings.Contains(stdout, "starts stock") {
 		t.Fatalf("rc=%d stdout=%s stderr=%s", rc, stdout, stderr)
+	}
+}
+
+func TestInternalNoScanKeepsTheGivenAddress(t *testing.T) {
+	f := withInternalMock(t)
+	stock := filepath.Join(f.dir, "mtd3-res.bin")
+	if rc, _, stderr := runInternalTest("restore", "--host", "192.168.1.50", "--stock-backup", stock, "--yes"); rc != 0 {
+		t.Fatalf("restore: %s", stderr)
+	}
+	if rc, _, stderr := runInternalTest("restore", "--no-scan", "--host", "192.168.1.50", "--stock-backup", stock, "--yes"); rc != 0 {
+		t.Fatalf("restore --no-scan: %s", stderr)
+	}
+	if len(f.scan) != 2 || !f.scan[0] || f.scan[1] {
+		t.Fatalf("scan per run %v, want [true false]", f.scan)
+	}
+}
+
+func TestCLIRediscoverAndMovedAddress(t *testing.T) {
+	if cliRediscover(false) != nil || cliRediscover(true) == nil {
+		t.Fatal("--no-scan must disable rediscovery and only it")
+	}
+	var out bytes.Buffer
+	inst := installer.New(installer.Config{Addr: "192.168.1.146"})
+	printMoved(&out, "192.168.1.146", inst)
+	printMoved(&out, "192.168.1.146:5555", inst)
+	if out.Len() != 0 {
+		t.Fatalf("printed an unchanged address: %q", out.String())
+	}
+	printMoved(&out, "192.168.1.120", inst)
+	if !strings.Contains(out.String(), "now at 192.168.1.146:5555 (was 192.168.1.120:5555)") {
+		t.Fatalf("moved message %q", out.String())
 	}
 }
 

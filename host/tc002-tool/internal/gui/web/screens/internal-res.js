@@ -1,6 +1,6 @@
 import {setLED} from '../display.js';
 import {button, element, errorBlock, toast} from '../prompts.js';
-import {callout, checklist, clock, connectForm, heading, section} from './connect.js';
+import {callout, checklist, clock, connectForm, heading, moveClock, newAddressField, section} from './connect.js';
 
 const MAX = 8 * 1024 * 1024;
 const S = {ack: false, mode: 'install', files: {}, result: null, error: null,
@@ -328,8 +328,18 @@ async function write(ui, mode) {
   const note = element('p', 'Cancel is unavailable while the write starts.', 'muted');
   progress.append(callout('danger', 'DO NOT UNPLUG', 'Do not close this window or unplug the clock.'), phase, note);
   mount.root.append(progress);
+  let fallback = null;
   try {
     S.result = await ui.run('res.write', args, {onProgress: ev => {
+      // Waiting for the restarted clock: offer the manual address field
+      // until the engine finds the clock, possibly at a new address.
+      if (ev.Step === 'reconnect' && !ev.Addr && !fallback) {
+        fallback = newAddressField(ui);
+        progress.append(fallback);
+      } else if (ev.Step === 'reconnect' && ev.Addr) {
+        fallback?.remove();
+        phase.textContent = 'The clock is back at ' + ev.Addr.replace(/:5555$/, '') + '.';
+      }
       // Starting the on-clock writer cannot be cancelled. Once it runs on its
       // own, Cancel only stops this app from waiting.
       if (ev.Step === 'res' && ev.Level === 'warning') ui.lockCancel(true);
@@ -339,9 +349,10 @@ async function write(ui, mode) {
       }
       const p = PHASES[ev.Step];
       if (p) phase.textContent = 'Step ' + p[0] + ': ' + p[1];
-      setLED({icon: 'flask', iconColor: 'red', text: 'RES', sub: ev.Step === 'res-wait' ? 'WAIT' : null, color: 'red', progress: ev.Total > 0 ? ev.Current / ev.Total : null});
+      setLED({icon: 'flask', iconColor: 'red', text: 'RES', sub: ev.Step === 'res-wait' || ev.Step === 'reconnect' ? 'WAIT' : null, color: 'red', progress: ev.Total > 0 ? ev.Current / ev.Total : null});
     }});
     S.result.mode = mode;
+    if (S.result.newAddr) moveClock(S.result.newAddr);
   } catch (error) {
     S.error = error;
   }

@@ -65,6 +65,12 @@ type Plan struct {
 	UbootTailInvariant bool   `json:"uboot_tail_invariant"`
 }
 
+// TC002ProcMTD is a /proc/mtd with the real TC002 flash layout markers (the
+// BOOT0 partition and the 8 MiB res partition). NewMockTransport uses small
+// partitions so most tests stay fast; set ProcMTD to this where the clock
+// must look like a real TC002 to the installer's identity check.
+const TC002ProcMTD = "dev:    size   erasesize  name\nmtd0: 00050000 00010000 \"BOOT0\"\nmtd3: 00800000 00010000 \"res\"\n"
+
 // MockTransport is a scripted TC002 on stock firmware. It is not safe for
 // concurrent use: read its fields after the operation under test returned.
 type MockTransport struct {
@@ -123,6 +129,12 @@ type MockTransport struct {
 	// Mounted counts successful res check mounts.
 	Mounted int
 
+	// WlanAddress is the clock's /sys/class/net/wlan0/address, from which
+	// tc002-dualboot derives device_id; it must sanitize to the device_id in
+	// StatusBefore and StatusAfter. Empty: the identity files are unreadable
+	// and only `status --json` reports the id.
+	WlanAddress string
+
 	// BeforeDevicePull, when set, runs before each partition read. A non-nil
 	// error aborts the read; tests use it to block until cancellation.
 	BeforeDevicePull func(ctx context.Context, devicePath string) error
@@ -171,6 +183,8 @@ mtd5: 00000400 00000400 "MISC"
 		},
 		RamlogOut:      "RAMLOG: boot ok\n",
 		MemAvailableKB: 40000,
+		// Sanitizes to the device_id of StatusBefore and StatusAfter.
+		WlanAddress: "tc002-unit-42",
 	}
 }
 
@@ -354,6 +368,12 @@ func (m *MockTransport) Shell(_ context.Context, cmd string) (string, int, error
 		sum := sha256.Sum256(img)
 		m.ResLaunched, m.resPending, m.linkDown = true, true, true
 		return "RES_WRITE_ACCEPTED pid=4242 log=" + ResLogPath + " image_sha256=" + hex.EncodeToString(sum[:]) + "\n", 0, nil
+
+	case cmd == "cat /sys/class/net/wlan0/address" && m.WlanAddress != "":
+		return m.WlanAddress + "\n", 0, nil
+
+	case cmd == "cat /sys/class/net/wlan0/address", cmd == "cat /sys/class/net/eth0/address", cmd == "cat /etc/machine-id":
+		return "cat: " + strings.TrimPrefix(cmd, "cat ") + ": No such file or directory", 1, nil
 
 	case cmd == "cat /proc/sys/kernel/random/boot_id":
 		return fmt.Sprintf("6f1c2d3e-0000-4000-8000-%012d\n", m.BootID), 0, nil

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"tc002-tool/internal/switcher"
 	"io"
 	"os"
 	"path/filepath"
@@ -18,6 +17,7 @@ import (
 	"tc002-tool/internal/adb"
 	"tc002-tool/internal/assets"
 	"tc002-tool/internal/backup"
+	"tc002-tool/internal/switcher"
 )
 
 const (
@@ -63,12 +63,22 @@ type Config struct {
 	// ResWriteTimeout bounds the wait for a clock that writes res on its own
 	// and restarts (stopping its UI, the write and the restart).
 	ResWriteTimeout time.Duration
+	// Rediscover, when set, lists candidate addresses (host:port) where the
+	// clock may be after a restart gave it a new DHCP lease. While waiting
+	// for the clock, the engine asks for them each poll once RediscoverAfter
+	// (default 20 s) has passed, and accepts a candidate only when it
+	// reports the device_id the clock had before the restart. The address
+	// is then reported in a "reconnect" progress event (Addr) and the
+	// result's NewAddr. Nil keeps polling the old address only.
+	Rediscover      func(ctx context.Context) ([]string, error)
+	RediscoverAfter time.Duration
 }
 
 // Installer orchestrates all TC002 dual-boot host operations with zero CLI I/O
 // dependencies so both cmd/tc002-tool and a future cmd/tc002-gui share it.
 type Installer struct {
-	cfg Config
+	cfg      Config
+	origAddr string
 }
 
 // New constructs an Installer with sensible defaults.
@@ -96,17 +106,32 @@ func New(cfg Config) *Installer {
 	if cfg.ResWriteTimeout <= 0 {
 		cfg.ResWriteTimeout = 10 * time.Minute
 	}
-	return &Installer{cfg: cfg}
+	if cfg.RediscoverAfter <= 0 {
+		cfg.RediscoverAfter = defaultRediscoverAfter
+	}
+	return &Installer{cfg: cfg, origAddr: cfg.Addr}
+}
+
+// Addr is the clock's current address: the configured one, or where the
+// clock was found after a restart.
+func (in *Installer) Addr() string { return in.cfg.Addr }
+
+// newAddr returns the clock's address when a restart moved it, else "".
+func (in *Installer) newAddr() string {
+	if adb.NormalizeAddr(in.cfg.Addr) == adb.NormalizeAddr(in.origAddr) {
+		return ""
+	}
+	return adb.NormalizeAddr(in.cfg.Addr)
 }
 
 func (in *Installer) emit(step string, level EventLevel, msg string) {
+	in.emitEvent(ProgressEvent{Step: step, Level: level, Message: msg})
+}
+
+func (in *Installer) emitEvent(ev ProgressEvent) {
 	if in.cfg.OnProgress != nil {
-		in.cfg.OnProgress(ProgressEvent{
-			Timestamp: in.cfg.Now(),
-			Step:      step,
-			Level:     level,
-			Message:   msg,
-		})
+		ev.Timestamp = in.cfg.Now()
+		in.cfg.OnProgress(ev)
 	}
 }
 
@@ -500,6 +525,9 @@ type InstallResult struct {
 	Plan          *PlanResult
 	FinalStatus   *StatusResult
 	Rebooted      bool
+	// NewAddr is where the clock came back after the restart when its
+	// address changed (host:port), else "".
+	NewAddr string
 }
 
 // Install executes the 5-step Safe Install Order:
@@ -657,11 +685,13 @@ func (in *Installer) Install(ctx context.Context, opts InstallOptions) (*Install
 	_ = tr.Close()
 	closed = true
 
+	finder := in.newClockFinder(st.DeviceID)
 	if err := sleepCtx(ctx, in.cfg.RebootWait); err != nil {
 		return res, err
 	}
 
-	tr2, err := in.waitForReconnect(ctx)
+	tr2, err := in.waitForReconnect(ctx, finder)
+	res.NewAddr = in.newAddr()
 	if err != nil {
 		return res, fmt.Errorf("post-reboot reconnect failed: %w", err)
 	}
@@ -702,11 +732,13 @@ func (in *Installer) runLiveRestoreBlock4(ctx context.Context, tr Transport, loc
 	return nil
 }
 
-func (in *Installer) waitForReconnect(ctx context.Context) (Transport, error) {
+// waitForReconnect polls until finder reaches the clock or the reconnect
+// timeout passes.
+func (in *Installer) waitForReconnect(ctx context.Context, finder *clockFinder) (Transport, error) {
 	deadline := in.cfg.Now().Add(in.cfg.ReconnectTimeout)
 	var lastErr error
 	for {
-		tr, err := in.cfg.Dial(ctx, in.cfg.Addr)
+		tr, err := finder.dial(ctx)
 		if err == nil {
 			return tr, nil
 		}

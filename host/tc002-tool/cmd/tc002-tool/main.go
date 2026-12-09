@@ -7,13 +7,17 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"tc002-tool/internal/switcher"
-	"golang.org/x/term"
 	"io"
 	"os"
 	"strings"
+	"time"
 
+	"golang.org/x/term"
+
+	"tc002-tool/internal/adb"
 	"tc002-tool/internal/installer"
+	"tc002-tool/internal/lanscan"
+	"tc002-tool/internal/switcher"
 )
 
 func main() {
@@ -50,10 +54,11 @@ Per-command flags:
   plan            --json, --unlock-ram | --keep-ram
   backup          --backup-dir <dir>
   install         --unlock-ram, --switcher-volume <TC002BOOT root>, --backup-dir <dir>,
-                  --skip-reboot, --i-accept-uboot-erase-window, --yes
+                  --skip-reboot, --i-accept-uboot-erase-window, --yes, --no-scan
   switcher-password --volume <TC002BOOT root>
-  ram-unlock      --enable | --disable, --i-accept-uboot-erase-window, --yes
-  uninstall       --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes
+  upgrade-stage1  --no-scan
+  ram-unlock      --enable | --disable, --i-accept-uboot-erase-window, --yes, --no-scan
+  uninstall       --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes, --no-scan
   restore-block4  --backup <mtd0-BOOT0.bin>, --i-accept-uboot-erase-window, --yes
   setup           --dry-run, --usb-apps awtrix,atomicstack|none, --usb-default keep|stock|awtrix|atomicstack,
                   --usb-app stock|awtrix|atomicstack (alias), --atomicstack-timezone <zone>,
@@ -67,7 +72,13 @@ Per-command flags:
   internal        build --out <file> [--backup <dir> | --stock-backup <mtd3-res.bin> | --host] [--runtime <tar.gz>],
                   install --build [--backup <dir>] [--runtime <tar.gz>] [--no-mount-check] --experimental,
                   install --image <res.bin> --stock-backup <mtd3-res.bin> --experimental,
-                  restore --stock-backup <mtd3-res.bin>; install/restore: --yes (the clock always restarts)
+                  restore --stock-backup <mtd3-res.bin>; install/restore: --yes (the clock always restarts), --no-scan
+
+After a restart the clock may get a new address from DHCP. Commands that wait
+for it (install, internal install/restore) then also look for it on this
+computer's private local networks (TCP 5555, at most the /24 around this
+computer) and continue only where the same device_id answers; the new address
+is printed. --no-scan waits at the given address only.
 
 Wi-Fi ADB (:5555) Note:
   Stock factory firmware exposes Wi-Fi ADB on TCP :5555.
@@ -207,6 +218,7 @@ func run(args []string) int {
 		skipReboot := fs.Bool("skip-reboot", false, "Do not reboot automatically after flashing")
 		acceptErase := fs.Bool("i-accept-uboot-erase-window", false, "Explicitly accept C3 mtd0 block-4 erase window")
 		yes := fs.Bool("yes", false, "Non-interactive power confirmation (still requires --i-accept-uboot-erase-window)")
+		noScan := scanFlag(fs)
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -218,7 +230,7 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
 		}
-		inst := newCLIInstaller(target, *yes, true)
+		inst := newCLIInstallerScan(target, *yes, true, !*noScan)
 		var password []byte
 		if *volume != "" {
 			var err error
@@ -237,6 +249,7 @@ func run(args []string) int {
 			AcceptPowerConfirm:     *yes,
 			AcceptUBootEraseWindow: *acceptErase,
 		})
+		printMoved(os.Stdout, target, inst)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -247,6 +260,7 @@ func run(args []string) int {
 	case "upgrade-stage1":
 		fs := flag.NewFlagSet("upgrade-stage1", flag.ContinueOnError)
 		host := fs.String("host", "", "TC002 IP or host:port")
+		noScan := scanFlag(fs)
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -258,8 +272,10 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
 		}
-		inst := newCLIInstaller(target, false, true)
-		if err := inst.UpgradeStage1(ctx); err != nil {
+		inst := newCLIInstallerScan(target, false, true, !*noScan)
+		err := inst.UpgradeStage1(ctx)
+		printMoved(os.Stdout, target, inst)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
@@ -272,6 +288,7 @@ func run(args []string) int {
 		disable := fs.Bool("disable", false, "Restore stock factory mma_heap")
 		acceptErase := fs.Bool("i-accept-uboot-erase-window", false, "Explicitly accept C3 mtd0 block-4 erase window")
 		yes := fs.Bool("yes", false, "Non-interactive mode (requires --i-accept-uboot-erase-window)")
+		noScan := scanFlag(fs)
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -287,11 +304,13 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> is required")
 			return 2
 		}
-		inst := newCLIInstaller(target, *yes, true)
-		if err := inst.RamUnlock(ctx, installer.RamUnlockOptions{
+		inst := newCLIInstallerScan(target, *yes, true, !*noScan)
+		err := inst.RamUnlock(ctx, installer.RamUnlockOptions{
 			Enable:                 *enable,
 			AcceptUBootEraseWindow: *acceptErase,
-		}); err != nil {
+		})
+		printMoved(os.Stdout, target, inst)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
@@ -303,6 +322,7 @@ func run(args []string) int {
 		backupPath := fs.String("backup", "", "Path to backed-up factory mtd0-BOOT0.bin")
 		acceptErase := fs.Bool("i-accept-uboot-erase-window", false, "Explicitly accept C3 mtd0 block-4 erase window")
 		yes := fs.Bool("yes", false, "Non-interactive mode (requires --i-accept-uboot-erase-window)")
+		noScan := scanFlag(fs)
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -314,11 +334,13 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "error: --host <ip> and --backup <mtd0.bin> are required")
 			return 2
 		}
-		inst := newCLIInstaller(target, *yes, true)
-		if err := inst.Uninstall(ctx, installer.UninstallOptions{
+		inst := newCLIInstallerScan(target, *yes, true, !*noScan)
+		err := inst.Uninstall(ctx, installer.UninstallOptions{
 			BackupMTD0Path:         *backupPath,
 			AcceptUBootEraseWindow: *acceptErase,
-		}); err != nil {
+		})
+		printMoved(os.Stdout, target, inst)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
@@ -426,9 +448,42 @@ func hostArg(fs *flag.FlagSet, flagHost string) (string, bool) {
 	return target, true
 }
 
+// cliScanInterval spaces LAN scans while a restarted clock is awaited.
+const cliScanInterval = 15 * time.Second
+
+// cliRediscover lets the engine look for a restarted clock on the local
+// networks when its address changed; nil (wait at the old address only)
+// without scan.
+func cliRediscover(scan bool) func(context.Context) ([]string, error) {
+	if !scan {
+		return nil
+	}
+	return lanscan.Every(cliScanInterval, lanscan.Scan)
+}
+
+// scanFlag adds --no-scan to a command that may restart the clock.
+func scanFlag(fs *flag.FlagSet) *bool {
+	return fs.Bool("no-scan", false, "Wait for the clock at --host only; do not look for it on the local network if a restart changes its address")
+}
+
+// printMoved tells the user the clock's new address after a restart moved it.
+func printMoved(w io.Writer, target string, inst *installer.Installer) {
+	if now := adb.NormalizeAddr(inst.Addr()); now != adb.NormalizeAddr(target) {
+		fmt.Fprintf(w, "The clock's address changed during the restart: it is now at %s (was %s). Use --host %s from now on.\n",
+			now, adb.NormalizeAddr(target), now)
+	}
+}
+
 func newCLIInstaller(addr string, nonInteractive bool, verbose bool) *installer.Installer {
+	return newCLIInstallerScan(addr, nonInteractive, verbose, false)
+}
+
+// newCLIInstallerScan is newCLIInstaller that, with scan, follows the clock
+// to a new address after a restart.
+func newCLIInstallerScan(addr string, nonInteractive, verbose, scan bool) *installer.Installer {
 	cfg := installer.Config{
-		Addr: addr,
+		Addr:       addr,
+		Rediscover: cliRediscover(scan),
 	}
 	if verbose {
 		cfg.OnProgress = func(ev installer.ProgressEvent) {

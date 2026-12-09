@@ -308,6 +308,7 @@ func writeRes(ctx context.Context, s *Session, args json.RawMessage) (any, error
 	}
 	return struct {
 		resView
-		Rebooted bool `json:"rebooted"`
-	}{resView{res.Kind, res.ResSHA256, len(img), len(img) == installer.ResSize}, true}, nil
+		Rebooted bool   `json:"rebooted"`
+		NewAddr  string `json:"newAddr,omitempty"`
+	}{resView{res.Kind, res.ResSHA256, len(img), len(img) == installer.ResSize}, true, res.NewAddr}, nil
 }

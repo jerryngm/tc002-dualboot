@@ -26,6 +26,59 @@ export function setClock(addr, status) {
   updateChip();
 }
 
+// moveClock records the address a restarted clock came back at (the
+// engine found the same device_id there) and updates the title-bar chip.
+export function moveClock(addr) {
+  if (!addr || addr === clock.addr) return;
+  clock.addr = addr;
+  updateChip();
+}
+
+// newAddressField lets the user give the address of a restarted clock the
+// running operation waits for. The app keeps searching by itself and uses
+// the address only if the same clock answers there.
+export function newAddressField(ui) {
+  const form = element('form', null, 'stack');
+  const field = element('div', null, 'field');
+  const input = element('input');
+  input.type = 'text';
+  input.id = 'clock-new-ip';
+  input.inputMode = 'decimal';
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.placeholder = '192.168.1.50';
+  const label = element('label', 'Can’t find the clock? Enter its new IP');
+  label.htmlFor = input.id;
+  field.append(label, input, element('span', 'A restart can give the clock a new address. The app also looks for it on this network by itself, and continues only where the same clock answers. Your router’s list of connected devices shows its address.', 'hint'));
+  const send = element('button', 'Try this address', 'btn');
+  send.type = 'submit';
+  const actions = element('div', null, 'actions');
+  actions.append(send);
+  const note = element('p', '', 'muted');
+  note.setAttribute('aria-live', 'polite');
+  form.append(field, actions, note);
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const addr = input.value.trim();
+    if (!/^[0-9A-Za-z.:[\]-]+$/.test(addr)) {
+      note.textContent = 'Enter an IP address like 192.168.1.50.';
+      input.focus();
+      return;
+    }
+    send.disabled = true;
+    try {
+      await ui.suggestAddr(addr);
+      note.textContent = 'Checking ' + addr + ' for the clock…';
+      input.value = '';
+    } catch (error) {
+      note.textContent = error.message;
+    } finally {
+      send.disabled = false;
+    }
+  };
+  return form;
+}
+
 export function forgetClock() {
   clock.status = null;
   updateChip();

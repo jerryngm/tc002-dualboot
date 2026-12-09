@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -75,6 +76,43 @@ type Session struct {
 	stopWord      string
 	criticalSince time.Time
 	criticalEnded time.Time
+	// candidates are addresses the user entered for a clock the running
+	// operation waits for; see addCandidate.
+	candidates []string
+}
+
+// maxCandidates bounds the addresses kept for one operation.
+const maxCandidates = 8
+
+// errNoWait answers a candidate address when no operation runs.
+var errNoWait = errors.New("no operation is waiting for the clock")
+
+// addCandidate offers addr (host:port, validated by the caller) as the
+// clock's new address to the running operation, which checks the clock's
+// identity there before using it.
+func (s *Session) addCandidate(addr string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel == nil {
+		return errNoWait
+	}
+	if slices.Contains(s.candidates, addr) {
+		return nil
+	}
+	s.candidates = append(s.candidates, addr)
+	if len(s.candidates) > maxCandidates {
+		s.candidates = s.candidates[len(s.candidates)-maxCandidates:]
+	}
+	s.emitLocked("progress", installer.ProgressEvent{Timestamp: time.Now(), Step: "reconnect", Level: installer.LevelInfo,
+		Message: "Checking " + addr + " for the clock"})
+	return nil
+}
+
+// candidateList returns the addresses entered for the running operation.
+func (s *Session) candidateList() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.candidates)
 }
 
 // errCancelRefused answers a cancel request during a step that must not be
@@ -119,6 +157,7 @@ func (s *Session) startWithID(action string, args json.RawMessage) (uint64, erro
 	s.ctx, s.cancel = ctx, cancel
 	s.done = make(chan struct{})
 	s.events = nil
+	s.candidates = nil
 	s.opID++
 	s.emitLocked("start", action)
 	s.startEvent = s.events[0]

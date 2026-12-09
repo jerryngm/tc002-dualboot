@@ -28,6 +28,7 @@ import (
 	"tc002-tool/internal/backup"
 	"tc002-tool/internal/installer"
 	"tc002-tool/internal/installer/packages"
+	"tc002-tool/internal/lanscan"
 	"tc002-tool/internal/resimage"
 	"tc002-tool/internal/switcher"
 )
@@ -87,9 +88,26 @@ func newInstaller(s *Session, addr string) *installer.Installer {
 // newInstallerProgress is newInstaller with a progress callback that may also
 // mark critical steps.
 func newInstallerProgress(s *Session, addr string, progress installer.ProgressCallback) *installer.Installer {
-	cfg := installer.Config{Addr: addr, OnProgress: progress, Confirm: s.Confirm}
+	cfg := installer.Config{Addr: addr, OnProgress: progress, Confirm: s.Confirm, Rediscover: rediscover(s)}
 	configureInstaller(&cfg)
 	return installer.New(cfg)
+}
+
+// lanScan finds ADB on the local networks; tests replace it.
+var lanScan = lanscan.Scan
+
+// lanScanInterval spaces network scans while a restarted clock is awaited.
+const lanScanInterval = 15 * time.Second
+
+// rediscover lists where a restarted clock may be: the addresses the user
+// entered while waiting, then the responders of a LAN scan. The engine
+// accepts only an address where the same clock answers.
+func rediscover(s *Session) func(context.Context) ([]string, error) {
+	scan := lanscan.Every(lanScanInterval, func(ctx context.Context) ([]string, error) { return lanScan(ctx) })
+	return func(ctx context.Context) ([]string, error) {
+		found, err := scan(ctx)
+		return append(s.candidateList(), found...), err
+	}
 }
 
 // flashWrite runs an engine call that writes the clock's flash as a critical
@@ -316,6 +334,8 @@ type installView struct {
 	Plan     *installer.PlanResult   `json:"plan"`
 	Final    *installer.StatusResult `json:"final"`
 	Rebooted bool                    `json:"rebooted"`
+	// NewAddr is the clock's address after the restart when it changed.
+	NewAddr string `json:"newAddr,omitempty"`
 }
 
 func deviceInstall(ctx context.Context, s *Session, args json.RawMessage) (any, error) {
@@ -355,7 +375,7 @@ func deviceInstall(ctx context.Context, s *Session, args json.RawMessage) (any, 
 		}
 		return nil, err
 	}
-	return installView{viewOf(res.Backup), res.Plan, res.FinalStatus, res.Rebooted}, nil
+	return installView{viewOf(res.Backup), res.Plan, res.FinalStatus, res.Rebooted, res.NewAddr}, nil
 }
 
 // checkSwitcherRequest validates an optional switcher password before any

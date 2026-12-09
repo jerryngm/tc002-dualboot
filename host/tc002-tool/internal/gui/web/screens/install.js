@@ -1,6 +1,6 @@
 import {setLED} from '../display.js';
 import {button, element, errorBlock, toast} from '../prompts.js';
-import {callout, checklist, clock, connectForm, eligibility, forgetClock, heading, recheck, section, setClock, statusReadout} from './connect.js';
+import {callout, checklist, clock, connectForm, eligibility, forgetClock, heading, moveClock, newAddressField, recheck, section, setClock, statusReadout} from './connect.js';
 import {ram, switcher} from './journeys.js';
 
 const STEPS = ['Check', 'Preview', 'Back up', 'Install', 'Restart', 'Verify'];
@@ -10,7 +10,7 @@ const METER = ['', '', 'Backing up mtd0–mtd5', 'Writing boot settings', 'Waiti
 // Engine progress steps mapped to the stepper.
 const STEP_OF = {backup: 2, stage1: 3, install: 3, switcher: 3, recovery: 3, verify: 4};
 
-const S = {step: 0, unlockRAM: false, plan: null, planError: null, log: [], result: null, error: null, running: false};
+const S = {step: 0, unlockRAM: false, plan: null, planError: null, log: [], result: null, error: null, running: false, waiting: false};
 let mount = null;
 
 export function renderInstall(root, _route, ui) {
@@ -243,7 +243,10 @@ function running(ui) {
   const actions = element('div', null, 'actions');
   actions.append(stop);
   live = {label, pct, fill, log, stop};
-  return [meter, callout('danger', 'DO NOT UNPLUG', 'Do not close this window or unplug the clock.'), log, actions];
+  const nodes = [meter, callout('danger', 'DO NOT UNPLUG', 'Do not close this window or unplug the clock.'), log, actions];
+  // While the restarted clock is awaited, the user may know its new address.
+  if (S.step === 4 && S.waiting) nodes.push(newAddressField(ui));
+  return nodes;
 }
 
 function onProgress(ev, ui) {
@@ -251,7 +254,14 @@ function onProgress(ev, ui) {
   const entry = {t: stamp(), lvl, step: ev.Step || '', msg: ev.Message || ''};
   S.log.push(entry);
   const target = STEP_OF[ev.Step];
-  if (target != null && target > S.step) {
+  // "reconnect" without an address: waiting for the restarted clock; with
+  // one: it was found there (app.js already moved the clock).
+  const waiting = ev.Step === 'reconnect' ? !ev.Addr : S.waiting;
+  if (waiting !== S.waiting && S.step === 4 && (target == null || target <= S.step)) {
+    S.waiting = waiting;
+    draw();
+  } else if (target != null && target > S.step) {
+    S.waiting = waiting;
     S.step = target;
     ui.lockCancel(S.step === 3);
     draw();
@@ -279,18 +289,20 @@ async function startInstall(ui, form) {
   }
   form.clear();
   const args = {addr: clock.addr, unlockRAM: S.unlockRAM, ...extra};
-  Object.assign(S, {step: 2, log: [], result: null, error: null, running: true});
+  Object.assign(S, {step: 2, log: [], result: null, error: null, running: true, waiting: false});
   draw();
   ui.guard(true);
   try {
     S.result = await ui.run('device.install', args, {onProgress: ev => onProgress(ev, ui)});
     S.step = 5;
+    if (S.result.newAddr) moveClock(S.result.newAddr);
     if (S.result.final) setClock(clock.addr, S.result.final);
   } catch (error) {
     S.error = error;
   } finally {
     args.password = args.repeat = '';
     S.running = false;
+    S.waiting = false;
     live = null;
     draw();
   }

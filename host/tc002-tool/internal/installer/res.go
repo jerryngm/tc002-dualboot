@@ -100,6 +100,9 @@ type WriteResOptions struct {
 type WriteResResult struct {
 	Kind      ResKind
 	ResSHA256 string // digest of the whole partition after the write
+	// NewAddr is where the clock came back after its restart when its
+	// address changed (host:port), else "".
+	NewAddr string
 }
 
 // Errors of a res write whose result needs the user's attention.
@@ -195,7 +198,7 @@ func (in *Installer) WriteRes(ctx context.Context, opts WriteResOptions) (*Write
 	in.emit("res-wait", LevelWarning, "The clock is writing res and will restart; do not unplug power. "+
 		"Its Wi-Fi is off until it is back. Cancel only stops this app from waiting; it cannot stop the clock.")
 
-	tr, logText, err := in.awaitResWrite(ctx, bootID)
+	tr, logText, err := in.awaitResWrite(ctx, bootID, st.DeviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -236,17 +239,18 @@ func (in *Installer) WriteRes(ctx context.Context, opts WriteResOptions) (*Write
 	}
 	_, _, _ = tr.Shell(ctx, "rm -f "+remoteResLogPath)
 	in.emit("res", LevelSuccess, "res written, read back after the restart (SHA-256 "+want[:16]+"…)")
-	return &WriteResResult{Kind: kind, ResSHA256: want}, nil
+	return &WriteResResult{Kind: kind, ResSHA256: want, NewAddr: in.newAddr()}, nil
 }
 
 // awaitResWrite waits for the clock to restart after a detached write and
 // returns a connection to it with the writer's log. A connection to the same
 // boot (Wi-Fi survived) means the writer is still busy.
-func (in *Installer) awaitResWrite(ctx context.Context, bootID string) (Transport, string, error) {
+func (in *Installer) awaitResWrite(ctx context.Context, bootID, deviceID string) (Transport, string, error) {
 	unknown := func(why string, cause error) error {
 		return fmt.Errorf("%w: %s; the clock finishes the write and restarts by itself. "+
 			"Reconnect it, then check the internal interface (run Restore if it does not start): %w", ErrResOutcomeUnknown, why, cause)
 	}
+	finder := in.newClockFinder(deviceID)
 	if err := sleepCtx(ctx, in.cfg.RebootWait); err != nil {
 		return nil, "", unknown("stopped waiting", err)
 	}
@@ -255,7 +259,7 @@ func (in *Installer) awaitResWrite(ctx context.Context, bootID string) (Transpor
 	var lastErr error = errors.New("no connection yet")
 	saidBusy := false
 	for {
-		tr, err := in.cfg.Dial(ctx, in.cfg.Addr)
+		tr, err := finder.dial(ctx)
 		if err == nil {
 			now := readBootID(ctx, tr)
 			logText, rc, lerr := tr.Shell(ctx, "cat "+remoteResLogPath)
