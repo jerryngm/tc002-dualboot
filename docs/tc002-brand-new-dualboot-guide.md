@@ -2,22 +2,22 @@
 
 Turn a **brand-new, sealed Ulanzi TC002** (SigmaStar SSD210 / `pioneer3`, Wi-Fi model) into a clean, reversible **2-mode dual-boot** device from Windows, macOS, or Linux **without opening the enclosure, soldering UART, or flashing `KERNEL`/`rootfs`/`res`**:
 
-- **Mode B — Pure Factory (USB unplugged, or fallback):** Boots untouched stock Ulanzi NOR firmware (`mtd1`–`mtd7` untouched, factory NOR `/data` untouched, factory `mma_heap` preserved by default unless `--unlock-ram` is enabled).
+- **Mode B — Built-In Stock OS (USB unplugged, or fallback):** The U-Boot ENV hook runs `/data/tc002/stage1`, sees no USB boot target, and hands off to the built-in stock Ulanzi NOR OS (`mtd1`–`mtd5` untouched, stock UI & settings intact, `:8088` boot switcher available; `mma_heap` preserved by default unless `--unlock-ram` is enabled). Running `uninstall` restores your backed-up `mtd0` block 4 and removes `/data/tc002/` for a true 100% factory restore.
 - **Mode A — USB OS (USB drive plugged into dock):** Soft-boots custom Linux `4.9.84` (`zImage` + appended DTB + `initramfs`), mounts a project-only `overlay.tar.gz` over strictly read-only NOR (`mtdblock2`, `/config`, `/res`), auto-provisions full-drive `TC002DATA` (`ext4`) on first boot seeded from read-only NOR `mtd:data`, unlocks +16 MB RAM (`~49 MB` `MemTotal`) + 16 MiB LZ4 `zram0` swap, and starts bundled Dropbear SSH (`:22`) + AWTRIX NG (when installed on `/data/awtrix-ng/release`).
 
 *(Legacy developer prototype scripts such as `build-tc002-env-dev.py`, `tc002-usb-init.c`, and `tc002-dualboot-install-legacy.sh` are archived for reference only under [scripts/dev/](../scripts/dev/README.md).)*
 
 ---
 
-## Easiest way to set up USB apps
+## Easiest way to set up (TC002 Setup desktop app)
 
-Use the **TC002 Setup** desktop preview to choose AWTRIX NG or Atomicstack, set a default app, and stage optional Wi-Fi and SSH settings on an already imaged USB drive. Use [Step 2](#step-2--install-the-dual-boot-hook-with-tc002-tool) to install the dual-boot hook on a new clock and [Step 3](#step-3--flash-tc002-usb-bootimgxz-to-your-usb-drive) to write the boot image with a separate imager. The built-in writer is awaiting hardware validation.
+Use the **TC002 Setup** desktop app (`tc002-gui`) to guide a stock clock through **Install dual-boot**, **Prepare USB drive**, and **Choose USB apps** (AWTRIX NG, Atomicstack, or both side by side, plus optional Wi-Fi, SSH keys, and persistent rootfs), or to manage backups, `nshbox` command-line tools, boot switcher passwords, recovery, and the experimental internal `res` builder:
 
-1. Open **TC002 Setup** using the package for your computer. [Desktop downloads and launch instructions](tc002-setup-desktop.md)
-2. Plug the imaged drive into the computer. Once `TC002BOOT` mounts, open **Change USB apps**, choose the drive, and follow the prompts. Package downloads need internet access.
-3. Eject the drive using the computer's normal eject command. Put the drive in the dock-powered TC002 and boot from USB.
+1. Open **TC002 Setup** using the package for your computer. [Desktop app guide & downloads](tc002-setup-desktop.md)
+2. Select **Start setup** to connect to your clock over Wi-Fi ADB (`:5555`), take a verified backup, and install the dual-boot hook — or jump straight to **Choose USB apps** once your `TC002BOOT` USB drive is flashed and mounted.
+3. Eject the drive cleanly, plug it into the dock-powered TC002, and power on to boot Mode A (USB OS).
 
-Open **Maintenance** to verify existing local backups or set the boot switcher password on `TC002BOOT`. **Experimental** checks local internal res images. Use `tc002-tool` for live clock operations.
+Every step below can also be performed directly from the terminal using the single-binary `tc002-tool` CLI.
 
 ---
 
@@ -25,7 +25,7 @@ Open **Maintenance** to verify existing local backups or set the boot switcher p
 
 1. **Ulanzi TC002 on original Charging Dock (`I008_ZJB_V2.0`):**
    - **Important:** Keep the clock on reliable mains/dock power whenever writing `mtd0` block 4.
-   - The USB flash drive **must be powered by the dock** (either a USB-C flash drive plugged straight into the TC002 USB-C port while sitting on the dock, or a **passive** USB 2.0 hub). Externally powering an active USB hub/PD hub causes a hang at the Ulanzi logo because the dock wires 5V straight to the Type-C `VBUS` rail and the SoC lacks a Type-C CC/PD controller.
+   - A direct USB-C flash drive plugged into the TC002 side USB-C port or a **passive (unpowered)** USB-C hub is recommended so the drive is powered straight from the docked clock. Self-powered / PD USB hubs can require temporary external power to initialize and operate properly.
 2. **USB Flash Drive (`>= 8 GB` recommended; tested: SanDisk Ultra USB 3.0 `0781:5595`):**
    - No manual Linux `fdisk`, raw SquashFS `dd`, or `mke2fs` steps are required — flash `tc002-usb-boot.img.xz` with Raspberry Pi Imager, Balena Etcher, Rufus, or `dd`.
 3. **Host CLI — [`tc002-tool`](../host/tc002-tool/README.md) (Windows, macOS, Linux):**
@@ -174,7 +174,7 @@ tc002-tool setup --usb-volume /Volumes/TC002BOOT --toolbox neither --rootfs pers
 - **Still read-only:** `/config`, `/res` and `/mnt/nor-data`.
 - **Switching back to Clean** keeps the persistent layer on disk, unused, until a reset.
 
-**Where to read the result.** After a boot where a marker was used or the state line changed from the previous boot, `tc002boot/provision/result.txt` gets a line `rootfs=clean|persistent|safe rootfs_reason=<reason> rootfs_shadowed=<n>`. A setup request also adds `rootfs_mode=` to its result line. On the clock, the last line is in `/data/tc002/rootfs/status`. The reason words are defined in [the provisioning contract](../plans/261205-1012-tc002-installer-options/usb-provision-contract.md#revision-6-2026-12-07-persistent-root-filesystem).
+**Where to read the result.** After a boot where a marker was used or the state line changed from the previous boot, `tc002boot/provision/result.txt` gets a line `rootfs=clean|persistent|safe rootfs_reason=<reason> rootfs_shadowed=<n>`. A setup request also adds `rootfs_mode=` to its result line. On the clock, the last line is in `/data/tc002/rootfs/status`. The reason words are defined in [the provisioning contract](tc002-usb-provision-contract.md#revision-6-2026-12-07-persistent-root-filesystem).
 
 Use **Change USB apps** in TC002 Setup or run `tc002-tool setup` to stage packages on a mounted `TC002BOOT` drive. The clock applies them on its next USB boot. [CLI setup options](../host/tc002-tool/README.md#options)
 
@@ -186,7 +186,7 @@ Use **Change USB apps** in TC002 Setup or run `tc002-tool setup` to stage packag
    - Stock `#1624` runs `/data/tc002/stage1`, verifies `manifest.txt`, `loader.compat`, and SHA-256 digests, increments `tc002boot/state.txt` (`attempts=N`, `last=booting`), remounts `TC002BOOT` read-only, prepends `softboot=1 mtdparts=…ro panic=5`, arms a **45 s hardware WDT**, and soft-boots `zImage` + `initrd.cpio.gz`.
    - Payload `initramfs` provisions/mounts `TC002DATA` (`p2`) at `/data`, mounts `overlay.tar.gz` (`tmpfs`) over read-only NOR `mtdblock2` (with `/config`, `/res`, and `/mnt/nor-data` all read-only), enables 16 MiB LZ4 `zram0` swap, and starts Dropbear SSH (`:22`).
    - [tc002-softboot-confirm.sh](../platform/usb-image/overlay/usr/local/bin/tc002-softboot-confirm.sh) verifies `/data` (`ext4` + `.tc002data-ready`), Dropbear SSH, and AWTRIX NG `:80/api/v1/device` (when installed), disarms the hardware WDT (`L==0 && H==0` verified), and resets `tc002boot/state.txt` to `attempts=0`, `last=ok`.
-2. **Mode B — Pure Factory:** Power off, unplug the USB drive, and power on. `stage1` sees no `TC002BOOT` volume and immediately unmounts `/data` and `exec`s stock `/sbin/init` — running 100% pure factory Ulanzi firmware.
+2. **Mode B — Built-In Stock OS:** Power off, unplug the USB drive, and power on. `stage1` sees no `TC002BOOT` volume, unmounts `/data` (after starting the `:8088` switcher when configured), and `exec`s stock `/sbin/init` — booting the built-in stock Ulanzi OS with untouched `KERNEL`/`rootfs`/`res` partitions.
 3. **Automatic Fail-Safe Fallback:** If a USB payload panics, hangs, fails `loader.compat` (`LOADER_INCOMPATIBLE`), or fails to confirm health within 45 s across `max_attempts` (default `2`), `stage1` marks `last=giveup` in `tc002boot/state.txt` and boots **Pure Factory Mode B** automatically (never mounting USB rootfs on the stock kernel or polluting factory NOR `/data`). From Factory Mode, inspect crash logs over Wi-Fi with:
    ```sh
    tc002-tool ramlog-dump --host <TC002_IP>
@@ -220,6 +220,8 @@ Use **Change USB apps** in TC002 Setup or run `tc002-tool setup` to stage packag
 ---
 
 ## Reference Docs
+- [tc002-setup-desktop.md](tc002-setup-desktop.md) — **TC002 Setup** desktop app guide, downloads, and local loopback session security.
 - [host/tc002-tool/README.md](../host/tc002-tool/README.md) — `tc002-tool` CLI reference, backup paths, and build instructions.
+- [tc002-usb-provision-contract.md](tc002-usb-provision-contract.md) — USB provisioning contract (`tc002-provision/6`: multi-app generations, Wi-Fi/SSH staging, web updates, MCU consent, persistent rootfs).
 - [tc002-custom-kernel-dualboot.md](tc002-custom-kernel-dualboot.md) — Four-layer platform architecture, kernel patches, ABI guards, and verification details.
-- [tc002-deploy.md](tc002-deploy.md) — Dropbear SSH, USB ADB recovery, weather service deployment, and `tc002-tool` operations runbook.
+- [tc002-deploy.md](tc002-deploy.md) — Dropbear SSH, macOS Apple Silicon USB ADB recovery, AWTRIX `autostart`, and `tc002-tool` operations runbook.

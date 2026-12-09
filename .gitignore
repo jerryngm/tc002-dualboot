@@ -1,13 +1,22 @@
 .DS_Store
-.pytest_cache/
-__pycache__/
-*.pyc
-backups/
-build/
-service-rs/target/
 .env
 *.key
 *.pem
+*.bundle
+
+# Local backups, build outputs, and device SSH keys
+backups/
+build/
+ssh/
+ssh-*/
+sshbk/
+
+# Local AI / editor session folders
+.agents/
+.claude/
+plans/
+
+# Kernel module build artifacts
 scripts/tc002-softboot/*.ko
 scripts/tc002-softboot/*.o
 scripts/tc002-softboot/*.mod.c
@@ -15,4 +24,3 @@ scripts/tc002-softboot/.*.cmd
 scripts/tc002-softboot/.tmp_versions/
 scripts/tc002-softboot/Module.symvers
 scripts/tc002-softboot/modules.order
-ssh/

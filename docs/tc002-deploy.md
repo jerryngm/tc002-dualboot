@@ -1,6 +1,6 @@
 # Ulanzi TC002 Deployment & Device Analysis Runbook
 
-This runbook documents how to connect to a Ulanzi TC002 across **Dual-Boot Mode A (USB OS)**, **Pure Factory Mode B**, and **internal-NOR AWTRIX NG** setups, recover from the macOS Apple Silicon USB ADB `0xe00002ed` stall, deploy the Rust weather server (`service-rs/`) and [Beautiful-Weather-AU.ax](../scripts/Beautiful-Weather-AU.ax), and manage dual-boot / RAM unlock / recovery with [`tc002-tool`](../host/tc002-tool/README.md).
+This runbook documents how to connect to a Ulanzi TC002 across **Dual-Boot Mode A (USB OS)**, **Pure Factory Mode B**, and **internal-NOR AWTRIX NG** setups, recover from the macOS Apple Silicon USB ADB `0xe00002ed` stall, configure AWTRIX NG `autostart` services, and manage dual-boot / RAM unlock / recovery with [`tc002-tool`](../host/tc002-tool/README.md).
 
 ## Device & Runtime Profile
 
@@ -12,7 +12,7 @@ This runbook documents how to connect to a Ulanzi TC002 across **Dual-Boot Mode 
 | Usable RAM (`MemTotal`) | `33,168` KB (or `~49,552` KB if `ram-unlock` enabled) | `~49,552` KB (always unlocked via `manifest.txt`) + `16` MiB LZ4 `zram0` swap |
 | Network ADB (`:5555`) | **Disabled on boot by AWTRIX NG** | **Disabled** (`/dev/android_adb` stub keeps `adbd` idle) |
 | Wi-Fi SSH (`:22`) | Optional manual Dropbear install (`/data/bin/sshd.sh`) | **Bundled out of the box** (`/usr/local/sbin/dropbear -D /data/etc/dropbear` on `:22`) |
-| LAN / HTTP | `awtrixng.local` (`:80` AWTRIX, `:8081` weather) | `awtrixng.local` (`:80` AWTRIX when installed, `:8081` weather) |
+| LAN / HTTP | `awtrixng.local` (`:80` AWTRIX) | `awtrixng.local` (`:80` AWTRIX when installed, `:8088` boot switcher) |
 
 > [!IMPORTANT]
 > **Wi-Fi ADB (`:5555`) vs. AWTRIX NG & USB OS:**
@@ -132,33 +132,13 @@ mkdir -p "$LOG_DIR"
 
 ---
 
-## On-Device Weather Layout & AWTRIX Autostart
+## AWTRIX NG `autostart` & User Startup Hooks
 
-AWTRIX NG (`awtrix-tc002d`) natively supervises one executable at `/data/awtrix-ng/state/autostart`:
-- Must be a **regular file** (not a symlink), owned by `root` (`0:0`), mode `700` (not writable by group/others).
-- Must start with `#!/bin/sh` and keep the primary process in the foreground (`exec`), otherwise `awtrix-tc002d` restarts it with backoff and stops after 5 consecutive failures.
-- Stdout/stderr are captured to `/tmp/awtrix-tc002d/daemon.log` as `autostart:` lines.
-
-### Weather server layout (`/data/weather/`)
-
-- `/data/weather/weather` (`chmod 755`): static ARMv7 musl Rust binary built from `service-rs/` (embeds Mozilla root CAs via `webpki-roots`; no `/etc/ssl` or `/etc/passwd` dependency).
-- `/data/weather/localities-au.csv` (`chmod 644`): locality lookup table from [localities-au.csv](../service-rs/data/localities-au.csv).
-- `/data/weather/settings.json`: persisted automatically when saving a postcode/station at `http://awtrixng.local:8081/`.
-
-#### `/data/awtrix-ng/state/autostart` (`chmod 700`)
-
-```sh
-#!/bin/sh
-PATH="/usr/local/bin:/usr/local/sbin:/data/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-export PATH
-if [ ! -f /etc/usb-booted ] && [ -x /data/bin/sshd.sh ]; then
-  /data/bin/sshd.sh
-fi
-export PORT=8081
-export SETTINGS_PATH=/data/weather/settings.json
-export CSV_PATH=/data/weather/localities-au.csv
-exec /data/weather/weather
-```
+- **USB OS persistent rootfs (`/data/etc/rc.local.d/`):** When running Dual-Boot Mode A in `persistent` rootfs mode, place executable scripts in `/data/etc/rc.local.d/` — they run in alphabetical order in the background after project services (skipped in safe boot; logged to `/tmp/log/rc.local.d.log`).
+- **AWTRIX NG `autostart` (`/data/awtrix-ng/state/autostart`):** `awtrix-tc002d` natively supervises one executable at `/data/awtrix-ng/state/autostart`:
+  - Must be a **regular file** (not a symlink), owned by `root` (`0:0`), mode `700` (not writable by group/others).
+  - Must start with `#!/bin/sh` and keep the primary process in the foreground (`exec`), otherwise `awtrix-tc002d` restarts it with backoff and stops after 5 consecutive failures.
+  - Stdout/stderr are captured to `/tmp/awtrix-tc002d/daemon.log` as `autostart:` lines.
 
 *(Optional: [tc002-boot-indicator.sh](../scripts/tc002-boot-indicator.sh) can also be invoked in the background to show a one-time cyan `USB` / amber `NOR` boot indicator once `:80/api/v1/device` comes up.)*
 
@@ -166,35 +146,20 @@ exec /data/weather/weather
 
 ## Ongoing Access, Updates & Diagnostics over Wi-Fi SSH
 
-Once Dropbear is running on `:22`, USB ADB is no longer needed for routine inspection or binary updates:
+Once Dropbear is running on `:22` (and your SSH public key is staged via `tc002-tool setup --ssh-key ~/.ssh/id_ed25519.pub`), USB ADB is no longer needed for routine inspection or file transfers:
 
 ```sh
 # Interactive shell or one-off command:
-ssh -i ~/.ssh/mk20_dev_ed25519 root@awtrixng.local
+ssh -i ~/.ssh/id_ed25519 root@awtrixng.local
 
 # File transfer (Dropbear supports legacy SCP, not SFTP — always pass -O):
-scp -O -i ~/.ssh/mk20_dev_ed25519 local-file root@awtrixng.local:/tmp/
-```
-
-### Updating the cross-compiled `weather` binary over Wi-Fi
-
-```sh
-scp -O -i ~/.ssh/mk20_dev_ed25519 \
-  service-rs/target/armv7-unknown-linux-musleabihf/release/weather \
-  root@awtrixng.local:/tmp/weather.new
-
-ssh -i ~/.ssh/mk20_dev_ed25519 root@awtrixng.local '
-  chmod 755 /tmp/weather.new &&
-  mv /tmp/weather.new /data/weather/weather &&
-  sync &&
-  /tmp/awtrix-release/bin/awtrix-tc002d ctl restart-autostart
-'
+scp -O -i ~/.ssh/id_ed25519 local-file root@awtrixng.local:/tmp/
 ```
 
 ### Device analysis & health checks
 
 ```sh
-ssh -i ~/.ssh/mk20_dev_ed25519 root@awtrixng.local '
+ssh -i ~/.ssh/id_ed25519 root@awtrixng.local '
   /tmp/awtrix-release/bin/awtrix-tc002d ctl status;
   echo "---DF---"; df /data /tmp;
   echo "---FREE---"; free;
@@ -202,30 +167,9 @@ ssh -i ~/.ssh/mk20_dev_ed25519 root@awtrixng.local '
   echo "---DAEMON---"; tail -n 40 /tmp/awtrix-tc002d/daemon.log
 '
 
-curl -sf http://awtrixng.local:8081/health
-curl -sf http://awtrixng.local:8081/weather
+curl -sf http://awtrixng.local/api/v1/device
 curl -sf http://awtrixng.local/api/v1/apps
 curl -sf http://awtrixng.local/api/v1/logs
-```
-
----
-
-## Uploading `Beautiful-Weather-AU.ax` to the Physical TC002
-
-[Beautiful-Weather-AU.ax](../scripts/Beautiful-Weather-AU.ax) defaults its `host` setting to `http://weather:8081` for Docker Compose DNS. Rewrite it in transit to `http://127.0.0.1:8081` when uploading directly to the clock:
-
-```sh
-sed 's|http://weather:8081|http://127.0.0.1:8081|g' scripts/Beautiful-Weather-AU.ax | \
-  curl -sX PUT "http://awtrixng.local/api/v1/apps/script/Beautiful-Weather-AU" \
-    -H 'Content-Type: text/plain' --data-binary @-
-```
-
-Verify `"error": null` in the upload response, then pin and inspect the 52 × 16 framebuffer:
-
-```sh
-curl -sX PUT "http://awtrixng.local/api/v1/apps/active" \
-  -H 'Content-Type: application/json' -d '{"name":"Beautiful-Weather-AU","fast":true}'
-curl -s "http://awtrixng.local/api/v1/display/screen"
 ```
 
 ---
@@ -241,7 +185,7 @@ All U-Boot ENV operations, `stage1` updates, optional factory RAM unlocking, cra
 - **Clean 2-Mode Dual-Boot:**
   - **Mode A (USB OS):** Flash 1-partition 512 MiB FAT32 (`TC002BOOT`) `tc002-usb-boot.img.xz` (built via [build-usb-image.sh](../platform/usb-image/build-usb-image.sh)). Boot #1 `initramfs` unpacks `overlay.tar.gz` over read-only NOR `mtdblock2`/`/config`/`/res` and auto-provisions `p2` (`0xDA` -> `0x83`, `TC002DATA` `ext4` + read-only NOR Wi-Fi/config seeding; manual full-disk FAT32 sticks fail cleanly with `NO_DATA_PARTITION`). Always unlocks +16 MB RAM via `manifest.txt`.
   - **Mode B (Pure Factory):** Unplug the USB stick (or exceed `max_attempts` -> `last=giveup`) to boot pure factory NOR firmware with factory RAM unlock **OFF by default**.
-- **Planned `tc002-tool` Roadmap Feature:** Interactive USB payload selector/downloader during USB setup (prompting users whether to download & install the latest AWTRIX NG or future OS payloads onto the USB drive).
+- **USB Provisioning & Desktop Setup:** `tc002-tool setup` and the **TC002 Setup** desktop app ([tc002-setup-desktop.md](tc002-setup-desktop.md)) stage AWTRIX NG and/or Atomicstack, optional Wi-Fi/SSH credentials, and clean/persistent rootfs modes onto `TC002BOOT`.
 
 ### Common `tc002-tool` Operations (Run Against Pure Factory Mode B on `:5555`)
 
