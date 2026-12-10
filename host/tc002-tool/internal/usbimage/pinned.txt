@@ -1,3 +1,3 @@
 # Release asset that `make embed-usb-image` downloads, verifies and embeds.
-url=https://github.com/jerryngm/tc002-dualboot/releases/download/v0.1.0/tc002-usb-boot.img.xz
-sha256=7850a673a6496aa1883c2672ca46e6ff475915fc1d5b7863f48f26645f936fb7
+url=https://github.com/jerryngm/tc002-dualboot/releases/download/usb-image-20261210/tc002-usb-boot.img.xz
+sha256=00a9f20a7a2292f8a5ee17cd4fb451ee22cbbb14164124fa7a8ea1296767d31a
