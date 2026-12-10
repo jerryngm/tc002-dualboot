@@ -1363,6 +1363,25 @@ static void test_switcher_web_apps(void) {
         if (post(port, "/panel", cookie, body, resp, sizeof resp) != 400) {
             fprintf(stderr, "FAIL: extra panel field\n"); break;
         }
+        if (get(port, "/", cookie, resp, sizeof resp) != 200 ||
+            !strstr(resp, "name=\"hours\" type=\"number\" min=\"0\" max=\"168\" value=\"12\"")) {
+            fprintf(stderr, "FAIL: panel hours field\n"); break;
+        }
+        static const char *const bad_hours[] = {"action=off&hours=169", "action=off&hours=abc",
+                                                "action=off&hours=", "action=off&hours=0012",
+                                                "action=on&hours=1"};
+        for (size_t i = 0; i < sizeof(bad_hours) / sizeof(bad_hours[0]) && !bad; i++) {
+            snprintf(body, sizeof body, "%s&token=%s", bad_hours[i], token);
+            if (post(port, "/panel", cookie, body, resp, sizeof resp) != 400) {
+                fprintf(stderr, "FAIL: panel %s\n", bad_hours[i]);
+                bad = 1;
+            }
+        }
+        if (bad) break;
+        snprintf(body, sizeof body, "action=off&hours=0&token=%s", token);
+        if (post(port, "/panel", cookie, body, resp, sizeof resp) != 409) {
+            fprintf(stderr, "FAIL: panel off for 0 hours without an owner\n"); break;
+        }
         snprintf(body, sizeof body, "action=off&token=%s", token);
         if (post(port, "/panel", cookie, body, resp, sizeof resp) != 409 ||
             !strstr(resp, "No app is drawing on the panel.")) {

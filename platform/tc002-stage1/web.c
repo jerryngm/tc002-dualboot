@@ -311,7 +311,7 @@ static int decode(char *s) {
     return 0;
 }
 struct form {
-    char *password, *token, *mode, *app, *action, *confirm;
+    char *password, *token, *mode, *app, *action, *confirm, *hours;
 };
 static int parse_form(char *body, struct form *f) {
     char *pair;
@@ -328,6 +328,7 @@ static int parse_form(char *body, struct form *f) {
                       : !strcmp(pair, "app")    ? &f->app
                       : !strcmp(pair, "action") ? &f->action
                       : !strcmp(pair, "confirm") ? &f->confirm
+                      : !strcmp(pair, "hours")   ? &f->hours
                                                 : NULL;
         if (!slot || *slot)
             return -1;
@@ -770,8 +771,9 @@ static int soc_value(const char *name) {
  * init is frozen first: Atomicstack's supervisor replaces a stalled tc002d
  * within seconds. zkdaemon's recovery
  * watches a property and long key presses, not these processes. Frozen apps
- * are resumed after PANEL_HOURS in case one needs to run to keep the network. */
-enum { PANEL_MAX = 8, PANEL_HOURS = 12 };
+ * are resumed after the hours the user chose (default PANEL_HOURS, 0 = only
+ * on request), in case one needs to run to keep the network. */
+enum { PANEL_MAX = 8, PANEL_HOURS = 12, PANEL_HOURS_MAX = 168 };
 static struct {
     int pid[PANEL_MAX], count;
     unsigned long long start[PANEL_MAX];
@@ -847,14 +849,26 @@ static int panel_blank(void) {
     return rc ? -1 : 0;
 }
 /* Returns an HTTP status; *why explains a failure. */
-static int panel_action(const char *action, const char **why) {
+static int panel_action(const char *action, const char *hours, const char **why) {
     *why = "Unknown panel action.\n";
     if (!strcmp(action, "on")) {
+        if (hours)
+            return 400;
         panel_resume();
         return 200;
     }
     if (strcmp(action, "off"))
         return 400;
+    int h = hours ? 0 : PANEL_HOURS;
+    for (const char *p = hours; p && *p; p++)
+        if (*p < '0' || *p > '9' || (h = h * 10 + (*p - '0')) > PANEL_HOURS_MAX || p - hours > 2) {
+            *why = "Hours must be a whole number from 0 to 168.\n";
+            return 400;
+        }
+    if (hours && !*hours) {
+        *why = "Hours must be a whole number from 0 to 168.\n";
+        return 400;
+    }
     if (panel_off())
         return 200;
     DIR *d = opendir("/proc");
@@ -896,7 +910,7 @@ static int panel_action(const char *action, const char **why) {
         *why = "Could not blank the panel; the app was resumed.\n";
         return 503;
     }
-    panel.until = milliseconds() + PANEL_HOURS * 3600000LL;
+    panel.until = h ? milliseconds() + h * 3600000LL : 0;
     return 200;
 }
 static void status_page(int fd, int dir, int auth, const struct session *session, bool json) {
@@ -1042,14 +1056,25 @@ static void status_page(int fd, int dir, int auth, const struct session *session
         put(&b,
             "<section><h2>LED panel <span class=\"c wn\">Experimental</span></h2><div class=\"k\">"
             "<form method=\"POST\" action=\"/panel\"><input type=\"hidden\" name=\"token\" value=\"%s\">"
-            "<span class=\"g\"><button%s name=\"action\" value=\"%s\">%s</button>",
-            session->token, off ? " class=\"on\"" : "", off ? "on" : "off",
-            off ? "Turn panel on" : "Turn panel off");
+            "%s<span class=\"g\"><button%s name=\"action\" value=\"%s\">%s</button>",
+            session->token,
+            off ? "" : "<label>Back on after<input name=\"hours\" type=\"number\" min=\"0\" max=\"168\" "
+                       "value=\"12\" required style=\"width:5em\"> hours</label>",
+            off ? " class=\"on\"" : "", off ? "on" : "off", off ? "Turn panel on" : "Turn panel off");
         tip(&b, "Pauses the app that draws on the LED panel, then blanks it. The app, its web page and the "
                 "clock's buttons stop responding until you turn the panel back on. It comes back on by itself "
-                "after 12 hours or at a restart.");
-        put(&b, "</span></form></div><p class=\"n\">Panel is %s.</p></section>",
-            off ? "off and the app is paused" : "on");
+                "after the hours you set (0 keeps it off until you turn it on) or at a restart.");
+        put(&b, "</span></form></div><p class=\"n\">");
+        if (!off)
+            put(&b, "Panel is on. 0 hours keeps it off until you turn it on.");
+        else if (!panel.until)
+            put(&b, "Panel is off and the app is paused until you turn it on.");
+        else {
+            put(&b, "Panel is off and the app is paused. It comes back on in ");
+            put_uptime(&b, (long)((panel.until - milliseconds()) / 1000));
+            put(&b, ".");
+        }
+        put(&b, "</p></section>");
     }
     put(&b, "<section><h2>Status</h2><dl><dt>Kernel</dt><dd>%s</dd><dt>Uptime</dt><dd>", kernel);
     put_uptime(&b, uptime);
@@ -1183,7 +1208,7 @@ static bool handle(int fd, struct session *s) {
             message(fd, 409, "The panel control is available when booted from USB.\n");
         else if (!f.action || f.mode || f.app || f.password || f.confirm)
             message(fd, 400, "Unknown panel action.\n");
-        else if ((code = panel_action(f.action, &why)) != 200)
+        else if ((code = panel_action(f.action, f.hours, &why)) != 200)
             message(fd, code, why);
         else
             reply(fd, 303, "text/plain", "Location: /\r\n", "Saved.\n");
@@ -1193,7 +1218,7 @@ static bool handle(int fd, struct session *s) {
         bool restart = f.action && !strcmp(f.action, "restart");
         if (!signed_in || !f.token || strlen(f.token) != 64 || !switcher_ct_eq(f.token, s->token, 64))
             message(fd, 403, "Log in and submit the root filesystem form.\n");
-        else if (restart && (f.mode || f.app || f.password || f.confirm))
+        else if (restart && (f.mode || f.app || f.password || f.confirm || f.hours))
             message(fd, 400, "Unknown root filesystem action.\n");
         else if (restart && switcher_replace_text(dir, "switcher.log", "restart\n"))
             message(fd, 503, "Could not save the request.\n");
@@ -1204,7 +1229,7 @@ static bool handle(int fd, struct session *s) {
             reboot_after = true;
         } else if (!usb_booted())
             message(fd, 409, "Root filesystem controls are available when booted from USB.\n");
-        else if (!f.action || f.mode || f.app || f.password)
+        else if (!f.action || f.mode || f.app || f.password || f.hours)
             message(fd, 400, "Unknown root filesystem action.\n");
         else if ((code = rootfs_action(dir, f.action, f.confirm, &why)) != 200)
             message(fd, code, why);
@@ -1218,7 +1243,7 @@ static bool handle(int fd, struct session *s) {
         if (!signed_in || !f.token || strlen(f.token) != 64 ||
             !switcher_ct_eq(f.token, s->token, 64))
             message(fd, 403, "Log in and submit the switch form.\n");
-        else if (f.action || f.confirm || !f.mode || (strcmp(f.mode, "stock") && strcmp(f.mode, "usb")) ||
+        else if (f.action || f.confirm || f.hours || !f.mode || (strcmp(f.mode, "stock") && strcmp(f.mode, "usb")) ||
                  (f.app && !strcmp(f.mode, "stock")))
             message(fd, 400, "Unknown boot mode.\n");
         else if (f.app && !switcher_app_allowed(dir, f.app))
@@ -1307,7 +1332,7 @@ int switcher_web(int port, int ready_fd) {
     }
     struct session session = {0};
     while (!stopping) {
-        if (panel.count && milliseconds() > panel.until)
+        if (panel.count && panel.until && milliseconds() > panel.until)
             panel_resume();
         struct pollfd p = {.fd = server, .events = POLLIN};
         int available = poll(&p, 1, 250);
