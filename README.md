@@ -20,6 +20,7 @@ Dual-boot Linux from a USB drive on the **[Ulanzi TC002 Pixbar](https://www.ulan
   <a href="#why-usb-dual-boot">Why USB Dual-Boot</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#desktop-setup-app">Desktop App</a> ·
+  <a href="#boot-switcher">Boot Switcher</a> ·
   <a href="#getting-started">Getting Started</a> ·
   <a href="#documentation">Docs</a> ·
   <a href="#credits">Credits</a>
@@ -78,6 +79,20 @@ The stock Ulanzi TC002 only leaves **8 MB of writable internal flash** and **~33
 - **First-time setup (`1 → 2 → 3`):** Connects to the clock over Wi-Fi, takes a verified backup, installs dual-boot, helps prepare the USB drive, and stages **AWTRIX NG**, **Atomicstack**, or **both**.
 - **USB options:** Pre-fill Wi-Fi credentials, stage an SSH public key (or generate a drive-stored key), and choose between a **Clean** (resets on reboot) or **Persistent** Linux root filesystem.
 - **Maintenance & recovery:** Verify backups, set or reset the `:8088` boot switcher password, install standalone `nshbox` CLI tools, or remove dual-boot using your clock's backup.
+
+---
+
+## Boot Switcher
+
+Once dual-boot is installed, the clock hosts a built-in web UI at `http://<clock-ip>:8088` in both USB and stock modes.
+
+<p align="center">
+  <img src="docs/assets/tc002-boot-switcher.jpg" alt="TC002 Boot Switcher web UI showing current runtime, next boot target buttons, LED panel control, and live device status" width="640">
+</p>
+
+- **One-click boot switching:** Switch between **Stock**, **AWTRIX NG**, and **Atomicstack**, or restart the clock without unplugging the USB drive.
+- **LED panel sleep *(experimental)*:** Turn the LED matrix off immediately with an optional auto-wake timer (in hours) or keep it off until re-enabled.
+- **Live device status:** Inspect kernel version, uptime, free RAM, load average, SoC temperature (with throttling threshold), `TC002BOOT` free space, active boot mode, and softboot health.
 
 ---
 
