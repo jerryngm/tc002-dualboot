@@ -25,7 +25,14 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { REQUEST_LIMIT = 4096, SESSION_SECONDS = 3600 };
+/* Browsers send every cookie for the clock's address (other web UIs on the
+ * same IP included), so leave room beyond a bare request. */
+enum { REQUEST_LIMIT = 8192, SESSION_SECONDS = 3600 };
+/* Browsers open spare connections and send on them later. Up to PENDING
+ * connections wait for their first byte without blocking the others; one
+ * that stays silent for IDLE_MS (longer than browsers keep an unused spare)
+ * is closed without a reply, so a browser retries instead of showing it. */
+enum { PENDING = 8, IDLE_MS = 30000 };
 struct request {
     char bytes[REQUEST_LIMIT + 1];
     char *method, *path, *host, *origin, *cookie, *type, *accept, *length, *body;
@@ -79,7 +86,7 @@ static int parse_request(int fd, struct request *r) {
     while (!(end = strstr(r->bytes, "\r\n\r\n"))) {
         int n = receive(fd, r->bytes + used, REQUEST_LIMIT - used, deadline);
         if (n < 0)
-            return -1;
+            return used == REQUEST_LIMIT ? -3 : used ? -1 : -2;
         used += (size_t)n;
         r->bytes[used] = 0;
     }
@@ -149,7 +156,7 @@ static int parse_request(int fd, struct request *r) {
                 return -1;
             count = count * 10 + (unsigned)(*p - '0');
             if (count > REQUEST_LIMIT - offset)
-                return -1;
+                return -3;
         }
     }
     if (used > offset + count)
@@ -1154,8 +1161,11 @@ static bool handle(int fd, struct session *s) {
     int dir = -1;
     bool reboot_after = false;
 
-    if (parse_request(fd, &r)) {
-        message(fd, 400, "Invalid HTTP request.\n");
+    int parsed = parse_request(fd, &r);
+    if (parsed == -2) /* closed or silent before sending anything: no reply */
+        goto out;
+    if (parsed) {
+        message(fd, 400, parsed == -3 ? "Request too large.\n" : "Invalid HTTP request.\n");
         goto out;
     }
     bool claim = !strcmp(r.path, "/claim"), login = !strcmp(r.path, "/login"),
@@ -1331,45 +1341,75 @@ int switcher_web(int port, int ready_fd) {
         }
     }
     struct session session = {0};
+    int pending[PENDING], waiting = 0;
+    long long since[PENDING];
     while (!stopping) {
         if (panel.count && panel.until && milliseconds() > panel.until)
             panel_resume();
-        struct pollfd p = {.fd = server, .events = POLLIN};
-        int available = poll(&p, 1, 250);
+        struct pollfd p[1 + PENDING] = {{.fd = server, .events = POLLIN}};
+        for (int i = 0; i < waiting; i++)
+            p[1 + i] = (struct pollfd){.fd = pending[i], .events = POLLIN};
+        int polled = waiting, available = poll(p, 1 + (nfds_t)polled, 250);
         if (available < 0 && errno != EINTR) {
+            for (int i = 0; i < waiting; i++)
+                close(pending[i]);
             panel_resume();
             close(server);
             return 1;
         }
-        if (available <= 0 || stopping)
-            continue;
-        int client = accept(server, NULL, NULL);
-        if (client < 0)
-            continue;
-        struct timeval timeout = {.tv_sec = 3};
-        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
-        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
-        bool reboot_after = handle(client, &session);
-        if (reboot_after) {
-#ifdef TC002_SWITCHER_TEST
-            const char *disabled = getenv("TC002_WEB_NO_REBOOT");
-            if (disabled && !strcmp(disabled, "1")) {
-                fputs("TEST_REBOOT_SKIPPED\n", stderr);
-                fflush(stderr);
+        if (stopping)
+            break;
+        long long now = milliseconds();
+        if (available > 0 && (p[0].revents & POLLIN)) {
+            int client = accept(server, NULL, NULL);
+            if (client >= 0) {
+                if (waiting == PENDING) { /* full: drop the oldest silent one */
+                    close(pending[0]);
+                    memmove(pending, pending + 1, sizeof pending[0] * (PENDING - 1));
+                    memmove(since, since + 1, sizeof since[0] * (PENDING - 1));
+                    waiting--, polled--;
+                }
+                pending[waiting] = client;
+                since[waiting++] = now;
+            }
+        }
+        /* Highest index first, so removing one never moves an unvisited entry. */
+        for (int i = polled - 1; i >= 0; i--) {
+            bool ready = available > 0 && p[1 + i].revents;
+            if (!ready && now - since[i] < IDLE_MS)
+                continue;
+            int client = pending[i];
+            memmove(pending + i, pending + i + 1, sizeof pending[0] * (size_t)(waiting - i - 1));
+            memmove(since + i, since + i + 1, sizeof since[0] * (size_t)(waiting - i - 1));
+            waiting--;
+            if (!ready) {
                 close(client);
                 continue;
             }
+            struct timeval timeout = {.tv_sec = 3};
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+            bool reboot_after = handle(client, &session);
+            close(client);
+#ifdef TC002_SWITCHER_TEST
+            const char *disabled = getenv("TC002_WEB_NO_REBOOT");
+            if (reboot_after && disabled && !strcmp(disabled, "1")) {
+                fputs("TEST_REBOOT_SKIPPED\n", stderr);
+                fflush(stderr);
+                continue;
+            }
 #endif
-        }
-        close(client);
-        if (reboot_after) {
-            usleep(500000);
-            (void)mount(NULL, "/mnt/usb1", NULL, MS_REMOUNT | MS_RDONLY, NULL);
-            sync();
-            if (reboot(RB_AUTOBOOT) != 0)
-                execl("/bin/reboot", "reboot", (char *)NULL);
+            if (reboot_after) {
+                usleep(500000);
+                (void)mount(NULL, "/mnt/usb1", NULL, MS_REMOUNT | MS_RDONLY, NULL);
+                sync();
+                if (reboot(RB_AUTOBOOT) != 0)
+                    execl("/bin/reboot", "reboot", (char *)NULL);
+            }
         }
     }
+    for (int i = 0; i < waiting; i++)
+        close(pending[i]);
     panel_resume();
     close(server);
     return 0;

@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1179,6 +1180,17 @@ static int http(int port, const char *req, char *resp, size_t cap) {
     return sscanf(resp, "HTTP/1.1 %d", &code) == 1 ? code : -1;
 }
 
+static int connect_local(int port) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((unsigned short)port),
+                               .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}};
+    if (sock >= 0 && connect(sock, (struct sockaddr *)&addr, sizeof(addr))) {
+        close(sock);
+        return -1;
+    }
+    return sock;
+}
+
 static int post(int port, const char *path, const char *cookie, const char *body,
                 char *resp, size_t cap) {
     char req[1024];
@@ -1390,6 +1402,42 @@ static void test_switcher_web_apps(void) {
         snprintf(body, sizeof body, "action=on&token=%s", token);
         if (post(port, "/panel", cookie, body, resp, sizeof resp) != 303) {
             fprintf(stderr, "FAIL: panel on\n"); break;
+        }
+        /* A browser's spare connection that stays silent must neither block
+         * other requests nor get an error reply when it is used later. */
+        int idle = connect_local(port), gone = connect_local(port);
+        if (gone >= 0)
+            close(gone);
+        long long t0 = (long long)time(NULL);
+        if (idle < 0 || get(port, "/api/status", NULL, resp, sizeof resp) != 200 || time(NULL) - t0 > 1) {
+            fprintf(stderr, "FAIL: request behind an idle connection\n");
+            if (idle >= 0) close(idle);
+            break;
+        }
+        sleep(4);
+        static const char late[] = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        size_t got = 0;
+        ssize_t n = send(idle, late, sizeof late - 1, 0);
+        while (n > 0 && got < sizeof resp - 1 && (n = recv(idle, resp + got, sizeof resp - 1 - got, 0)) > 0)
+            got += (size_t)n;
+        resp[got] = 0;
+        close(idle);
+        if (strncmp(resp, "HTTP/1.1 200", 12)) {
+            fprintf(stderr, "FAIL: late request on a spare connection\n%s\n", resp); break;
+        }
+        /* Large cookie headers fit; beyond the limit the reply says why. */
+        static char big[9000];
+        memset(big, 'a', sizeof big - 1);
+        big[5000] = 0;
+        char *req = malloc(10000);
+        snprintf(req, 10000, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: x=%s\r\n\r\n", big);
+        int big_ok = http(port, req, resp, sizeof resp) == 200;
+        big[5000] = 'a';
+        snprintf(req, 10000, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: x=%s\r\n\r\n", big);
+        int big_rejected = http(port, req, resp, sizeof resp) == 400 && strstr(resp, "Request too large.");
+        free(req);
+        if (!big_ok || !big_rejected) {
+            fprintf(stderr, "FAIL: request size limit (%d %d)\n", big_ok, big_rejected); break;
         }
         ok = 1;
     } while (0);
