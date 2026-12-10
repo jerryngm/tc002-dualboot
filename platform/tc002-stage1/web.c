@@ -19,6 +19,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -178,7 +179,13 @@ static void send_all(int fd, const char *s) {
         left -= (size_t)n;
     }
 }
-static void reply(int fd, int code, const char *type, const char *extra, const char *body) {
+/* Sends the body in parts so large static text (the stylesheet) is never
+ * copied into a buffer. */
+static void reply_parts(int fd, int code, const char *type, const char *extra, const char *const *parts,
+                        int n) {
+    size_t length = 0;
+    for (int i = 0; i < n; i++)
+        length += strlen(parts[i]);
     const char *reason = code == 200   ? "OK"
                          : code == 204 ? "No Content"
                          : code == 303 ? "See Other"
@@ -194,9 +201,86 @@ static void reply(int fd, int code, const char *type, const char *extra, const c
              "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; "
              "style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'\r\n"
              "Content-Type: %s\r\nContent-Length: %zu\r\n%s\r\n",
-             code, reason, type, strlen(body), extra);
+             code, reason, type, length, extra);
     send_all(fd, headers);
-    send_all(fd, body);
+    for (int i = 0; i < n; i++)
+        send_all(fd, parts[i]);
+}
+static void reply(int fd, int code, const char *type, const char *extra, const char *body) {
+    reply_parts(fd, code, type, extra, &body, 1);
+}
+/* Shared page head: the GUI tool's look (window, LED panel, amber accent) in
+ * plain CSS. No fonts or script: the CSP allows inline style only. Tooltips
+ * open on hover or on tap (focus) and show the aria-label text. */
+static const char page_head[] =
+    "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" "
+    "content=\"width=device-width,initial-scale=1\"><title>TC002 boot switcher</title><style>"
+    ":root{--d:#0b0e13;--w:#131820;--i:#0e1219;--r:#1a202b;--l:#273142;--f:#e9e6dd;--m:#8f99aa;"
+    "--a:#ffb020;--t:#ffc24d;--s:#05070a;--ok:#45d98a;--wn:#ffd04a;"
+    "--px:ui-monospace,\"SF Mono\",Menlo,Consolas,monospace;color-scheme:dark}"
+    "@media(prefers-color-scheme:light){:root{--d:#d9dde3;--w:#f7f8fa;--i:#eceff3;--r:#fff;--l:#c7ced8;"
+    "--f:#151a21;--m:#556070;--t:#8a5300;--s:#151a21;--ok:#13703d;--wn:#7d5a00;color-scheme:light}}"
+    "*{box-sizing:border-box}body{margin:0;padding:20px 12px 40px;background:var(--d);color:var(--f);"
+    "font:15px/1.55 system-ui,-apple-system,\"Segoe UI\",sans-serif}"
+    ".w{max-width:46rem;margin:auto;background:var(--w);border:2px solid var(--l);box-shadow:6px 6px 0 var(--s)}"
+    "header{display:flex;align-items:center;gap:12px;padding:8px 12px;border-bottom:2px solid var(--l);"
+    "background:var(--i);font:600 12px var(--px);letter-spacing:.1em}"
+    "header i{width:10px;height:10px;background:var(--l);box-shadow:15px 0 var(--l),30px 0 var(--l);"
+    "margin-right:30px}header strong{flex:1}"
+    ".c{font:11px var(--px);letter-spacing:.06em;padding:2px 8px;border:2px solid;display:inline-flex;"
+    "align-items:center;gap:6px;text-transform:uppercase;white-space:nowrap}"
+    ".c:before{content:\"\";width:6px;height:6px;background:currentColor}"
+    ".ok{color:var(--ok)}.wn{color:var(--wn)}.mu{color:var(--m)}"
+    ".p{display:flex;flex-wrap:wrap;align-items:center;gap:14px 22px;padding:18px 22px;"
+    "border-bottom:2px solid var(--l)}"
+    ".lcd{flex:0 1 300px;min-width:200px;padding:16px 10px;text-align:center;border:2px solid #000;"
+    "box-shadow:inset 0 0 0 2px #1f242d;background:#07090c radial-gradient(#191d24 35%,#0000 45%) 0 0/4px 4px;"
+    "color:#ffb020;font:700 min(28px,7vw)/1 var(--px);letter-spacing:.16em;text-transform:uppercase;"
+    "text-shadow:0 0 10px #ffb02080}"
+    ".p div{flex:1 1 200px}.p p{margin:2px 0;color:var(--m);font-size:14px}"
+    "main{padding:22px;display:grid;grid-template-columns:minmax(0,1fr);gap:26px}section,details{position:relative}"
+    "h1{margin:0;font-size:17px}h2,summary{margin:0 0 12px;font:12px var(--px);letter-spacing:.12em;"
+    "text-transform:uppercase;color:var(--t)}h3{margin:16px 0 6px;font-size:14px}"
+    "dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}dt{color:var(--m)}"
+    "dd{margin:0;overflow-wrap:anywhere}"
+    ".k{display:flex;flex-wrap:wrap;gap:10px;align-items:center}.k form{display:contents}.g{display:inline-flex;align-items:center}"
+    "button{font:600 14px system-ui,sans-serif;padding:10px 14px;background:var(--r);color:var(--f);"
+    "border:2px solid var(--l);box-shadow:3px 3px 0 var(--s);cursor:pointer}"
+    "button:hover{border-color:var(--a)}button:active{transform:translate(2px,2px);box-shadow:1px 1px 0 var(--s)}"
+    ".on{background:var(--a);color:#1b1204;border-color:var(--a)}.q{background:none;box-shadow:none}"
+    "input{font:inherit;padding:8px 10px;background:var(--i);color:var(--f);border:2px solid var(--l);"
+    "margin-left:6px}:focus-visible{outline:2px solid var(--a);outline-offset:2px}"
+    ".al{border:2px solid var(--wn);border-left-width:6px;padding:10px 14px;margin:0}"
+    ".m{display:inline-block;width:120px;height:8px;margin-left:10px;border:1px solid var(--l);"
+    "background:var(--i)}.m i{display:block;height:100%;background:var(--ok)}.m .hi{background:var(--wn)}"
+    "pre{margin:0;padding:10px 12px;background:var(--i);border:2px solid var(--l);overflow:auto;"
+    "font:12px/1.5 var(--px)}"
+    "details{border-top:2px solid var(--l);padding-top:14px}summary{cursor:pointer;margin:0}"
+    ".n{color:var(--m);font-size:13px;margin:10px 0 0}"
+    ".h{display:inline-block;width:17px;height:17px;margin-left:6px;border:1px solid var(--m);"
+    "border-radius:50%;font:600 11px/15px var(--px);text-align:center;color:var(--m);cursor:help;"
+    "text-transform:none;letter-spacing:0;vertical-align:1px}.h:hover,.h:focus{color:var(--t);"
+    "border-color:var(--a)}"
+    ".h:hover:after,.h:focus:after{content:attr(aria-label);position:absolute;z-index:9;left:0;right:0;"
+    "max-width:28rem;margin-top:24px;padding:8px 12px;background:var(--r);color:var(--f);"
+    "border:2px solid var(--a);box-shadow:3px 3px 0 var(--s);font:400 13px/1.45 system-ui,sans-serif;"
+    "text-align:left;white-space:normal}"
+    "</style><div class=\"w\"><header><i></i><strong>TC002 BOOT SWITCHER</strong>";
+/* Reply after a saved change: the clock restarts and the page reloads. */
+static void restart_page(int fd, const struct request *r, const char *what) {
+    if (r->accept && strstr(r->accept, "application/json")) {
+        reply(fd, 200, "application/json", "", "{\"rebooting\":true}\n");
+        return;
+    }
+    char body[400];
+    snprintf(body, sizeof body,
+             "<span class=\"c wn\">Restarting</span></header><meta http-equiv=\"refresh\" "
+             "content=\"15;url=/\"><div class=\"p\"><div class=\"lcd\">Restart</div><div><h1>%s</h1>"
+             "<p>This page reloads in 15 seconds. If it does not, open it again once the clock is "
+             "back on the network.</p></div></div></div></html>",
+             what);
+    const char *const parts[] = {page_head, body};
+    reply_parts(fd, 200, "text/html; charset=utf-8", "", parts, 2);
 }
 static void message(int fd, int code, const char *body) { reply(fd, code, "text/plain", "", body); }
 static int nibble(char c) {
@@ -397,10 +481,17 @@ static void put_text(struct buf *b, const char *s) {
             put(b, "%c", c == '\n' || (c >= 32 && c < 127) ? (char)c : '?');
     }
 }
-static void put_pre(struct buf *b, const char *title, const char *text, bool cut) {
-    put(b, "<h3>%s</h3>", title);
+/* A "?" marker whose text opens on hover or tap; only fixed strings here. */
+static void tip(struct buf *b, const char *text) {
+    put(b, "<span class=\"h\" tabindex=\"0\" role=\"note\" aria-label=\"%s\">?</span>", text);
+}
+static void put_pre(struct buf *b, const char *title, const char *help, const char *text, bool cut) {
+    put(b, "<h3>%s", title);
+    if (help)
+        tip(b, help);
+    put(b, "</h3>");
     if (!text) {
-        put(b, "<p>No record.</p>");
+        put(b, "<p class=\"n\">No record.</p>");
         return;
     }
     put(b, "<pre>");
@@ -408,6 +499,37 @@ static void put_pre(struct buf *b, const char *title, const char *text, bool cut
         put(b, "(earlier lines omitted)\n");
     put_text(b, text);
     put(b, "</pre>");
+}
+/* key=value lines as a list. Only keys in the map (key, label pairs) show;
+ * values are escaped. */
+static void put_kv(struct buf *b, const char *title, const char *help, char *text,
+                   const char *const *map) {
+    put(b, "<h3>%s", title);
+    tip(b, help);
+    put(b, "</h3>");
+    bool any = false;
+    char *s = text, *line;
+    while (text && (line = strsep(&s, "\n"))) {
+        char *v = strchr(line, '=');
+        if (!v)
+            continue;
+        *v++ = 0;
+        for (int i = 0; map[i]; i += 2)
+            if (!strcmp(line, map[i])) {
+                put(b, "%s<dt>%s</dt><dd>", any ? "" : "<dl>", map[i + 1]);
+                put_text(b, v);
+                if (!strcmp(line, "last"))
+                    put(b, "%s", !strcmp(v, "ok")        ? " &middot; the last USB boot was confirmed healthy"
+                                 : !strcmp(v, "booting") ? " &middot; a USB boot started but has not confirmed yet"
+                                 : !strcmp(v, "giveup")
+                                     ? " &middot; USB boots kept failing, so the clock started stock"
+                                     : "");
+                put(b, "</dd>");
+                any = true;
+                break;
+            }
+    }
+    put(b, any ? "</dl>" : "<p class=\"n\">No record.</p>");
 }
 static int latest_set(int rdir) {
     int fd = open_subdir(rdir, "shadowed");
@@ -427,25 +549,31 @@ static int latest_set(int rdir) {
     closedir(d);
     return best;
 }
-/* Root filesystem state, provisioning results, Stage1 state and the MCU
- * report, for a signed-in session only. */
+/* Root filesystem state and controls, then diagnostics (provisioning results,
+ * Stage1 state, MCU report, boot log), for a signed-in session only. */
 static void rootfs_section(struct buf *b, int dir, bool usb, const char *token) {
     char text[2048];
     bool cut;
-    put(b, "<h2>Root filesystem</h2>");
+    put(b, "<section><h2>Root filesystem</h2>");
     if (!usb)
-        put(b, "<p>Root filesystem status and controls are available when booted from USB.</p>");
+        put(b, "<p class=\"n\">Root filesystem status and controls are available when booted from USB.</p>");
     else {
         int r = rootfs_dir();
         bool persistent = !read_part(r, "mode", text, 64, false, NULL) && !strcmp(text, "persistent\n");
         bool held = exists(r, "held");
-        put(b, "<dl><dt>Mode</dt><dd>%s</dd><dt>Last boot</dt><dd>",
+        put(b, "<dl><dt>Mode");
+        tip(b, "Clean: every change to / is undone at each boot. Persistent: your changes to / are kept "
+               "across reboots, and files this project provides always win.");
+        put(b, "</dt><dd>%s</dd><dt>Last boot</dt><dd>",
             persistent ? "Persistent (root changes kept)" : "Clean (root changes reset every boot)");
         if (!read_part(r, "status", text, 256, false, NULL) && *text)
             put_text(b, text);
         else
             put(b, "No record");
-        put(b, "</dd><dt>Hold</dt><dd>%s</dd></dl>",
+        put(b, "</dd><dt>Hold");
+        tip(b, "If a boot with your saved root changes does not confirm, the clock puts the changes on "
+               "hold and boots clean until you resume them. None is normal.");
+        put(b, "</dt><dd>%s</dd></dl>",
             held ? "<strong>Held: a persistent boot did not confirm, so root changes stay off until "
                    "you resume.</strong>"
                  : "None");
@@ -457,64 +585,95 @@ static void rootfs_section(struct buf *b, int dir, bool usb, const char *token) 
             if (sh >= 0)
                 close(sh);
             snprintf(title, sizeof title, "Most recent restored project files (set %d)", set);
-            put_pre(b, title, sd >= 0 && !read_part(sd, "list", text, 1024, false, &cut) ? text : NULL, false);
+            put_pre(b, title,
+                    "Your saved copies of these files were set aside because this project ships its own "
+                    "version. They stay on the clock under /data/tc002/rootfs/shadowed.",
+                    sd >= 0 && !read_part(sd, "list", text, 1024, false, &cut) ? text : NULL, false);
             if (sd >= 0 && cut)
-                put(b, "<p>More entries are listed in shadowed/%d/list.</p>", set);
+                put(b, "<p class=\"n\">More entries are listed in shadowed/%d/list.</p>", set);
             if (sd >= 0)
                 close(sd);
         }
         if (r >= 0)
             close(r);
         if (token) {
-            static const char head[] = "<form method=\"POST\" action=\"/rootfs\" style=\"display:inline\">"
+            static const char head[] = "<form method=\"POST\" action=\"/rootfs\">"
                                        "<input type=\"hidden\" name=\"token\" value=\"%s\">";
+            put(b, "<h3>Actions</h3><div class=\"k\">");
             put(b, head, token);
-            /* Native tooltips: the CSP allows no script. Each button restarts the clock. */
-            put(b, persistent
-                       ? "<button name=\"action\" value=\"clean\" title=\"Reset changes to / on every "
-                         "boot. Your saved changes stay on disk, unused, until you discard them. Restarts "
-                         "the clock.\">Use clean root</button>"
-                       : "<button name=\"action\" value=\"persistent\" title=\"Keep changes you make to / "
-                         "across reboots. Files this project provides always win. Restarts the "
-                         "clock.\">Keep root changes</button>");
-            if (held)
-                put(b, " <button name=\"action\" value=\"resume\" title=\"Use your saved changes again "
-                       "after a failed boot put them on hold. Fix the cause first, or the next failed boot "
-                       "holds them again. Restarts the clock.\">Resume persistent root</button>");
-            if (persistent)
-                put(b, " <button name=\"action\" value=\"safe\" title=\"Restart once without your saved "
-                       "changes, to rule them out. They stay on disk and return on the boot after "
-                       "that.\">Safe boot once</button>");
-            put(b, "</form> ");
+            if (persistent) {
+                put(b, "<span class=\"g\"><button name=\"action\" value=\"clean\">Use clean root</button>");
+                tip(b, "Undo changes to / on every boot. Your saved changes stay on disk, unused, until you "
+                       "discard them. Restarts the clock.");
+                put(b, "</span>");
+            } else {
+                put(b, "<span class=\"g\"><button name=\"action\" value=\"persistent\">Keep root changes</button>");
+                tip(b, "Keep changes you make to / across reboots. Files this project provides always win. "
+                       "Restarts the clock.");
+                put(b, "</span>");
+            }
+            if (held) {
+                put(b, "<span class=\"g\"><button name=\"action\" value=\"resume\">Resume persistent root</button>");
+                tip(b, "Use your saved changes again after a failed boot put them on hold. Fix the cause "
+                       "first, or the next failed boot holds them again. Restarts the clock.");
+                put(b, "</span>");
+            }
+            if (persistent) {
+                put(b, "<span class=\"g\"><button name=\"action\" value=\"safe\">Safe boot once</button>");
+                tip(b, "Restart once without your saved changes, to rule them out. They stay on disk and "
+                       "return on the boot after that.");
+                put(b, "</span>");
+            }
+            put(b, "</form></div><div class=\"k\" style=\"margin-top:12px\">");
             put(b, head, token);
-            put(b, "<input type=\"hidden\" name=\"action\" value=\"reset\"><label>Type RESET <input "
-                   "name=\"confirm\" required autocomplete=\"off\"></label> <button title=\"Permanently "
-                   "delete every saved change to /, then restart the clock. The mode stays as it "
-                   "is.\">Discard root changes</button></form>");
+            put(b, "<input type=\"hidden\" name=\"action\" value=\"reset\"><label>Type RESET<input "
+                   "name=\"confirm\" size=\"7\" required autocomplete=\"off\"></label><span class=\"g\">"
+                   "<button>Discard root changes</button>");
+            tip(b, "Permanently delete every saved change to /, then restart the clock. The mode stays as "
+                   "it is.");
+            put(b, "</span></form></div>");
         }
     }
+    put(b, "</section><details><summary>Diagnostics</summary>");
+    if (!read_part(dir, "state.txt", text, 512, false, NULL)) {
+        static const char *const keys[] = {"last", "Last result", "attempts", "Unconfirmed attempts", NULL};
+        put_kv(b, "Stage1 state",
+               "Stage1 is the boot selector that runs first on every power-up. It counts USB boots that "
+               "have not confirmed yet; after too many it gives up and starts stock.",
+               text, keys);
+    } else
+        put_kv(b, "Stage1 state", "Stage1 is the boot selector that runs first on every power-up.", NULL,
+               NULL);
+    put(b, "<h3>Last switcher action</h3>");
+    if (!read_part(dir, "switcher.log", text, 128, false, NULL) && *text) {
+        put(b, "<p>");
+        put_text(b, text);
+        put(b, "</p>");
+    } else
+        put(b, "<p class=\"n\">No record.</p>");
     int prov = open_subdir(dir, "provision");
-    put_pre(b, "Recent results", !read_part(prov, "result.txt", text, sizeof text, true, &cut) ? text : NULL,
-            cut);
+    put_pre(b, "Recent results",
+            "Outcome of recent provisioning requests (app installs and root filesystem changes), applied "
+            "when the USB system boots.",
+            !read_part(prov, "result.txt", text, sizeof text, true, &cut) ? text : NULL, cut);
     if (prov >= 0)
         close(prov);
-    put_pre(b, "Stage1 state", !read_part(dir, "state.txt", text, 512, false, NULL) ? text : NULL, false);
-    if (!read_part(dir, "mcu.status", text, 1024, false, NULL)) {
-        /* Summary keys only, in file order. */
-        char summary[512] = "", *s = text, *line;
-        size_t used = 0;
-        while ((line = strsep(&s, "\n")))
-            if (!strncmp(line, "read=", 5) || !strncmp(line, "version=", 8) ||
-                !strncmp(line, "installed=", 10) || !strncmp(line, "firmware=", 9) ||
-                !strncmp(line, "consent=", 8)) {
-                int n = snprintf(summary + used, sizeof summary - used, "%s\n", line);
-                if (n < 0 || (size_t)n >= sizeof summary - used)
-                    break;
-                used += (size_t)n;
-            }
-        put_pre(b, "Microphone MCU", summary, false);
-    } else
-        put_pre(b, "Microphone MCU", NULL, false);
+    static const char *const mcu[] = {"read",    "Chip read",        "version",  "Chip firmware",
+                                      "installed", "AWTRIX MCU build", "firmware", "Update status",
+                                      "pcm",     "Microphone audio", "stream",   "Microphone stream",
+                                      "consent", "Update consent",   NULL};
+    put_kv(b, "Microphone MCU",
+           "The small chip beside the main processor that runs the microphone. AWTRIX reports it after "
+           "it starts; other apps leave the last report.",
+           !read_part(dir, "mcu.status", text, 1024, false, NULL) ? text : NULL, mcu);
+    int logs = open_subdir(dir, "logs");
+    put_pre(b, "Boot selector log",
+            "Stage1's log from the latest power-up: USB drive detection, checks, and whether it chose the "
+            "USB system or stock.",
+            !read_part(logs, "stage1.log", text, 1024, true, &cut) ? text : NULL, cut);
+    if (logs >= 0)
+        close(logs);
+    put(b, "</details>");
     switcher_wipe(text, sizeof text);
 }
 /* Root filesystem actions only write the FAT files the host tool uses; the
@@ -579,6 +738,36 @@ static int rootfs_action(int dir, const char *action, const char *confirm, const
         close(prov);
     return rc ? 503 : 200;
 }
+static void put_mb(struct buf *b, unsigned long long kb) {
+    put(b, "%llu.%llu MB", kb / 1024, kb % 1024 * 10 / 1024);
+}
+static void put_uptime(struct buf *b, long s) {
+    if (s >= 86400)
+        put(b, "%ldd %ldh %ldm", s / 86400, s % 86400 / 3600, s % 3600 / 60);
+    else if (s >= 3600)
+        put(b, "%ldh %ldm", s / 3600, s % 3600 / 60);
+    else if (s >= 60)
+        put(b, "%ldm", s / 60);
+    else
+        put(b, "%lds", s);
+}
+/* SigmaStar SoC sensor ("Temp=52") and its throttle threshold; -1 when absent. */
+static int soc_value(const char *name) {
+    char path[96], text[32];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpufreq/%s", name);
+    FILE *f = fopen(path, "r");
+    int v = -1;
+    if (f) {
+        if (fgets(text, sizeof text, f)) {
+            const char *p = strchr(text, '=');
+            p = p ? p + 1 : text;
+            if (*p >= '0' && *p <= '9')
+                v = atoi(p);
+        }
+        fclose(f);
+    }
+    return v >= 0 && v < 200 ? v : -1;
+}
 static void status_page(int fd, int dir, int auth, const struct session *session, bool json) {
     struct utsname u;
     char kernel[256] = "unknown";
@@ -604,6 +793,14 @@ static void status_page(int fd, int dir, int auth, const struct session *session
         }
         fclose(f);
     }
+    char load[48] = "";
+    f = fopen("/proc/loadavg", "r");
+    if (f) {
+        char a[12], b1[12], c[12];
+        if (fscanf(f, "%11s %11s %11s", a, b1, c) == 3)
+            snprintf(load, sizeof load, "%s %s %s", a, b1, c);
+        fclose(f);
+    }
     bool soft = false;
     f = fopen("/proc/cmdline", "r");
     if (f) {
@@ -623,9 +820,9 @@ static void status_page(int fd, int dir, int auth, const struct session *session
     bool apps_known = dir >= 0 && switcher_read_apps(dir, &apps) == 0;
     int pick = dir >= 0 ? switcher_read_app(dir) : -1;
     bool choose = apps_known && (apps.available & ~(1u << SWITCHER_APP_STOCK));
-    /* Escaping can grow file text up to six times (&quot;); size for the worst
-     * case. Static: the server handles one request at a time. */
-    static char page[40960];
+    /* Static: the server handles one request at a time. Only the used part
+     * is wiped, so untouched pages never become resident. */
+    static char page[8192];
     struct buf b = {page, sizeof page, 0, false};
     if (json) {
         put(&b,
@@ -653,84 +850,133 @@ static void status_page(int fd, int dir, int auth, const struct session *session
             message(fd, 503, "Status unavailable.\n");
         else
             reply(fd, 200, "application/json", "", page);
+        switcher_wipe(page, b.len + 1);
         return;
     }
-    char form[2048];
-    struct buf fb = {form, sizeof form, 0, false};
+    bool stock_next = dir >= 0 && !strcmp(mode, "stock");
+    const char *next = dir < 0 ? "unknown" : stock_next ? "stock" : pick >= 0 ? app_label(pick) : "USB";
+    put(&b, "<span class=\"c %s\">Running %s</span></header><div class=\"p\"><div class=\"lcd\">%s</div>"
+            "<div><h1>%s</h1><p>Up ",
+        usb ? "ok" : "wn", running, usb ? (apps_known ? app_label(apps.current) : "USB") : "Stock",
+        usb ? "USB Custom 4.9.84 (AWTRIX NG)" : "Stock Ulanzi NOR (#1624)");
+    put_uptime(&b, uptime);
+    put(&b, " &middot; next boot: %s</p></div></div><main>", next);
     if (apps_known && apps.reverted >= 0)
-        put(&fb, "<p><strong>%s did not start correctly last time; the clock went back to %s.</strong></p>",
+        put(&b, "<p class=\"al\"><strong>%s did not start correctly last time; the clock went back to "
+                "%s.</strong></p>",
             app_label(apps.reverted), app_label(apps.current));
-    if (session && choose) {
-        static const char head[] = "<form method=\"POST\" action=\"/switch\" style=\"display:inline\">"
+    if (session) {
+        static const char head[] = "<form method=\"POST\" action=\"/switch\">"
                                    "<input type=\"hidden\" name=\"token\" value=\"%s\">";
-        put(&fb, head, session->token);
-        put(&fb, "<button name=\"mode\" value=\"stock\">Boot stock</button></form>");
-        for (int i = 0; i < SWITCHER_APP_COUNT; i++) {
-            if (i == SWITCHER_APP_STOCK || !(apps.available & (1u << i)))
-                continue;
-            put(&fb, " ");
-            put(&fb, head, session->token);
-            put(&fb,
-                "<input type=\"hidden\" name=\"mode\" value=\"usb\"><button name=\"app\" "
-                "value=\"%s\">Boot USB &middot; %s</button></form>",
-                switcher_app_name(i), app_label(i));
-        }
-    } else if (session)
-        put(&fb,
-            "<form method=\"POST\" action=\"/switch\"><input type=\"hidden\" name=\"token\" "
-            "value=\"%s\">"
-            "<button name=\"mode\" value=\"usb\">Boot USB</button> <button name=\"mode\" "
-            "value=\"stock\">Boot stock</button></form>",
+        put(&b, "<section><h2>Next boot</h2><div class=\"k\">");
+        put(&b, head, session->token);
+        put(&b, "<button%s name=\"mode\" value=\"stock\">Boot stock</button>", stock_next ? " class=\"on\"" : "");
+        if (choose) {
+            put(&b, "</form>");
+            for (int i = 0; i < SWITCHER_APP_COUNT; i++) {
+                if (i == SWITCHER_APP_STOCK || !(apps.available & (1u << i)))
+                    continue;
+                put(&b, head, session->token);
+                put(&b,
+                    "<input type=\"hidden\" name=\"mode\" value=\"usb\"><button%s name=\"app\" "
+                    "value=\"%s\">Boot USB &middot; %s</button></form>",
+                    !stock_next && pick == i ? " class=\"on\"" : "", switcher_app_name(i), app_label(i));
+            }
+        } else
+            put(&b, "<button%s name=\"mode\" value=\"usb\">Boot USB</button></form>",
+                dir >= 0 && !stock_next ? " class=\"on\"" : "");
+        put(&b,
+            "<form method=\"POST\" action=\"/rootfs\"><input type=\"hidden\" name=\"token\" value=\"%s\">"
+            "<span class=\"g\"><button class=\"q\" name=\"action\" value=\"restart\">Restart clock</button>",
             session->token);
-    else if (auth < 0)
-        put(&fb, "<p>Credential storage unavailable. Check TC002BOOT.</p>");
-    if (session)
-        put(&fb,
-            " <form method=\"POST\" action=\"/rootfs\" style=\"display:inline\"><input type=\"hidden\" "
-            "name=\"token\" value=\"%s\"><button name=\"action\" value=\"restart\" title=\"Restart the "
-            "clock now in the same boot mode. Nothing else changes.\">Restart clock</button></form>",
-            session->token);
+        tip(&b, "Restart the clock now in the same boot mode. Nothing else changes.");
+        put(&b, "</span></form>");
+        put(&b, "</div><p class=\"n\">Choosing a target saves it and restarts the clock. The highlighted "
+                "button is the current choice.</p></section>");
+    } else if (auth < 0)
+        put(&b, "<section><h2>Next boot</h2><p class=\"al\">Credential storage unavailable. Check "
+                "TC002BOOT.</p></section>");
     else
-        put(&fb,
-            "<form method=\"POST\" action=\"/%s\"><label>%s <input name=\"password\" "
-            "type=\"password\" "
-            "required autocomplete=\"%s-password\"></label> <button>%s</button></form>",
-            auth ? "login" : "claim", auth ? "Password" : "Create a password",
-            auth ? "current" : "new", auth ? "Log in" : "Claim clock");
-    static char portal[32768];
-    portal[0] = 0;
+        put(&b,
+            "<section><h2>%s</h2><form class=\"k\" method=\"POST\" action=\"/%s\"><label>%s<input "
+            "name=\"password\" type=\"password\" required autocomplete=\"%s-password\"></label><button "
+            "class=\"on\">%s</button></form><p class=\"n\">%s</p></section>",
+            auth ? "Sign in" : "Claim this clock", auth ? "login" : "claim",
+            auth ? "Password" : "Create a password", auth ? "current" : "new", auth ? "Log in" : "Claim clock",
+            auth ? "Sign in to choose what the clock starts next."
+                 : "Set the password that protects this switcher. Until then anyone on your network can "
+                   "claim it.");
+    put(&b, "<section><h2>Status</h2><dl><dt>Kernel</dt><dd>%s</dd><dt>Uptime</dt><dd>", kernel);
+    put_uptime(&b, uptime);
+    put(&b, "</dd>");
+    if (total > 0) {
+        int used = (int)((total - avail) * 100 / total);
+        put(&b, "<dt>Memory</dt><dd>");
+        put_mb(&b, (unsigned long long)avail);
+        put(&b, " free of ");
+        put_mb(&b, (unsigned long long)total);
+        put(&b, "<span class=\"m\"><i%s style=\"width:%d%%\"></i></span></dd>", used > 85 ? " class=\"hi\"" : "",
+            used < 0 ? 0 : used > 100 ? 100 : used);
+    }
+    if (*load) {
+        put(&b, "<dt>Load</dt><dd>");
+        put_text(&b, load);
+        put(&b, "</dd>");
+    }
+    int temp = soc_value("temp_out"), hot = soc_value("temp_adjust_threshold_hi");
+    if (temp >= 0) {
+        put(&b, "<dt>SoC temperature");
+        tip(&b, "Main processor temperature. Above the throttle point the clock slows the processor to cool "
+                "down.");
+        put(&b, "</dt><dd>%d &deg;C", temp);
+        if (hot > 0)
+            put(&b, " <span class=\"c %s\">%s %d &deg;C</span>", temp >= hot ? "wn" : "mu",
+                temp >= hot ? "throttling at" : "throttles at", hot);
+        put(&b, "</dd>");
+    }
+    put(&b, "<dt>TC002BOOT");
+    tip(&b, "The boot partition on the USB drive. It holds the boot files, these switcher settings and the "
+            "logs. Ready means the switcher can read and save to it.");
+    put(&b, "</dt><dd><span class=\"c %s\">%s</span>", dir >= 0 ? "ok" : "wn", dir >= 0 ? "Ready" : "Unavailable");
+    struct statvfs sv;
+    if (dir >= 0 && !fstatvfs(dir, &sv)) {
+        put(&b, " ");
+        put_mb(&b, (unsigned long long)sv.f_bavail * sv.f_frsize / 1024);
+        put(&b, " free");
+    }
+    put(&b, "</dd><dt>Boot mode");
+    tip(&b, "What the clock starts at the next power-up. usb: an app from the USB drive. stock: Ulanzi's "
+            "built-in software.");
+    put(&b, "</dt><dd>%s</dd>", dir >= 0 ? mode : "Unavailable");
+    if (pick >= 0) {
+        put(&b, "<dt>Next USB app");
+        tip(&b, "The app the clock starts the next time it boots from USB.");
+        put(&b, "</dt><dd>%s</dd>", app_label(pick));
+    }
+    if (apps_known) {
+        put(&b, "<dt>Last USB boot");
+        tip(&b, "The app that actually ran on the last USB boot. It differs from the selection when an app "
+                "failed to start and the clock went back.");
+        put(&b, "</dt><dd>%s</dd>", app_label(apps.current));
+    }
+    put(&b, "<dt>Softboot failure");
+    tip(&b, "A marker left when a USB boot failed its health check. Absent is normal; choosing a USB boot "
+            "clears it.");
+    put(&b, "</dt><dd><span class=\"c %s\">%s</span></dd></dl></section>", fail ? "wn" : "mu",
+        fail ? "Present" : "Absent");
+    static char portal[40960];
     struct buf pb = {portal, sizeof portal, 0, false};
     if (session)
         rootfs_section(&pb, dir, usb, usb ? session->token : NULL);
-    char usb_app[96] = "";
-    if (pick >= 0 || apps_known)
-        snprintf(usb_app, sizeof usb_app, "<dt>USB app</dt><dd>%s%s%s%s</dd>",
-                 pick >= 0 ? "Selected: " : "", pick >= 0 ? app_label(pick) : "",
-                 pick >= 0 && apps_known ? "; last USB boot: " : apps_known ? "Last USB boot: " : "",
-                 apps_known ? app_label(apps.current) : "");
-    put(&b,
-             "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" "
-             "content=\"width=device-width,initial-scale=1\">"
-             "<title>TC002 boot switcher</title><style>:root{color-scheme:dark}body{font:1rem/1.55 "
-             "system-ui;background:#171b20;color:#e5edf0;"
-             "max-width:38rem;margin:3rem auto;padding:0 1rem}dt{font-weight:bold}dd{margin:0 0 "
-             ".6rem}input,button{font:inherit;padding:.45rem}</style>"
-             "<h1>TC002 boot "
-             "switcher</h1><dl><dt>Running</dt><dd>%s</dd><dt>Kernel</dt><dd>%s</dd><dt>Uptime</"
-             "dt><dd>%ld seconds</dd>"
-             "<dt>Memory</dt><dd>%ld kB available of %ld "
-             "kB</dd><dt>TC002BOOT</dt><dd>%s</dd><dt>Boot mode</dt><dd>%s</dd>"
-             "<dt>Softboot failure marker</dt><dd>%s</dd>%s</dl>%s%s</html>",
-             usb ? "USB Custom 4.9.84 (AWTRIX NG)" : "Stock Ulanzi NOR (#1624)", kernel, uptime,
-             avail, total, dir >= 0 ? "Ready" : "Unavailable", dir >= 0 ? mode : "Unavailable",
-             fail ? "Present" : "Absent", usb_app, form, portal);
-    if (fb.bad || pb.bad || b.bad)
+    put(&pb, "</main></div></html>");
+    if (pb.bad || b.bad)
         message(fd, 503, "Page unavailable.\n");
-    else
-        reply(fd, 200, "text/html; charset=utf-8", "", page);
-    switcher_wipe(form, sizeof form);
-    switcher_wipe(portal, sizeof portal);
-    switcher_wipe(page, sizeof page);
+    else {
+        const char *const parts[] = {page_head, page, portal};
+        reply_parts(fd, 200, "text/html; charset=utf-8", "", parts, 3);
+    }
+    switcher_wipe(page, b.len + 1);
+    switcher_wipe(portal, pb.len + 1);
 }
 static bool handle(int fd, struct session *s) {
     struct request r = {0};
@@ -795,12 +1041,7 @@ static bool handle(int fd, struct session *s) {
         else if (restart) {
             close(dir);
             dir = -1;
-            if (r.accept && strstr(r.accept, "application/json"))
-                reply(fd, 200, "application/json", "", "{\"rebooting\":true}\n");
-            else
-                reply(fd, 200, "text/html; charset=utf-8", "",
-                      "<!doctype html><meta http-equiv=\"refresh\" content=\"15;url=/\"><p>Restarting the "
-                      "clock.</p>");
+            restart_page(fd, &r, "Restarting the clock.");
             reboot_after = true;
         } else if (!usb_booted())
             message(fd, 409, "Root filesystem controls are available when booted from USB.\n");
@@ -811,12 +1052,7 @@ static bool handle(int fd, struct session *s) {
         else {
             close(dir);
             dir = -1;
-            if (r.accept && strstr(r.accept, "application/json"))
-                reply(fd, 200, "application/json", "", "{\"rebooting\":true}\n");
-            else
-                reply(fd, 200, "text/html; charset=utf-8", "",
-                      "<!doctype html><meta http-equiv=\"refresh\" content=\"15;url=/\"><p>Saved. "
-                      "Restarting the clock to apply it.</p>");
+            restart_page(fd, &r, "Saved. Restarting the clock to apply it.");
             reboot_after = true;
         }
     } else if (change) {
@@ -833,12 +1069,7 @@ static bool handle(int fd, struct session *s) {
         else {
             close(dir);
             dir = -1;
-            if (r.accept && strstr(r.accept, "application/json"))
-                reply(fd, 200, "application/json", "", "{\"rebooting\":true}\n");
-            else
-                reply(fd, 200, "text/html; charset=utf-8", "",
-                      "<!doctype html><meta http-equiv=\"refresh\" content=\"15;url=/\"><p>Boot "
-                      "mode saved. Restarting the clock.</p>");
+            restart_page(fd, &r, "Boot mode saved. Restarting the clock.");
             reboot_after = true;
         }
     } else if (!f.password || !*f.password || strlen(f.password) > 128)

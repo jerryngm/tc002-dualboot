@@ -1208,7 +1208,7 @@ static int copy_after(const char *hay, const char *marker, char out[65]) {
 }
 
 static void test_switcher_web_apps(void) {
-    char dir[256], resp[8192], body[256], cookie[65], token[65];
+    char dir[256], resp[65536], body[256], cookie[65], token[65];
     make_boot_dir(dir, sizeof(dir));
     put_file(dir, "switcher.auth", "unclaimed\n");
     int dfd = open(dir, O_RDONLY | O_DIRECTORY);
@@ -1256,8 +1256,10 @@ static void test_switcher_web_apps(void) {
             !strstr(resp, "value=\"atomicstack\">Boot USB &middot; Atomicstack</button>") ||
             strstr(resp, ">Boot USB</button>") || strstr(resp, "Ulanzi UI</button>") ||
             !strstr(resp, "Atomicstack did not start correctly last time; the clock went back to AWTRIX.") ||
-            !strstr(resp, "Selected: AWTRIX; last USB boot: AWTRIX") ||
-            !strstr(resp, "</form><h2>Root filesystem</h2>") || !strstr(resp, "</html>")) {
+            !strstr(resp, "class=\"on\" name=\"app\" value=\"awtrix\">") ||
+            !strstr(resp, "Next USB app") || !strstr(resp, "</dt><dd>AWTRIX</dd><dt>Last USB boot") ||
+            !strstr(resp, "</section><section><h2>Root filesystem</h2>") ||
+            !strstr(resp, "<summary>Diagnostics</summary>") || !strstr(resp, "</main></div></html>")) {
             fprintf(stderr, "FAIL: per-app page\n%s\n", resp); break;
         }
         if (get(port, "/", NULL, resp, sizeof resp) != 200 || strstr(resp, "Boot USB")) {
@@ -1273,7 +1275,7 @@ static void test_switcher_web_apps(void) {
         /* Only stock as a non-USB app: fall back to the single button. */
         put_file(dir, "usb.apps", "schema=1\ncurrent=stock\navailable=stock\n");
         if (get(port, "/", cookie, resp, sizeof resp) != 200 || !strstr(resp, ">Boot USB</button>") ||
-            strstr(resp, "&middot;")) {
+            strstr(resp, "Boot USB &middot;")) {
             fprintf(stderr, "FAIL: stock-only fallback\n"); break;
         }
         /* Malformed usb.apps: fall back and omit the list from status. */
