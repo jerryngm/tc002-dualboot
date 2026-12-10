@@ -137,6 +137,7 @@ class SwitcherTests(unittest.TestCase):
         self.rootfs = Path(self.temp_dir.name) / "rootfs"
         self.extra_env = {}
         self.output = None
+        self.port = None
 
     @contextlib.contextmanager
     def server(self):
@@ -158,8 +159,10 @@ class SwitcherTests(unittest.TestCase):
                             output.seek(0)
                             self.fail(f"switcher did not start: {output.read().decode()}")
                         time.sleep(0.02)
+                self.port = port
                 yield port
             finally:
+                self.port = None
                 if process.poll() is None:
                     process.terminate()
                     try:
@@ -503,6 +506,10 @@ class SwitcherTests(unittest.TestCase):
         return request(port, "POST", "/rootfs", form, Cookie=cookie, **headers)
 
     def reboot_skips(self):
+        if self.port is not None:
+            # Synchronize with the single-threaded accept loop so post-response
+            # reboot handling for the previous request has completed and flushed.
+            request(self.port, "GET", "/favicon.ico")
         self.output.seek(0)
         return self.output.read().decode().count("TEST_REBOOT_SKIPPED")
 

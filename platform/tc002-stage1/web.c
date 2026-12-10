@@ -932,15 +932,19 @@ int switcher_web(int port, int ready_fd) {
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
         bool reboot_after = handle(client, &session);
-        close(client);
         if (reboot_after) {
 #ifdef TC002_SWITCHER_TEST
             const char *disabled = getenv("TC002_WEB_NO_REBOOT");
             if (disabled && !strcmp(disabled, "1")) {
                 fputs("TEST_REBOOT_SKIPPED\n", stderr);
+                fflush(stderr);
+                close(client);
                 continue;
             }
 #endif
+        }
+        close(client);
+        if (reboot_after) {
             usleep(500000);
             (void)mount(NULL, "/mnt/usb1", NULL, MS_REMOUNT | MS_RDONLY, NULL);
             sync();
