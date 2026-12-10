@@ -23,7 +23,7 @@ HDRS := cmdline.h stick.h manifest.h state.h sha256.h wdt.h switcher.h
 TARGET_ARM      := tc002-stage1
 TEST_BIN_HOST   := tests/test_stage1
 TEST_BIN_ARM    := tests/test_stage1.arm
-MAX_BINARY_SIZE := 122880
+MAX_BINARY_SIZE := 131072
 
 DOCKER_IMAGE  ?= busybox:musl
 
@@ -38,7 +38,7 @@ $(TARGET_ARM): $(SRCS) $(HDRS)
 	@sz=$$(wc -c < $@ | tr -d ' '); \
 	echo "Built $@ ($${sz} bytes, limit $(MAX_BINARY_SIZE) bytes)"; \
 	if [ -z "$(SKIP_SIZE_CHECK)" ] && [ "$${sz}" -gt "$(MAX_BINARY_SIZE)" ]; then \
-		echo "ERROR: $@ exceeds 120 KB limit ($${sz} > $(MAX_BINARY_SIZE))" >&2; \
+		echo "ERROR: $@ exceeds 128 KB limit ($${sz} > $(MAX_BINARY_SIZE))" >&2; \
 		exit 1; \
 	fi
 

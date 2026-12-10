@@ -635,15 +635,10 @@ static void rootfs_section(struct buf *b, int dir, bool usb, const char *token) 
         }
     }
     put(b, "</section><details><summary>Diagnostics</summary>");
-    if (!read_part(dir, "state.txt", text, 512, false, NULL)) {
-        static const char *const keys[] = {"last", "Last result", "attempts", "Unconfirmed attempts", NULL};
-        put_kv(b, "Stage1 state",
-               "Stage1 is the boot selector that runs first on every power-up. It counts USB boots that "
+    static const char *const keys[] = {"last", "Last result", "attempts", "Unconfirmed attempts", NULL};
+    put_kv(b, "Stage1 state", "Stage1 is the boot selector that runs first on every power-up. It counts USB boots that "
                "have not confirmed yet; after too many it gives up and starts stock.",
-               text, keys);
-    } else
-        put_kv(b, "Stage1 state", "Stage1 is the boot selector that runs first on every power-up.", NULL,
-               NULL);
+           !read_part(dir, "state.txt", text, 512, false, NULL) ? text : NULL, keys);
     put(b, "<h3>Last switcher action</h3>");
     if (!read_part(dir, "switcher.log", text, 128, false, NULL) && *text) {
         put(b, "<p>");
@@ -767,6 +762,142 @@ static int soc_value(const char *name) {
         fclose(f);
     }
     return v >= 0 && v < 200 ? v : -1;
+}
+/* Experimental LED panel blanking (USB boot only). The panel shows whatever
+ * the last frame was, and only one process can usefully drive it, so "off"
+ * freezes every process holding the SPI device (SIGSTOP), then sends black
+ * frames itself; "on" resumes them and the app repaints. A parent other than
+ * init is frozen first: Atomicstack's supervisor replaces a stalled tc002d
+ * within seconds. zkdaemon's recovery
+ * watches a property and long key presses, not these processes. Frozen apps
+ * are resumed after PANEL_HOURS in case one needs to run to keep the network. */
+enum { PANEL_MAX = 8, PANEL_HOURS = 12 };
+static struct {
+    int pid[PANEL_MAX], count;
+    unsigned long long start[PANEL_MAX];
+    long long until;
+} panel;
+/* A numeric field of /proc/<pid>/stat (4 = parent, 22 = start time; the start
+ * time keeps a reused PID from being signalled); 0 when unknown. */
+static unsigned long long proc_field(int pid, int want) {
+    char path[32], text[512];
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, text, sizeof text - 1) : -1;
+    if (fd >= 0)
+        close(fd);
+    if (n <= 0)
+        return 0;
+    text[n] = 0;
+    char *p = strrchr(text, ')');
+    unsigned long long v = 0;
+    for (int field = 2; p && field < want; field++)
+        p = strchr(p + 1, ' ');
+    for (p = p ? p + 1 : NULL; p && *p >= '0' && *p <= '9'; p++)
+        v = v * 10 + (unsigned)(*p - '0');
+    return v;
+}
+static bool panel_off(void) {
+    if (!panel.count)
+        return false;
+    for (int i = 0; i < panel.count; i++)
+        if (proc_field(panel.pid[i], 22) == panel.start[i])
+            return true;
+    panel.count = 0;
+    return false;
+}
+/* Children first, so a resumed supervisor finds its app running. */
+static void panel_resume(void) {
+    for (int i = panel.count; i-- > 0;)
+        if (proc_field(panel.pid[i], 22) == panel.start[i])
+            kill(panel.pid[i], SIGCONT);
+    panel.count = 0;
+}
+static void panel_freeze(int pid) {
+    for (int i = 0; i < panel.count; i++)
+        if (panel.pid[i] == pid)
+            return;
+    unsigned long long st = proc_field(pid, 22);
+    if (panel.count < PANEL_MAX && st && !kill(pid, SIGSTOP)) {
+        panel.pid[panel.count] = pid;
+        panel.start[panel.count++] = st;
+    }
+}
+static int gpio35(const char *v) {
+    int fd = open("/sys/class/gpio/gpio35/value", O_WRONLY | O_CLOEXEC);
+    int ok = fd >= 0 && write(fd, v, 1) == 1;
+    if (fd >= 0)
+        close(fd);
+    return ok ? 0 : -1;
+}
+/* Two black frames: the panel shows each frame one step late. */
+static int panel_blank(void) {
+    static unsigned char black[3072]; /* .bss, not .rodata: no bytes in the binary */
+    int fd = open("/dev/spidev0.0", O_RDWR | O_CLOEXEC), rc = fd < 0;
+    for (int i = 0; i < 2 && !rc; i++) {
+        rc = gpio35("0");
+        usleep(1000);
+        if (!rc)
+            rc = write(fd, black, sizeof black) != (ssize_t)sizeof black;
+        usleep(1000);
+        rc |= gpio35("1");
+    }
+    if (fd >= 0)
+        close(fd);
+    return rc ? -1 : 0;
+}
+/* Returns an HTTP status; *why explains a failure. */
+static int panel_action(const char *action, const char **why) {
+    *why = "Unknown panel action.\n";
+    if (!strcmp(action, "on")) {
+        panel_resume();
+        return 200;
+    }
+    if (strcmp(action, "off"))
+        return 400;
+    if (panel_off())
+        return 200;
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    int self = getpid();
+    while (d && (e = readdir(d)) && panel.count < PANEL_MAX - 1) {
+        int pid = atoi(e->d_name);
+        char path[32], link[32];
+        if (pid <= 1 || pid == self)
+            continue;
+        snprintf(path, sizeof path, "/proc/%d/fd", pid);
+        int fdir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        DIR *fds = fdir >= 0 ? fdopendir(fdir) : NULL;
+        if (!fds && fdir >= 0)
+            close(fdir);
+        struct dirent *f;
+        while (fds && (f = readdir(fds))) {
+            ssize_t n = readlinkat(fdir, f->d_name, link, sizeof link - 1);
+            if (n == 14 && !memcmp(link, "/dev/spidev0.0", 14)) {
+                int parent = (int)proc_field(pid, 4);
+                if (parent > 1 && parent != self)
+                    panel_freeze(parent);
+                panel_freeze(pid);
+                break;
+            }
+        }
+        if (fds)
+            closedir(fds);
+    }
+    if (d)
+        closedir(d);
+    if (!panel.count) {
+        *why = "No app is drawing on the panel.\n";
+        return 409;
+    }
+    usleep(50000);
+    if (panel_blank()) {
+        panel_resume();
+        *why = "Could not blank the panel; the app was resumed.\n";
+        return 503;
+    }
+    panel.until = milliseconds() + PANEL_HOURS * 3600000LL;
+    return 200;
 }
 static void status_page(int fd, int dir, int auth, const struct session *session, bool json) {
     struct utsname u;
@@ -906,6 +1037,20 @@ static void status_page(int fd, int dir, int auth, const struct session *session
             auth ? "Sign in to choose what the clock starts next."
                  : "Set the password that protects this switcher. Until then anyone on your network can "
                    "claim it.");
+    if (session && usb) {
+        bool off = panel_off();
+        put(&b,
+            "<section><h2>LED panel <span class=\"c wn\">Experimental</span></h2><div class=\"k\">"
+            "<form method=\"POST\" action=\"/panel\"><input type=\"hidden\" name=\"token\" value=\"%s\">"
+            "<span class=\"g\"><button%s name=\"action\" value=\"%s\">%s</button>",
+            session->token, off ? " class=\"on\"" : "", off ? "on" : "off",
+            off ? "Turn panel on" : "Turn panel off");
+        tip(&b, "Pauses the app that draws on the LED panel, then blanks it. The app, its web page and the "
+                "clock's buttons stop responding until you turn the panel back on. It comes back on by itself "
+                "after 12 hours or at a restart.");
+        put(&b, "</span></form></div><p class=\"n\">Panel is %s.</p></section>",
+            off ? "off and the app is paused" : "on");
+    }
     put(&b, "<section><h2>Status</h2><dl><dt>Kernel</dt><dd>%s</dd><dt>Uptime</dt><dd>", kernel);
     put_uptime(&b, uptime);
     put(&b, "</dd>");
@@ -989,8 +1134,9 @@ static bool handle(int fd, struct session *s) {
         goto out;
     }
     bool claim = !strcmp(r.path, "/claim"), login = !strcmp(r.path, "/login"),
-         change = !strcmp(r.path, "/switch"), rootfs = !strcmp(r.path, "/rootfs");
-    bool post = claim || login || change || rootfs;
+         change = !strcmp(r.path, "/switch"), rootfs = !strcmp(r.path, "/rootfs"),
+         lights = !strcmp(r.path, "/panel");
+    bool post = claim || login || change || rootfs || lights;
     bool status = !strcmp(r.path, "/api/status");
     if (!post && !status && strcmp(r.path, "/") && strcmp(r.path, "/favicon.ico")) {
         message(fd, 404, "Unknown route.\n");
@@ -1028,7 +1174,20 @@ static bool handle(int fd, struct session *s) {
         status_page(fd, dir, auth, signed_in ? s : NULL, status);
     else if (auth < 0)
         message(fd, 503, "Credential storage unavailable.\n");
-    else if (rootfs) {
+    else if (lights) {
+        const char *why;
+        int code;
+        if (!signed_in || !f.token || strlen(f.token) != 64 || !switcher_ct_eq(f.token, s->token, 64))
+            message(fd, 403, "Log in and submit the panel form.\n");
+        else if (!usb_booted())
+            message(fd, 409, "The panel control is available when booted from USB.\n");
+        else if (!f.action || f.mode || f.app || f.password || f.confirm)
+            message(fd, 400, "Unknown panel action.\n");
+        else if ((code = panel_action(f.action, &why)) != 200)
+            message(fd, code, why);
+        else
+            reply(fd, 303, "text/plain", "Location: /\r\n", "Saved.\n");
+    } else if (rootfs) {
         const char *why;
         int code;
         bool restart = f.action && !strcmp(f.action, "restart");
@@ -1148,9 +1307,12 @@ int switcher_web(int port, int ready_fd) {
     }
     struct session session = {0};
     while (!stopping) {
+        if (panel.count && milliseconds() > panel.until)
+            panel_resume();
         struct pollfd p = {.fd = server, .events = POLLIN};
         int available = poll(&p, 1, 250);
         if (available < 0 && errno != EINTR) {
+            panel_resume();
             close(server);
             return 1;
         }
@@ -1183,6 +1345,7 @@ int switcher_web(int port, int ready_fd) {
                 execl("/bin/reboot", "reboot", (char *)NULL);
         }
     }
+    panel_resume();
     close(server);
     return 0;
 }

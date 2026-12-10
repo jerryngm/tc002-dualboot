@@ -1224,6 +1224,7 @@ static void test_switcher_web_apps(void) {
         close(ready[0]);
         setenv("TC002_WEB_TEST_ROOT", dir, 1);
         setenv("TC002_WEB_NO_REBOOT", "1", 1);
+        setenv("TC002_WEB_TEST_USB", "1", 1);
         alarm(60);
         _exit(switcher_web(port, ready[1]));
     }
@@ -1339,6 +1340,37 @@ static void test_switcher_web_apps(void) {
         if (post(port, "/switch", cookie, body, resp, sizeof resp) != 403 ||
             !file_is(dir, "usb.app", "atomicstack\n")) {
             fprintf(stderr, "FAIL: token required\n"); break;
+        }
+        /* Experimental panel control: signed-in USB page only; nothing here
+         * holds the SPI device, so "off" finds no app and changes nothing. */
+        if (get(port, "/", cookie, resp, sizeof resp) != 200 ||
+            !strstr(resp, "<h2>LED panel <span class=\"c wn\">Experimental</span></h2>") ||
+            !strstr(resp, "value=\"off\">Turn panel off</button>")) {
+            fprintf(stderr, "FAIL: panel section\n"); break;
+        }
+        if (get(port, "/", NULL, resp, sizeof resp) != 200 || strstr(resp, "LED panel")) {
+            fprintf(stderr, "FAIL: signed-out page shows the panel control\n"); break;
+        }
+        snprintf(body, sizeof body, "action=off&token=%064d", 0);
+        if (post(port, "/panel", cookie, body, resp, sizeof resp) != 403) {
+            fprintf(stderr, "FAIL: panel token required\n"); break;
+        }
+        snprintf(body, sizeof body, "action=dim&token=%s", token);
+        if (post(port, "/panel", cookie, body, resp, sizeof resp) != 400) {
+            fprintf(stderr, "FAIL: unknown panel action\n"); break;
+        }
+        snprintf(body, sizeof body, "action=off&mode=usb&token=%s", token);
+        if (post(port, "/panel", cookie, body, resp, sizeof resp) != 400) {
+            fprintf(stderr, "FAIL: extra panel field\n"); break;
+        }
+        snprintf(body, sizeof body, "action=off&token=%s", token);
+        if (post(port, "/panel", cookie, body, resp, sizeof resp) != 409 ||
+            !strstr(resp, "No app is drawing on the panel.")) {
+            fprintf(stderr, "FAIL: panel off without an owner\n%s\n", resp); break;
+        }
+        snprintf(body, sizeof body, "action=on&token=%s", token);
+        if (post(port, "/panel", cookie, body, resp, sizeof resp) != 303) {
+            fprintf(stderr, "FAIL: panel on\n"); break;
         }
         ok = 1;
     } while (0);

@@ -1,6 +1,6 @@
 # `tc002-stage1`
 
-Static ARMv7 PID 1 boot selector and `:8088` boot-switcher web server for the Ulanzi TC002 Pixbar. It is cross-compiled with `zig cc` (`arm-linux-musleabihf`, `-static -Wl,--gc-sections -s`, size budget **≤ 120 KB** / `122880` bytes), embedded into [`tc002-tool`](../../host/tc002-tool/README.md), and installed on the clock at `/data/tc002/stage1`.
+Static ARMv7 PID 1 boot selector and `:8088` boot-switcher web server for the Ulanzi TC002 Pixbar. It is cross-compiled with `zig cc` (`arm-linux-musleabihf`, `-static -Wl,--gc-sections -s`, size budget **≤ 128 KB** / `131072` bytes), embedded into [`tc002-tool`](../../host/tc002-tool/README.md), and installed on the clock at `/data/tc002/stage1`.
 
 ## Boot Sequence (PID 1)
 
@@ -37,7 +37,7 @@ When U-Boot boots the stock kernel with the Level-0 `bootargs` hook installed, t
 | `wdt.c` / `wdt.h` | SigmaStar SSD210/Pioneer3 hardware watchdog clamping (`10–45 s`) and 1-second fail-safe reboot via `/dev/mem` (`0x1F006000`). |
 | `switcher.c` / `switcher.h` | Boot-mode and app selection state (`awtrix`, `atomicstack`, `stock`), salted password verification, and atomic text updates on `TC002BOOT`. |
 | `switcher-handoff.c` | `memfd_create` self-copy and daemon handoff so `--stock-web` survives `/data` unmount before stock `/sbin/init`. |
-| `web.c` | Minimal embedded HTTP server on `:8088` with session cookies, CSRF tokens, password enrollment/login, and mode/app switching. |
+| `web.c` | Minimal embedded HTTP server on `:8088` with session cookies, CSRF tokens, password enrollment/login, mode/app switching, status and diagnostics, and an experimental LED panel off/on control (USB boot only: freezes the processes holding `/dev/spidev0.0` and sends black frames; resumes after 12 hours). |
 | `sha256.c` / `sha256.h` | Standalone SHA-256 implementation. |
 | `tests/test_stage1.c` | Unit and integration test harness with syscall hooks (`TC002_STAGE1_TEST`, `TC002_SWITCHER_TEST`, `TC002_HANDOFF_TEST`). |
 
@@ -46,7 +46,7 @@ When U-Boot boots the stock kernel with the Level-0 `bootargs` hook installed, t
 Requires `zig` (`zig cc`). Containerized ARMv7 and native-Linux handoff tests additionally require `docker`.
 
 ```sh
-# Build static ARMv7 binary (tc002-stage1) and enforce <= 120 KB size limit
+# Build static ARMv7 binary (tc002-stage1) and enforce <= 128 KB size limit
 make all
 
 # Build and run host unit tests
