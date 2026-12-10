@@ -27,7 +27,7 @@ type diskSeams struct {
 func fakeDisks(t *testing.T, gateOpen bool, disks ...diskwriter.Disk) *diskSeams {
 	t.Helper()
 	f := &diskSeams{remount: "/media/me/TC002BOOT"}
-	saved := []any{diskList, diskProtection, diskWrite, diskRemount, diskEjectDisk, diskEjectVolume, embeddedUSBImage, writerGate, checkWrittenDrive}
+	saved := []any{diskList, diskProtection, diskWrite, diskRemount, diskEjectDisk, diskEjectVolume, embeddedUSBImage, pinnedUSBImage, writerGate, checkWrittenDrive}
 	t.Cleanup(func() {
 		diskList = saved[0].(func(context.Context) ([]diskwriter.Disk, error))
 		diskProtection = saved[1].(func() diskwriter.Protection)
@@ -36,8 +36,9 @@ func fakeDisks(t *testing.T, gateOpen bool, disks ...diskwriter.Disk) *diskSeams
 		diskEjectDisk = saved[4].(func(context.Context, string) error)
 		diskEjectVolume = saved[5].(func(context.Context, string) error)
 		embeddedUSBImage = saved[6].(func() (*usbimage.Source, error))
-		writerGate = saved[7].(func() diskwriter.Gate)
-		checkWrittenDrive = saved[8].(func(string) error)
+		pinnedUSBImage = saved[7].(func() (usbimage.Pin, error))
+		writerGate = saved[8].(func() diskwriter.Gate)
+		checkWrittenDrive = saved[9].(func(string) error)
 		customImage.clear()
 	})
 	diskList = func(context.Context) ([]diskwriter.Disk, error) { return disks, nil }
@@ -99,8 +100,16 @@ func TestListDrivesSplitsAndReportsGate(t *testing.T) {
 	if len(l.Hidden) != 1 || l.Hidden[0].ID != "sda" || !strings.Contains(l.Hidden[0].Reason, "running system") {
 		t.Fatalf("hidden: %+v", l.Hidden)
 	}
-	if l.ConfirmWord != "ERASE" || l.Elevation == "" {
+	if l.ConfirmWord != "ERASE" || l.Elevation == "" || !strings.HasPrefix(l.DownloadURL, "https://") || !strings.HasSuffix(l.DownloadURL, "/"+usbimage.ImageName) {
 		t.Fatalf("listing: %+v", l)
+	}
+	pinnedUSBImage = func() (usbimage.Pin, error) { return usbimage.Pin{}, usbimage.ErrPlaceholder }
+	gotFallback, err := call(t, listDrives, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fb := gotFallback.(driveListing); fb.DownloadURL != defaultBootImageURL {
+		t.Fatalf("fallback downloadUrl = %q, want %q", fb.DownloadURL, defaultBootImageURL)
 	}
 }
 

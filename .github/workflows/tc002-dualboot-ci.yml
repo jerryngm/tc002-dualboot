@@ -136,7 +136,7 @@ jobs:
         env:
           TOOL_VERSION: ${{ github.sha }}
         run: |
-          make docker-cross GOLANG_IMAGE="${GOLANG_IMAGE}" TOOL_VERSION="${TOOL_VERSION}"
+          make docker-cross GOLANG_IMAGE="${GOLANG_IMAGE}" TOOL_VERSION="${TOOL_VERSION}" RAW_WRITE_GATE="hardware-verified"
 
       - name: Upload cross-compiled tc002-tool binaries
         uses: actions/upload-artifact@v4

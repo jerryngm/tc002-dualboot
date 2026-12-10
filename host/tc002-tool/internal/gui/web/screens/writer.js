@@ -5,11 +5,37 @@ import {button, element} from '../prompts.js';
 const meters = [['WRITE', 'Writing image'], ['VERIFY', 'Checking what was written'], ['OPEN', 'Opening TC002BOOT']];
 const MAX_UPLOAD = 8 * 1024 * 1024;
 
+const DEFAULT_IMAGE_URL = 'https://github.com/jerryngm/tc002-dualboot/releases/latest/download/tc002-usb-boot.img.xz';
+const ETCHER_URL = 'https://etcher.balena.io/';
+
+function extLink(href, text) {
+  const a = element('a', text, 'link');
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  return a;
+}
+
 function header() {
   const head = element('header');
-  head.append(element('p', 'Step 2 of first-time setup', 'eyebrow'), element('h1', 'Prepare the USB drive'),
+  const top = element('div', null, 'row eyebrow-row');
+  top.append(element('p', 'Step 2 of first-time setup', 'eyebrow'), element('span', 'EXPERIMENTAL', 'badge warn'));
+  head.append(top, element('h1', 'Prepare the USB drive'),
     element('p', 'This writes the TC002 USB system onto a USB drive. The clock starts this system when the drive is plugged in.', 'lede'));
   return head;
+}
+
+function experimentalNotice(downloadUrl) {
+  const url = downloadUrl || DEFAULT_IMAGE_URL;
+  const note = element('p');
+  note.append(
+    document.createTextNode('Built-in USB flashing is experimental and has not yet been tested on Linux or Windows. If it does not work on your system, use '),
+    extLink(ETCHER_URL, 'balenaEtcher'),
+    document.createTextNode(' to write '),
+    extLink(url, 'tc002-usb-boot.img.xz'),
+    document.createTextNode(' to the USB drive, then continue to Choose USB apps.')
+  );
+  return callout('warning', 'EXPERIMENTAL', note);
 }
 
 function callout(kind, title, ...content) {
@@ -44,13 +70,17 @@ function toBase64(buffer) {
 }
 
 // Explains the hardware gate and offers the separate-imager fallback.
-function fallback(ui, reason) {
+function fallback(ui, reason, downloadUrl) {
+  const url = downloadUrl || DEFAULT_IMAGE_URL;
   const steps = element('ol', null, 'stack');
-  for (const s of ['Download tc002-usb-boot.img.xz from the project releases.',
-    'Open Raspberry Pi Imager, choose Use custom and select the file. Balena Etcher works too.',
-    'Choose the USB drive you intend to erase and write the image.',
-    'Reconnect the drive if TC002BOOT does not appear, then continue to Choose USB apps.']) steps.append(element('li', s));
-  const box = callout('info', 'Use a separate imager for now', reason, steps);
+  const dlItem = element('li');
+  dlItem.append(document.createTextNode('Download '), extLink(url, 'tc002-usb-boot.img.xz'), document.createTextNode(' from GitHub Releases.'));
+  const etcherItem = element('li');
+  etcherItem.append(document.createTextNode('Open '), extLink(ETCHER_URL, 'balenaEtcher'), document.createTextNode(' (or Raspberry Pi Imager → Use custom) and select '), element('code', 'tc002-usb-boot.img.xz'), document.createTextNode(' — no need to extract it first.'));
+  steps.append(dlItem, etcherItem,
+    element('li', 'Choose the USB drive you intend to erase and flash the image.'),
+    element('li', 'Reconnect the drive if TC002BOOT does not appear, then continue to Choose USB apps.'));
+  const box = callout('info', 'Flash with balenaEtcher instead', reason, steps);
   const actions = element('div', null, 'actions');
   actions.append(button('My drive already has the image · Choose apps', () => ui.navigate('setup'), 'primary'));
   return [box, actions];
@@ -182,15 +212,18 @@ export async function renderWriter(root, route, ui) {
     const checklist = element('ul', null, 'checklist');
     checklist.append(element('li', 'Plug in a USB drive you can erase. 8 GB or more is recommended.'),
       element('li', 'Copy anything you want to keep off the drive. Everything on it will be erased.'));
-    const parts = [header(), section('BEFORE YOU START', checklist), section('USB DRIVES', ...driveList()), imageCard()];
+    const parts = [header(), experimentalNotice(listing.downloadUrl), section('BEFORE YOU START', checklist), section('USB DRIVES', ...driveList()), imageCard()];
     const actions = element('div', null, 'actions');
     const erase = button('Erase and write drive', confirmErase, 'danger');
     const img = image();
     erase.disabled = !listing.gate.open || !img.available || !selected;
     actions.append(erase, button('Refresh drives', load));
+    if (listing.gate.open && img.available) {
+      actions.append(button('My drive already has the image · Choose apps', () => ui.navigate('setup')));
+    }
     parts.push(actions);
-    if (!listing.gate.open) parts.push(...fallback(ui, listing.gateNote));
-    else if (!img.available) parts.push(...fallback(ui, img.problem));
+    if (!listing.gate.open) parts.push(...fallback(ui, listing.gateNote, listing.downloadUrl));
+    else if (!img.available) parts.push(...fallback(ui, img.problem, listing.downloadUrl));
     else parts.push(element('p', 'Only whole USB disks are listed. The writer checks the drive, its size (1 GB to 2 TiB) and the system-disk rules again itself before writing.', 'muted'));
     root.replaceChildren(...parts);
   }
@@ -309,8 +342,8 @@ export async function renderWriter(root, route, ui) {
   function failed(error) {
     setLED({icon: 'warn', iconColor: 'red', text: 'STOPPED', color: 'red', progress: null});
     const actions = element('div', null, 'actions');
-    actions.append(button('Back to drive list', load, 'primary'));
-    root.replaceChildren(header(), callout('danger', 'THE DRIVE WAS NOT PREPARED', error.message), actions);
+    actions.append(button('Back to drive list', load, 'primary'), button('My drive already has the image · Choose apps', () => ui.navigate('setup')));
+    root.replaceChildren(header(), callout('danger', 'THE DRIVE WAS NOT PREPARED', error.message), experimentalNotice(listing?.downloadUrl), actions);
   }
 
   await load();

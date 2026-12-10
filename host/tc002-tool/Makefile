@@ -5,9 +5,9 @@ USB_IMAGE_DIR := internal/usbimage/bins
 USB_IMAGE_PIN := internal/usbimage/pinned.txt
 TOOL_VERSION ?= dev
 
-# Built-in USB image writer gate. Leave empty until the macOS, Windows 11 and
-# Ubuntu scratch-drive spike has passed; then set RAW_WRITE_GATE=hardware-verified.
-RAW_WRITE_GATE ?=
+# Built-in USB image writer gate (enabled for GUI builds; marked Experimental
+# for Linux and Windows in the UI). Pass RAW_WRITE_GATE= to close it.
+RAW_WRITE_GATE ?= hardware-verified
 
 # Optional local USB image for `make embed-usb-image`. It must match the
 # digest in pinned.txt unless ALLOW_UNPINNED=1 (development builds only).

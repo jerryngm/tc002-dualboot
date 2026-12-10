@@ -32,9 +32,12 @@ var (
 	diskEjectDisk     = diskwriter.EjectDisk
 	diskEjectVolume   = diskwriter.EjectVolume
 	embeddedUSBImage  = usbimage.Embedded
+	pinnedUSBImage    = usbimage.Pinned
 	writerGate        = diskwriter.WriterGate
 	checkWrittenDrive = checkSetupVolume
 )
+
+const defaultBootImageURL = "https://github.com/jerryngm/tc002-dualboot/releases/latest/download/" + usbimage.ImageName
 
 // maxUploadImage keeps a custom image within the 12 MiB request limit of
 // /api/start after base64 encoding.
@@ -72,6 +75,7 @@ type imageView struct {
 type driveListing struct {
 	Gate        diskwriter.Gate `json:"gate"`
 	GateNote    string          `json:"gateNote,omitempty"`
+	DownloadURL string          `json:"downloadUrl"`
 	Image       imageView       `json:"image"`
 	Custom      *imageView      `json:"custom"`
 	Disks       []driveView     `json:"disks"`
@@ -113,13 +117,20 @@ func embeddedView() imageView {
 	return imageView{Available: true, Name: src.Name, SHA256: src.SHA256, Bytes: int64(len(src.Data)), Pinned: src.Pinned}
 }
 
+func bootImageDownloadURL() string {
+	if pin, err := pinnedUSBImage(); err == nil && pin.URL != "" {
+		return pin.URL
+	}
+	return defaultBootImageURL
+}
+
 func listDrives(ctx context.Context, _ *Session, _ json.RawMessage) (any, error) {
 	disks, err := diskList(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list drives: %w", err)
 	}
 	l := diskwriter.Filter(disks, diskProtection())
-	out := driveListing{Gate: writerGate(), Image: embeddedView(), Custom: customImage.view(),
+	out := driveListing{Gate: writerGate(), DownloadURL: bootImageDownloadURL(), Image: embeddedView(), Custom: customImage.view(),
 		Disks: []driveView{}, Hidden: []driveView{}, Elevation: elevationNote(), ConfirmWord: diskwriter.ConfirmWord, StopWord: StopWord}
 	if !out.Gate.Open {
 		out.GateNote = diskwriter.ErrWriterGated.Error()

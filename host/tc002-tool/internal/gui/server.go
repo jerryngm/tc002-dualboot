@@ -232,8 +232,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET /api/about":
 		dir, _ := backup.BaseDir()
 		home, _ := os.UserHomeDir()
+		usbStatus := "Not bundled in this development build (download tc002-usb-boot.img.xz from GitHub Releases)"
+		if _, err := embeddedUSBImage(); err == nil {
+			usbStatus = "Bundled in app (experimental built-in drive writer)"
+		}
 		headers.Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"version": s.version, "backupDir": dir, "debugLogDir": filepath.Join(home, ".tc002", "logs")})
+		json.NewEncoder(w).Encode(map[string]string{"version": s.version, "usbImage": usbStatus, "backupDir": dir, "debugLogDir": filepath.Join(home, ".tc002", "logs")})
 		return
 	default:
 		if r.Method != "GET" {

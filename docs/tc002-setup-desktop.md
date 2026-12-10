@@ -7,7 +7,7 @@ TC002 Setup is a desktop app for the whole TC002 setup. It connects to a stock c
 For a stock clock, select **Start setup**. The numbered rail goes through **Install dual-boot**, **Prepare USB drive**, then **Choose USB apps**.
 
 - **Install dual-boot** connects to the clock's IP on port 5555, shows its status, previews the boot-setting change and takes a backup before it writes. Stock firmware accepts ADB commands from anyone on the network without pairing, so run it on a network you trust.
-- **Prepare USB drive** lists removable USB disks only. It writes and verifies the TC002 USB image. The built-in writer stays switched off until it passes hardware validation. Until then, the screen explains how to write the image with Raspberry Pi Imager or Balena Etcher.
+- **Prepare USB drive** *(Experimental)* lists removable USB disks only and writes and verifies the bundled TC002 USB image. Built-in flashing has not yet been tested on Linux or Windows — if it does not work on your system, flash `tc002-usb-boot.img.xz` with **balenaEtcher** (or Raspberry Pi Imager) using the download link shown on the screen, then continue to **Choose USB apps**.
 - **Choose USB apps** runs the guided setup on the mounted `TC002BOOT` drive, previews what it will download, writes to the drive and then ejects it.
 
 **Software on the clock** (under Manage) installs to the clock's internal storage over Wi-Fi and works without the USB drive. Its **Command-line tools** card checks, installs or removes nshbox at `/data/bin/nshbox`. The upload is verified on the clock before it takes that name, and no command links are created. Its **Atomicstack** card opens the experimental internal res screen. **Choose USB apps** only writes the drive, so put the tools on the clock here.

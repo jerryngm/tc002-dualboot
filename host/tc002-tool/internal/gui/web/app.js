@@ -204,7 +204,7 @@ source.onerror = () => { status.textContent = 'Reconnecting to TC002 Setup…'; 
 function renderAbout(section, about) {
   section.innerHTML = `<header><p class="eyebrow">App</p><h1>About &amp; help</h1></header>
     <dl class="kv"><dt>App version</dt><dd data-field="version"></dd>
-    <dt>Built-in USB image</dt><dd>Available separately during the desktop preview.</dd>
+    <dt>Built-in USB image</dt><dd data-field="usbImage"></dd>
     <dt>Backups</dt><dd class="mono" data-field="backupDir"></dd>
     <dt>Debug logs</dt><dd class="mono" data-field="debugLogDir"></dd>
     <dt>Fonts</dt><dd><a class="link" href="/LICENSE-fonts.txt">Silkscreen</a>, <a class="link" href="/fonts/LICENSE-Plex.txt">IBM Plex Sans</a> and <a class="link" href="/fonts/LICENSE-PlexMono.txt">IBM Plex Mono</a>, SIL Open Font License</dd>

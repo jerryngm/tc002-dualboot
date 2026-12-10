@@ -173,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           make clean
-          make docker-cross GOLANG_IMAGE="${GOLANG_IMAGE}" TOOL_VERSION="${TOOL_VERSION}"
+          make docker-cross GOLANG_IMAGE="${GOLANG_IMAGE}" TOOL_VERSION="${TOOL_VERSION}" RAW_WRITE_GATE="hardware-verified"
           (
             cd dist
             sha256sum -c SHA256SUMS.txt
@@ -237,6 +237,7 @@ jobs:
           **SHA-256 Checksums:** [\`SHA256SUMS-GUI.txt\`](${BASE}/SHA256SUMS-GUI.txt) · [\`SHA256SUMS.txt\`](${BASE}/SHA256SUMS.txt)
 
           - **macOS:** Extract \`tc002-gui-darwin-*.zip\` and open **TC002 Setup.app** (if Gatekeeper blocks the unnotarized bundle, open **System Settings → Privacy & Security → Open Anyway**).
+            - **Apple Silicon (\`arm64\`):** After unzipping, run \`xattr -cr "/path/to/TC002 Setup.app"\` before opening.
           - **Linux:** Run \`chmod +x tc002-gui-linux-*\` (or \`tc002-tool-linux-*\`) before launching.
           - **Guide:** [TC002 Setup Desktop Guide](https://github.com/${REPO}/blob/${TAG}/docs/tc002-setup-desktop.md) · [Dual-Boot Setup Guide](https://github.com/${REPO}/blob/${TAG}/docs/tc002-brand-new-dualboot-guide.md)
           EOF
