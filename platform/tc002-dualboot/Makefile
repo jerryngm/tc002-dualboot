@@ -3,7 +3,19 @@ PYTHON ?= python3
 DOCKER ?= docker
 DOCKER_ARMV7_IMAGE ?= busybox:musl
 
-HOST_CC := $(ZIG) cc
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_S),Linux)
+  ifeq ($(UNAME_M),x86_64)
+    HOST_CC ?= $(ZIG) cc -target x86_64-linux-musl -static
+  else ifeq ($(UNAME_M),aarch64)
+    HOST_CC ?= $(ZIG) cc -target aarch64-linux-musl -static
+  else
+    HOST_CC ?= $(ZIG) cc
+  endif
+else
+  HOST_CC ?= $(ZIG) cc
+endif
 ARMV7_CC := $(ZIG) cc -target arm-linux-musleabihf
 
 CFLAGS_COMMON := -std=c11 -Wall -Wextra -Werror -Os
