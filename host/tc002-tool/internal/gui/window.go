@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -36,9 +37,17 @@ func browsers() []string {
 	}
 }
 
+// Window represents a launched browser window.
+// Done is closed when an owned browser process exits; it is nil when the
+// system default browser was opened via a launcher command.
+type Window struct {
+	Close func()
+	Done  <-chan struct{}
+}
+
 // OpenWindow starts an isolated app window, or opens the default browser.
 // Its cleanup waits for the owned process before removing its profile.
-func OpenWindow(url string) (func(), error) {
+func OpenWindow(url string) (*Window, error) {
 	for _, browser := range browsers() {
 		path, err := exec.LookPath(browser)
 		if err != nil {
@@ -55,19 +64,26 @@ func OpenWindow(url string) (func(), error) {
 		}
 		done := make(chan struct{})
 		go func() { cmd.Wait(); close(done) }()
-		return func() {
-			select {
-			case <-done:
-			default:
-				cmd.Process.Signal(os.Interrupt)
+		return &Window{
+			Done: done,
+			Close: func() {
 				select {
 				case <-done:
-				case <-time.After(2 * time.Second):
-					cmd.Process.Kill()
-					<-done
+				default:
+					if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+						cmd.Process.Kill()
+						<-done
+					} else {
+						select {
+						case <-done:
+						case <-time.After(2 * time.Second):
+							cmd.Process.Kill()
+							<-done
+						}
+					}
 				}
-			}
-			os.RemoveAll(dir)
+				os.RemoveAll(dir)
+			},
 		}, nil
 	}
 	var cmd *exec.Cmd
@@ -85,5 +101,5 @@ func OpenWindow(url string) (func(), error) {
 		return nil, fmt.Errorf("open browser: %w", err)
 	}
 	go cmd.Wait()
-	return cancel, nil
+	return &Window{Close: cancel}, nil
 }

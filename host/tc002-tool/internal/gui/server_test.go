@@ -340,3 +340,141 @@ func TestPanicInOperationBecomesError(t *testing.T) {
 		t.Fatalf("session unusable after a panic: %v", err)
 	}
 }
+
+func TestByeShutsDownAfterGraceAndReloadCancels(t *testing.T) {
+	s, do := authedServer(t)
+
+	// Unauthenticated or cross-origin /api/bye must be rejected.
+	r := httptest.NewRequest("POST", s.origin+"/api/bye", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatalf("unauthenticated /api/bye returned %d, want 403", w.Code)
+	}
+
+	// Authenticated /api/bye arms shutdown after closeGrace when no stream is open.
+	if w := do("POST", "/api/bye", ""); w.Code != 200 {
+		t.Fatalf("authenticated /api/bye returned %d: %s", w.Code, w.Body)
+	}
+	s.mu.Lock()
+	closedAt := s.closingAt
+	s.mu.Unlock()
+	if closedAt.IsZero() {
+		t.Fatal("closingAt not set after /api/bye")
+	}
+	if s.shouldStop(closedAt.Add(closeGrace-time.Millisecond), idleTimeout, closeGrace, false) {
+		t.Fatal("server stopped before closeGrace")
+	}
+	// An active SSE stream prevents premature shutdown (e.g. reload race).
+	s.mu.Lock()
+	s.streams = 1
+	s.mu.Unlock()
+	if s.shouldStop(closedAt.Add(closeGrace+time.Second), idleTimeout, closeGrace, false) {
+		t.Fatal("server stopped while an SSE stream was still open")
+	}
+	s.mu.Lock()
+	s.streams = 0
+	s.mu.Unlock()
+	if !s.shouldStop(closedAt.Add(closeGrace), idleTimeout, closeGrace, false) {
+		t.Fatal("server did not stop after closeGrace with no streams")
+	}
+
+	// Any subsequent authenticated request (like a page reload) cancels shutdown.
+	if w := do("POST", "/api/heartbeat", "{}"); w.Code != 200 {
+		t.Fatalf("heartbeat returned %d", w.Code)
+	}
+	if s.shouldStop(closedAt.Add(closeGrace+time.Second), idleTimeout, closeGrace, false) {
+		t.Fatal("subsequent authenticated request did not cancel /api/bye")
+	}
+
+	// Re-arm /api/bye and verify s.run stops promptly on the grace tick.
+	if w := do("POST", "/api/bye", ""); w.Code != 200 {
+		t.Fatalf("second /api/bye returned %d", w.Code)
+	}
+	s.mu.Lock()
+	closedAt = s.closingAt
+	s.mu.Unlock()
+	ticks := make(chan time.Time, 1)
+	ticks <- closedAt.Add(closeGrace)
+	done := make(chan error, 1)
+	go func() { done <- s.run(context.Background(), ticks) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not shut down after /api/bye grace period")
+	}
+}
+
+func TestWindowExitShutsDownPromptlyUnlessCritical(t *testing.T) {
+	// Non-critical: closing the owned browser process stops s.run immediately.
+	s, _ := authedServer(t)
+	winDone := make(chan struct{})
+	s.WatchWindow(winDone)
+	ticks := make(chan time.Time)
+	done := make(chan error, 1)
+	go func() { done <- s.run(context.Background(), ticks) }()
+	close(winDone)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not stop when owned browser exited")
+	}
+
+	// Critical: closing the owned browser process waits until the critical step ends.
+	s2, _ := authedServer(t)
+	s2.session.setCritical(true, "")
+	winDone2 := make(chan struct{})
+	s2.WatchWindow(winDone2)
+	ticks2 := make(chan time.Time)
+	done2 := make(chan error, 1)
+	go func() { done2 <- s2.run(context.Background(), ticks2) }()
+	close(winDone2)
+	// Sending a tick while critical proves the run loop is still alive.
+	select {
+	case ticks2 <- time.Now().Add(time.Second):
+	case <-done2:
+		t.Fatal("server stopped during a critical step when window exited")
+	}
+	s2.session.setCritical(false, "")
+	select {
+	case ticks2 <- time.Now().Add(2 * time.Second):
+	case <-done2:
+		t.Fatal("server exited unexpectedly before tick")
+	}
+	select {
+	case err := <-done2:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("server did not stop after critical step finished following window exit")
+	}
+}
+
+func TestByeWaitsForCriticalStep(t *testing.T) {
+	s, do := authedServer(t)
+	s.session.setCritical(true, "")
+	if w := do("POST", "/api/bye", ""); w.Code != 200 {
+		t.Fatalf("/api/bye returned %d", w.Code)
+	}
+	s.mu.Lock()
+	closedAt := s.closingAt
+	s.mu.Unlock()
+	if s.shouldStop(closedAt.Add(time.Minute), idleTimeout, closeGrace, false) {
+		t.Fatal("/api/bye stopped server during a critical step")
+	}
+	s.session.setCritical(false, "")
+	_, _, ended := s.session.criticalState()
+	if s.shouldStop(ended.Add(closeGrace-time.Millisecond), idleTimeout, closeGrace, false) {
+		t.Fatal("stopped before closeGrace after critical step ended")
+	}
+	if !s.shouldStop(ended.Add(closeGrace), idleTimeout, closeGrace, false) {
+		t.Fatal("did not stop after critical step ended following /api/bye")
+	}
+}

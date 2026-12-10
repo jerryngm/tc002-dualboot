@@ -33,6 +33,9 @@ type Server struct {
 	mu                                sync.Mutex
 	token, cookie, cookieName, origin string
 	seen                              time.Time
+	closingAt                         time.Time
+	streams                           int
+	windowClosed                      <-chan struct{}
 	version                           string
 }
 
@@ -73,6 +76,38 @@ const criticalIdleCap = 30 * time.Minute
 // heartbeat timer of a window minimised for five minutes only once a minute.
 const idleTimeout = 3 * time.Minute
 
+// closeGrace gives a page reload on loopback enough time to reconnect after
+// pagehide sends /api/bye, while shutting down promptly when the window closes.
+const closeGrace = time.Second
+
+// WatchWindow registers a channel that closes when an owned browser process
+// exits, so Run can shut down promptly once no critical step is active.
+func (s *Server) WatchWindow(done <-chan struct{}) {
+	s.mu.Lock()
+	s.windowClosed = done
+	s.mu.Unlock()
+}
+
+// shouldStop reports whether the server should shut down at now.
+// During a critical step it never stops early (only criticalIdleCap applies).
+func (s *Server) shouldStop(now time.Time, timeout, grace time.Duration, windowExited bool) bool {
+	active, _, ended := s.session.criticalState()
+	if active {
+		return s.idle(now, timeout)
+	}
+	if windowExited {
+		return true
+	}
+	s.mu.Lock()
+	closingAt := s.closingAt
+	streams := s.streams
+	s.mu.Unlock()
+	if streams == 0 && !closingAt.IsZero() && now.Sub(latest(closingAt, ended)) >= grace {
+		return true
+	}
+	return s.idle(now, timeout)
+}
+
 // idle reports whether the window has been silent for timeout. A browser
 // throttles timers in a hidden or minimised window, so silence during a
 // critical step only counts after criticalIdleCap, and the time before a
@@ -103,6 +138,10 @@ func (s *Server) Run(ctx context.Context) error {
 func (s *Server) run(ctx context.Context, ticks <-chan time.Time) error {
 	errs := make(chan error, 1)
 	go func() { errs <- s.http.Serve(s.listener) }()
+	s.mu.Lock()
+	windowClosed := s.windowClosed
+	s.mu.Unlock()
+	windowExited := false
 	var err error
 loop:
 	for {
@@ -111,8 +150,14 @@ loop:
 			break loop
 		case <-ctx.Done():
 			break loop
+		case <-windowClosed:
+			windowClosed = nil
+			windowExited = true
+			if active, _, _ := s.session.criticalState(); !active {
+				break loop
+			}
 		case now := <-ticks:
-			if s.idle(now, idleTimeout) {
+			if s.shouldStop(now, idleTimeout, closeGrace, windowExited) {
 				if active, _, _ := s.session.criticalState(); active {
 					log.Printf("tc002-gui: no heartbeat from the window for %v during a step that must not be interrupted; shutting down", criticalIdleCap)
 				}
@@ -165,7 +210,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", 403)
 		return
 	}
-	switch r.Method + " " + r.URL.Path {
+	route := r.Method + " " + r.URL.Path
+	if route == "POST /api/bye" {
+		s.mu.Lock()
+		s.closingAt = time.Now()
+		s.mu.Unlock()
+		headers.Set("Content-Type", "application/json")
+		io.WriteString(w, "{}")
+		return
+	}
+	s.mu.Lock()
+	s.closingAt = time.Time{}
+	s.mu.Unlock()
+	switch route {
 	case "POST /api/heartbeat":
 		s.mu.Lock()
 		s.seen = time.Now()
@@ -267,6 +324,14 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	f.Flush()
+	s.mu.Lock()
+	s.streams++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.streams--
+		s.mu.Unlock()
+	}()
 	initialReplay := true
 	last, _ := strconv.ParseUint(r.Header.Get("Last-Event-ID"), 10, 64)
 	for {

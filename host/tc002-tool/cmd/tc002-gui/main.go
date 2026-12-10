@@ -37,11 +37,14 @@ func run() error {
 	if *noBrowser {
 		fmt.Println(url)
 	} else {
-		closeWindow, err := gui.OpenWindow(url)
+		win, err := gui.OpenWindow(url)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%v\nOpen this local launch link: %s\n", err, url)
 		} else {
-			defer closeWindow()
+			defer win.Close()
+			if win.Done != nil {
+				s.WatchWindow(win.Done)
+			}
 		}
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

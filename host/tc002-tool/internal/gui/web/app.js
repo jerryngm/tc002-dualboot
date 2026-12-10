@@ -207,7 +207,7 @@ function renderAbout(section, about) {
     <dt>Built-in USB image</dt><dd data-field="usbImage"></dd>
     <dt>Backups</dt><dd class="mono" data-field="backupDir"></dd>
     <dt>Debug logs</dt><dd class="mono" data-field="debugLogDir"></dd>
-    <dt>Fonts</dt><dd><a class="link" href="/LICENSE-fonts.txt">Silkscreen</a>, <a class="link" href="/fonts/LICENSE-Plex.txt">IBM Plex Sans</a> and <a class="link" href="/fonts/LICENSE-PlexMono.txt">IBM Plex Mono</a>, SIL Open Font License</dd>
+    <dt>Fonts</dt><dd><a class="link" href="/LICENSE-fonts.txt" target="_blank" rel="noopener">Silkscreen</a>, <a class="link" href="/fonts/LICENSE-Plex.txt" target="_blank" rel="noopener">IBM Plex Sans</a> and <a class="link" href="/fonts/LICENSE-PlexMono.txt" target="_blank" rel="noopener">IBM Plex Mono</a>, SIL Open Font License</dd>
     <dt>Coming later</dt><dd>Connect by USB cable</dd></dl>
     <div class="actions"><label class="switch"><input type="checkbox" id="theme"> Light theme</label></div>`;
   for (const field of section.querySelectorAll('[data-field]')) field.textContent = about[field.dataset.field];
@@ -255,4 +255,9 @@ connected.then(() => {
 });
 const heartbeat = () => post('heartbeat',{}).catch(report);
 heartbeat();
-setInterval(heartbeat,5000);
+const heartbeatTimer = setInterval(heartbeat,5000);
+addEventListener('pagehide', () => {
+  clearInterval(heartbeatTimer);
+  source.close();
+  navigator.sendBeacon('/api/bye');
+});
