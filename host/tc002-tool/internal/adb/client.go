@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,24 @@ const AWTRIX5555Warning = "WARNING: Could not connect to ADB over Wi-Fi (:5555).
 	"Stock factory firmware exposes ADB on :5555, whereas AWTRIX NG disables :5555 at boot. " +
 	"If your clock is already running AWTRIX NG, either connect the clock to your computer via USB, " +
 	"or install/enable Dropbear SSH on the clock for easier Wi-Fi updates."
+
+// MacOSLocalNetworkWarning explains macOS 15+ Local Network privacy blocks on
+// unsigned/ad-hoc .app bundles, which surface as "no route to host" or
+// "operation not permitted" when dialing a LAN IP.
+const MacOSLocalNetworkWarning = "macOS Local Network hint: \"no route to host\" on macOS usually means " +
+	"macOS blocked local network access for this app (common after downloading a new unsigned release alongside an older copy). " +
+	"Open System Settings -> Privacy & Security -> Local Network, toggle TC002 Dual-boot Setup off and back on " +
+	"(and remove older copies of TC002 Dual-boot Setup.app), then quit and reopen the app."
+
+func connectWarning(goos string, err error) string {
+	if goos == "darwin" && err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "no route to host") || strings.Contains(msg, "operation not permitted") {
+			return MacOSLocalNetworkWarning + "\n" + AWTRIX5555Warning
+		}
+	}
+	return AWTRIX5555Warning
+}
 
 // ConnectError wraps a TCP dial failure with actionable TC002/AWTRIX NG guidance.
 type ConnectError struct {
@@ -108,7 +127,7 @@ func ConnectWithOptions(ctx context.Context, addr string, opts Options) (*Client
 		return nil, &ConnectError{
 			Addr:    target,
 			Err:     err,
-			Warning: AWTRIX5555Warning,
+			Warning: connectWarning(runtime.GOOS, err),
 		}
 	}
 

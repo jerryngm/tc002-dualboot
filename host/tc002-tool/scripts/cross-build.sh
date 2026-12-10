@@ -33,7 +33,7 @@ for target do
 	os=${target%/*}
 	arch=${target#*/}
 	cli="$build_dir/tc002-tool-$os-$arch"
-	gui="$build_dir/tc002-gui-$os-$arch"
+	gui="$build_dir/tc002-dualboot-setup-$os-$arch"
 	case "$os" in
 		windows)
 			build tc002-tool "$cli.exe" ""
@@ -41,15 +41,25 @@ for target do
 			;;
 		darwin)
 			build tc002-tool "$cli" ""
-			app="$build_dir/TC002 Setup.app/Contents"
-			mkdir -p "$app/MacOS"
+			bundle="$build_dir/TC002 Dual-boot Setup.app"
+			app="$bundle/Contents"
+			mkdir -p "$app/MacOS" "$app/Resources"
 			plist_ver=$(printf '%s' "${tool_version#v}" | tr -cd 'A-Za-z0-9._-')
 			[ -n "$plist_ver" ] || plist_ver="dev"
 			sed "s|__VERSION__|$plist_ver|g" scripts/tc002-setup-info.plist > "$app/Info.plist"
-			build tc002-gui "$app/MacOS/tc002-gui" "$gui_flags"
-			chmod 0755 "$app/MacOS/tc002-gui"
-			(cd "$build_dir" && python3 -m zipfile -c "tc002-gui-$os-$arch.zip" "TC002 Setup.app")
-			rm -r "$build_dir/TC002 Setup.app"
+			if [ -f scripts/AppIcon.icns ]; then
+				cp scripts/AppIcon.icns "$app/Resources/AppIcon.icns"
+			fi
+			build tc002-gui "$app/MacOS/tc002-dualboot-setup" "$gui_flags"
+			chmod 0755 "$app/MacOS/tc002-dualboot-setup"
+			if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1; then
+				codesign --force --sign - "$app/MacOS/tc002-dualboot-setup"
+				codesign --force --sign - "$bundle"
+				ditto -c -k --keepParent "$bundle" "$build_dir/tc002-dualboot-setup-$os-$arch.zip"
+			else
+				(cd "$build_dir" && python3 -m zipfile -c "tc002-dualboot-setup-$os-$arch.zip" "TC002 Dual-boot Setup.app")
+			fi
+			rm -r "$bundle"
 			;;
 		linux)
 			build tc002-tool "$cli" ""
@@ -73,6 +83,6 @@ checksum() {
 (
 	cd "$build_dir"
 	checksum tc002-tool-* > SHA256SUMS.txt
-	checksum tc002-gui-* > SHA256SUMS-GUI.txt
+	checksum tc002-dualboot-setup-* > SHA256SUMS-GUI.txt
 )
 mv "$build_dir"/* "$output_dir"

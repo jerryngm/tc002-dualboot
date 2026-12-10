@@ -1,6 +1,6 @@
-# TC002 Setup desktop app
+# TC002 Dual-boot Setup desktop app
 
-TC002 Setup is a desktop app for the whole TC002 setup. It connects to a stock clock over Wi-Fi ADB to check, back up and install dual-boot. It prepares the USB drive, stages apps and settings on `TC002BOOT`, and covers maintenance, recovery and the experimental internal res install. It uses the same engine as the CLI. [Dual-boot guide](tc002-brand-new-dualboot-guide.md) · [CLI reference](../host/tc002-tool/README.md)
+TC002 Dual-boot Setup is a desktop app for the whole TC002 setup. It connects to a stock clock over Wi-Fi ADB to check, back up and install dual-boot. It prepares the USB drive, stages apps and settings on `TC002BOOT`, and covers maintenance, recovery and the experimental internal res install. It uses the same engine as the CLI. [Dual-boot guide](tc002-brand-new-dualboot-guide.md) · [CLI reference](../host/tc002-tool/README.md)
 
 ## Choose a workflow
 
@@ -22,9 +22,9 @@ Every step that writes to the clock or erases a drive first opens a warning. You
 
 Download the latest package for your OS and processor from **[GitHub Releases](https://github.com/jerryngm/tc002-dualboot/releases)** (or from the `tc002-gui-dist` artifact of a CI run). Intel and AMD computers use `amd64`. Apple silicon and other ARM64 computers use `arm64`. Check your download against `SHA256SUMS-GUI.txt`. [Release workflow](../.github/workflows/release.yml) · [CI workflow](../.github/workflows/tc002-dualboot-ci.yml)
 
-- **Windows** — Open the matching `tc002-gui-windows-*.exe`. The desktop executable opens without a console.
-- **macOS** — Extract the matching `tc002-gui-darwin-*.zip` and open **TC002 Setup.app**. The bundle is unnotarized. If macOS blocks a package you have verified, try opening it once, then go to **System Settings → Privacy & Security → Open Anyway**. [Apple's instructions](https://support.apple.com/en-au/102445)
-- **Linux** — Run `chmod +x tc002-gui-linux-amd64` and then `./tc002-gui-linux-amd64` (substituting `arm64` on an ARM64 computer).
+- **Windows** — Open the matching `tc002-dualboot-setup-windows-*.exe`. The desktop executable opens without a console.
+- **macOS** — Extract the matching `tc002-dualboot-setup-darwin-*.zip` and open **TC002 Dual-boot Setup.app**. The bundle is ad-hoc signed (unnotarized). If macOS blocks a package you have verified, try opening it once, then go to **System Settings → Privacy & Security → Open Anyway**. [Apple's instructions](https://support.apple.com/en-au/102445) If connecting to the clock fails with `no route to host` after updating to a new release, click **Open Local Network settings** (or open **System Settings → Privacy & Security → Local Network**), toggle **TC002 Dual-boot Setup** off and back on (and remove older copies of `TC002 Dual-boot Setup.app`), then quit and reopen the app.
+- **Linux** — Run `chmod +x tc002-dualboot-setup-linux-amd64` and then `./tc002-dualboot-setup-linux-amd64` (substituting `arm64` on an ARM64 computer).
 
 The app opens in an isolated Chrome, Edge, or Chromium window when it finds one, with the default browser as a fallback. Clock operations need the clock on the same network. Downloading USB packages needs internet access.
 

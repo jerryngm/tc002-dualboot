@@ -47,6 +47,8 @@ func init() {
 	Register("device.ramlog", deviceRamlog)
 	Register("device.saveText", saveText)
 	Register("device.openFolder", openBackupFolder)
+	Register("device.openLocalNetwork", openLocalNetworkSettings)
+	Register("device.openAppManagement", openAppManagementSettings)
 }
 
 // mtd0Size is the TC002 BOOT0 partition size (platform/tc002-dualboot/env.h
@@ -67,6 +69,33 @@ func openCommand(goos, path string) (string, []string) {
 		return "explorer", []string{path}
 	}
 	return "xdg-open", []string{path}
+}
+
+// openMacPrivacyPane opens a macOS System Settings Privacy & Security pane.
+var openMacPrivacyPane = func(pane string) error {
+	if runtime.GOOS != "darwin" {
+		return errors.New("Privacy & Security settings are only available on macOS")
+	}
+	cmd := exec.Command("open", "x-apple.systempreferences:com.apple.PrivacySecurity.extension?"+pane)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait()
+	return nil
+}
+
+func openLocalNetworkSettings(_ context.Context, _ *Session, _ json.RawMessage) (any, error) {
+	if err := openMacPrivacyPane("Privacy_LocalNetwork"); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"opened": true}, nil
+}
+
+func openAppManagementSettings(_ context.Context, _ *Session, _ json.RawMessage) (any, error) {
+	if err := openMacPrivacyPane("Privacy_AppBundles"); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"opened": true}, nil
 }
 
 // openPath shows a folder in the system file manager.

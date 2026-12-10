@@ -116,6 +116,36 @@ export function heading(eyebrow, title, lede) {
   return header;
 }
 
+// macLocalNetworkNotice renders a macOS-only permission requirement card with
+// direct buttons to System Settings -> Privacy & Security panes.
+export function macLocalNetworkNotice(ui) {
+  if (ui?.os !== 'darwin') return null;
+  const note = element('p', '', 'muted');
+  note.setAttribute('aria-live', 'polite');
+  const actions = element('div', null, 'actions');
+  actions.append(
+    button('Open Local Network settings', async () => {
+      try {
+        await ui.run('device.openLocalNetwork', {});
+        note.textContent = 'Opened System Settings → Privacy & Security → Local Network. Enable TC002 Dual-boot Setup (or toggle it off and back on after an update).';
+      } catch (e) {
+        note.textContent = e.message;
+      }
+    }),
+    button('Open App Management settings', async () => {
+      try {
+        await ui.run('device.openAppManagement', {});
+        note.textContent = 'Opened System Settings → Privacy & Security → App Management. Enable TC002 Dual-boot Setup if macOS blocked it.';
+      } catch (e) {
+        note.textContent = e.message;
+      }
+    })
+  );
+  return callout('info', 'MACOS PERMISSIONS REQUIRED',
+    'macOS requires Local Network permission so this app can connect to your clock’s local Wi-Fi IP address (port 5555), and may also require App Management permission. Enable TC002 Dual-boot Setup in System Settings below (after updating to a new release, toggle it off and back on and delete older copies of the app).',
+    actions, note);
+}
+
 // statusReadout shows a StatusResult in plain words.
 export function statusReadout(st) {
   const card = element('div', null, 'card');
@@ -195,7 +225,27 @@ export function connectForm(ui, onConnected) {
     } catch (error) {
       forgetClock();
       setLED({icon:'warn', iconColor:'red', text:'NO LINK', color:'red', progress:null});
-      output.replaceChildren(errorBlock(error, 'COULD NOT CONNECT'));
+      const errNodes = [errorBlock(error, 'COULD NOT CONNECT')];
+      if (/Local Network/i.test(error?.message || '')) {
+        const permActions = element('div', null, 'actions');
+        const openNote = element('p', '', 'muted');
+        openNote.setAttribute('aria-live', 'polite');
+        permActions.append(
+          button('Open Local Network settings', async () => {
+            try {
+              await ui.run('device.openLocalNetwork', {});
+              openNote.textContent = 'Opened System Settings → Privacy & Security → Local Network. Toggle TC002 Dual-boot Setup off and back on, then quit and reopen the app (or try again).';
+            } catch (e) {
+              openNote.textContent = e.message;
+            }
+          }, 'primary'),
+          button('Try again', () => form.requestSubmit())
+        );
+        errNodes.push(callout('info', 'MACOS LOCAL NETWORK PERMISSION',
+          'macOS does not let apps re-show the Local Network popup automatically after an update. Open Local Network settings below, toggle TC002 Dual-boot Setup off and back on, and remove older copies of the app.',
+          permActions, openNote));
+      }
+      output.replaceChildren(...errNodes);
     } finally {
       check.disabled = input.disabled = false;
     }
@@ -232,6 +282,8 @@ export function renderConnect(root, _route, ui) {
     next.append(link);
     nodes.push(section('WHAT HAPPENS NEXT', element('p', st.state === 'installed' ? 'Back up the clock, update the boot helper or change extra RAM in Maintenance.' : 'Install dual-boot: the app previews the change, backs up the clock and then writes its boot settings.', 'prose'), next));
   } else {
+    const macNote = macLocalNetworkNotice(ui);
+    if (macNote) nodes.push(macNote);
     nodes.push(connectForm(ui, draw));
   }
   nodes.push(callout('warning', 'ALREADY RUNNING AWTRIX NG?', 'AWTRIX NG closes port 5555 when it starts, so this app cannot reach it over Wi-Fi. Start the clock in stock mode first.'), usbCableCard());

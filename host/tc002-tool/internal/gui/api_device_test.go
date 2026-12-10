@@ -560,3 +560,28 @@ func TestOpenCommandRevealsOnMacOS(t *testing.T) {
 		t.Fatalf("linux: %s %v", name, args)
 	}
 }
+
+func TestOpenMacPrivacySettings(t *testing.T) {
+	prev := openMacPrivacyPane
+	t.Cleanup(func() { openMacPrivacyPane = prev })
+
+	var got []string
+	openMacPrivacyPane = func(pane string) error { got = append(got, pane); return nil }
+	if _, err := openLocalNetworkSettings(context.Background(), nil, nil); err != nil {
+		t.Fatalf("openLocalNetworkSettings: %v", err)
+	}
+	if _, err := openAppManagementSettings(context.Background(), nil, nil); err != nil {
+		t.Fatalf("openAppManagementSettings: %v", err)
+	}
+	if strings.Join(got, ",") != "Privacy_LocalNetwork,Privacy_AppBundles" {
+		t.Fatalf("opened panes = %v", got)
+	}
+
+	openMacPrivacyPane = func(string) error { return errors.New("unsupported") }
+	if _, err := openLocalNetworkSettings(context.Background(), nil, nil); err == nil {
+		t.Fatal("expected error from openLocalNetworkSettings")
+	}
+	if _, err := openAppManagementSettings(context.Background(), nil, nil); err == nil {
+		t.Fatal("expected error from openAppManagementSettings")
+	}
+}

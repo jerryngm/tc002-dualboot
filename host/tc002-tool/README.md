@@ -2,7 +2,7 @@
 
 Single-binary, cross-platform Go host tool for the Ulanzi TC002 dual-boot platform (Windows, macOS, Linux) with a built-in ADB client. Offline password setup checks the local volume using OS storage utilities on Linux and macOS.
 
-The `tc002-gui` (**TC002 Setup**) desktop app shares the CLI's installer engine, USB setup orchestration, and verification code. Use it to check and install dual-boot, stage USB apps, set the switcher password, manage backups or internal `res` images, and add software to the clock (**Software on the clock**). [TC002 Setup desktop app](../../docs/tc002-setup-desktop.md)
+The `tc002-dualboot-setup` (**TC002 Dual-boot Setup**) desktop app (`cmd/tc002-gui`) shares the CLI's installer engine, USB setup orchestration, and verification code. Use it to check and install dual-boot, stage USB apps, set the switcher password, manage backups or internal `res` images, and add software to the clock (**Software on the clock**). [TC002 Dual-boot Setup desktop app](../../docs/tc002-setup-desktop.md)
 
 ## Architecture
 

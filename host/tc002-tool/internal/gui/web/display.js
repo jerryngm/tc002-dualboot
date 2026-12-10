@@ -20,7 +20,29 @@ const ICONS = {
   flask:['..####..','...##...','...##...','..#..#..','.#....#.','#.####.#','#.####.#','.######.'],
   info:['...##...','........','..###...','...##...','...##...','...##...','..####..','........']
 };
-/* Panel is 52 × 16 like the TC002: a 16×16 icon (8×8 art at 2×) on the left,
+const ICONS16 = {
+  // Matches the TC002 Dual-boot Setup app icon: amber USB body + cyan plug with two pin dots.
+  dualboot: [
+    '................',
+    '................',
+    '................',
+    '................',
+    '..aaaaaaaa......',
+    '.aaaaaaaaaccccc.',
+    '.aaaaaaaaac...c.',
+    '.aaaaaaaaac.c.c.',
+    '.aaaaaaaaac...c.',
+    '.aaaaaaaaac.c.c.',
+    '.aaaaaaaaac...c.',
+    '.aaaaaaaaaccccc.',
+    '..aaaaaaaa......',
+    '................',
+    '................',
+    '................'
+  ]
+};
+const PIXEL_COLORS = { a: 'amber', c: 'cyan', g: 'green', r: 'red' };
+/* Panel is 52 × 16 like the TC002: a 16×16 icon (8×8 art at 2×, or native 16×16) on the left,
    two 5-px text lines in the 34 columns to its right, a progress bar on the bottom row. */
 const W = 52, H = 16, X0 = 18, AREA = W - X0, LINE_Y = [2, 9];
 const cv = document.getElementById('led');
@@ -32,7 +54,7 @@ const C = {
   cyan: css.getPropertyValue('--led-cyan').trim()
 };
 const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-const led = { icon: 'clock', iconColor: 'amber', text: 'TC002', sub: '', color: 'amber', progress: null, lines: [], hold: 10 };
+const led = { icon: 'dualboot', iconColor: 'amber', text: 'TC002', sub: 'DUAL-BOOT SETUP', color: 'amber', progress: null, lines: [], hold: 10 };
 
 function textCols(str) {
   const cols = [];
@@ -56,9 +78,17 @@ function drawLED() {
   const cell = cv.width / W, gap = Math.max(1, Math.round(cell * 0.14));
   cx.fillStyle = '#07090c'; cx.fillRect(0, 0, cv.width, cv.height);
   const lit = new Map();
-  const ic = ICONS[led.icon];
-  if (ic) for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) if (ic[y][x] === '#')
-    for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) lit.set((x * 2 + dx) + ',' + (y * 2 + dy), C[led.iconColor]);
+  const ic16 = ICONS16[led.icon];
+  if (ic16) {
+    for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+      const key = PIXEL_COLORS[ic16[y][x]];
+      if (key) lit.set(x + ',' + y, C[key]);
+    }
+  } else {
+    const ic = ICONS[led.icon];
+    if (ic) for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) if (ic[y][x] === '#')
+      for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) lit.set((x * 2 + dx) + ',' + (y * 2 + dy), C[led.iconColor]);
+  }
   led.lines.forEach((ln, li) => {
     const cols = ln.cols, scroll = cols.length > AREA, span = cols.length + 8;
     const start = scroll ? 0 : Math.floor((AREA - cols.length) / 2);

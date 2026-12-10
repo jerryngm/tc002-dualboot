@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -294,7 +295,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			usbStatus = "Bundled in app (experimental built-in drive writer)"
 		}
 		headers.Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"version": s.version, "usbImage": usbStatus, "backupDir": dir, "debugLogDir": filepath.Join(home, ".tc002", "logs")})
+		json.NewEncoder(w).Encode(map[string]string{"version": s.version, "os": runtime.GOOS, "usbImage": usbStatus, "backupDir": dir, "debugLogDir": filepath.Join(home, ".tc002", "logs")})
 		return
 	default:
 		if r.Method != "GET" {

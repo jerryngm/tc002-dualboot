@@ -1,6 +1,6 @@
 import {setLED} from '../display.js';
 import {button, element, errorBlock, toast} from '../prompts.js';
-import {callout, checklist, clock, connectForm, eligibility, forgetClock, heading, moveClock, newAddressField, recheck, section, setClock, statusReadout} from './connect.js';
+import {callout, checklist, clock, connectForm, eligibility, forgetClock, heading, macLocalNetworkNotice, moveClock, newAddressField, recheck, section, setClock, statusReadout} from './connect.js';
 import {ram, switcher} from './journeys.js';
 
 const STEPS = ['Check', 'Preview', 'Back up', 'Install', 'Restart', 'Verify'];
@@ -63,7 +63,13 @@ function beforeYouStart() {
 
 function check(ui) {
   const st = clock.status;
-  if (!st) return [beforeYouStart(), element('p', 'First, connect to the clock so the app can check its state.', 'prose'), connectForm(ui, draw)];
+  if (!st) {
+    const parts = [beforeYouStart()];
+    const macNote = macLocalNetworkNotice(ui);
+    if (macNote) parts.push(macNote);
+    parts.push(element('p', 'First, connect to the clock so the app can check its state.', 'prose'), connectForm(ui, draw));
+    return parts;
+  }
   const verdict = eligibility(st);
   const actions = element('div', null, 'actions');
   if (verdict.ok) {

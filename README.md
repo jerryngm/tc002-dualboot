@@ -69,10 +69,10 @@ The stock Ulanzi TC002 only leaves **8 MB of writable internal flash** and **~33
 
 ## Desktop Setup App
 
-**TC002 Setup** (`tc002-gui`) runs on **Windows, macOS, and Linux** and uses the same installer engine as the CLI.
+**TC002 Dual-boot Setup** (`tc002-dualboot-setup`) runs on **Windows, macOS, and Linux** and uses the same installer engine as the CLI.
 
 <p align="center">
-  <img src="docs/assets/tc002-setup-desktop.png" alt="TC002 Setup desktop app" width="96%">
+  <img src="docs/assets/tc002-setup-desktop.png" alt="TC002 Dual-boot Setup desktop app" width="96%">
 </p>
 
 - **First-time setup (`1 → 2 → 3`):** Connects to the clock over Wi-Fi, takes a verified backup, installs dual-boot, helps prepare the USB drive, and stages **AWTRIX NG**, **Atomicstack**, or **both**.
@@ -93,7 +93,7 @@ The stock Ulanzi TC002 only leaves **8 MB of writable internal flash** and **~33
 
 ### Option A — Desktop App
 
-1. Download and open **TC002 Setup** for Windows, macOS, or Linux from **[GitHub Releases](https://github.com/jerryngm/tc002-dualboot/releases)** ([launch notes](docs/tc002-setup-desktop.md)).
+1. Download and open **TC002 Dual-boot Setup** for Windows, macOS, or Linux from **[GitHub Releases](https://github.com/jerryngm/tc002-dualboot/releases)** ([launch notes](docs/tc002-setup-desktop.md)).
 2. Open **Install dual-boot**, enter your clock's IP address, and confirm (an automatic backup is saved first).
 3. Write `tc002-usb-boot.img.xz` to your USB drive with Raspberry Pi Imager (*Use custom*), Balena Etcher, or Rufus, then open **Choose USB apps** to stage **AWTRIX NG** and/or **Atomicstack**.
 4. Eject the USB drive, plug it into the docked TC002's side USB-C port, and power on. First boot formats the data partition and unpacks your apps automatically.
@@ -145,7 +145,7 @@ See the [CLI Reference](host/tc002-tool/README.md) and [CI workflow](.github/wor
 
 ## Documentation
 
-- **[TC002 Setup Desktop Guide](docs/tc002-setup-desktop.md)** — Downloads, OS launch instructions, maintenance, recovery, and experimental internal `res` builds.
+- **[TC002 Dual-boot Setup Desktop Guide](docs/tc002-setup-desktop.md)** — Downloads, OS launch instructions, maintenance, recovery, and experimental internal `res` builds.
 - **[Dual-Boot Setup Guide](docs/tc002-brand-new-dualboot-guide.md)** — Full walkthrough, AWTRIX web updates, microphone MCU consent, persistent rootfs, and recovery.
 - **[`tc002-tool` CLI Reference](host/tc002-tool/README.md)** — Subcommands, flags, per-OS backup paths, and build targets.
 - **[Platform Design](docs/tc002-dualboot-platform-design.md)** & **[USB Provisioning Contract](docs/tc002-usb-provision-contract.md)** — Boot architecture, safety checks, and host-to-device staging schema.

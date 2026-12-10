@@ -25,7 +25,7 @@ const navigation = [
   ['App', [['how', '?', 'How it works'], ['about', 'i', 'About & help']]]
 ];
 const screens = {
-  home: ['clock','amber','TC002','SETUP','Ready','Choose what you want to do. Nothing is changed until you confirm a step.'],
+  home: ['dualboot','amber','TC002','DUAL-BOOT SETUP','Ready','Choose what you want to do. Nothing is changed until you confirm a step.'],
   install: ['chip','amber','CHECK','STEP 1/6','Install · step 1 of 6','Check the clock before changing anything.'],
   writer: ['usb','amber','USB','DRIVE','Prepare USB drive','Start with an empty drive and a copy of the TC002 boot image.'],
   setup: ['usb','cyan','USB APPS','SETUP','Choose USB apps','Select a mounted TC002BOOT drive to begin.'],
@@ -38,7 +38,7 @@ const screens = {
 };
 const aliases = {drive:'writer',maintain:'maintenance',internal:'res',software:'clock-software'};
 // Read-only lookups leave the panel showing the screen's own caption.
-const lookups = new Set(['setup.volumes','drive.list','drive.image','device.backups','res.inspect','device.status','device.plan','device.toolboxStatus']);
+const lookups = new Set(['setup.volumes','drive.list','drive.image','device.backups','res.inspect','device.status','device.plan','device.toolboxStatus','device.openLocalNetwork','device.openAppManagement']);
 const rail = document.getElementById('rail');
 for (const [group, entries] of navigation) {
   const section = element('section');
@@ -126,6 +126,7 @@ function navigate(route) { location.hash = route; }
 // suggestAddr offers the running operation an address where a restarted
 // clock may be; the server validates it and the engine checks the clock.
 const ui = {run,navigate,confirm:confirmAction,cancel:cancelOperation,lockCancel,guard,
+  os: '',
   suggestAddr: addr => post('candidate', {addr}),
   setStatus: text => { status.textContent = text; }};
 source.onmessage = ({data:raw}) => {
@@ -200,7 +201,7 @@ function handleEvent({type,data,operationId,detail,code}) {
     }
   }
 }
-source.onerror = () => { status.textContent = 'Reconnecting to TC002 Setup…'; };
+source.onerror = () => { status.textContent = 'Reconnecting to TC002 Dual-boot Setup…'; };
 function renderAbout(section, about) {
   section.innerHTML = `<header><p class="eyebrow">App</p><h1>About &amp; help</h1></header>
     <dl class="kv"><dt>App version</dt><dd data-field="version"></dd>
@@ -249,7 +250,16 @@ async function route() {
     } else await renderers[target](section,target,ui);
   } catch (error) { report(error); }
 }
-connected.then(() => {
+connected.then(async () => {
+  try {
+    const r = await fetch('/api/about');
+    if (r.ok) {
+      const about = await r.json();
+      ui.os = about.os || '';
+      const el = document.getElementById('app-ver');
+      if (el && about.version) el.textContent = about.version;
+    }
+  } catch {}
   addEventListener('hashchange',route);
   route();
 });

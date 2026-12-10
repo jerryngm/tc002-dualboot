@@ -627,6 +627,27 @@ func TestConnectFailureEmitsAWTRIX5555Warning(t *testing.T) {
 	}
 }
 
+func TestConnectWarningDarwinLocalNetwork(t *testing.T) {
+	noRoute := errors.New("dial tcp 192.168.1.146:5555: connect: no route to host")
+	permErr := errors.New("dial tcp 192.168.1.146:5555: connect: operation not permitted")
+	refused := errors.New("dial tcp 192.168.1.146:5555: connect: connection refused")
+
+	for _, err := range []error{noRoute, permErr} {
+		got := connectWarning("darwin", err)
+		if !strings.Contains(got, "Local Network") || !strings.Contains(got, AWTRIX5555Warning) {
+			t.Fatalf("darwin %v warning missing Local Network or AWTRIX guidance: %s", err, got)
+		}
+	}
+	if got := connectWarning("darwin", refused); got != AWTRIX5555Warning {
+		t.Fatalf("darwin refused should only emit AWTRIX5555Warning, got: %s", got)
+	}
+	for _, goos := range []string{"linux", "windows"} {
+		if got := connectWarning(goos, noRoute); got != AWTRIX5555Warning {
+			t.Fatalf("%s noRoute should only emit AWTRIX5555Warning, got: %s", goos, got)
+		}
+	}
+}
+
 func TestProtocolNegotiateMaxData(t *testing.T) {
 	if got := negotiateMaxData(256*1024, 4096); got != 4096 {
 		t.Fatalf("got %d, want 4096", got)

@@ -147,11 +147,11 @@ jobs:
             host/tc002-tool/dist/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Upload cross-compiled TC002 Setup packages
+      - name: Upload cross-compiled TC002 Dual-boot Setup packages
         uses: actions/upload-artifact@v4
         with:
           name: tc002-gui-dist
           path: |
-            host/tc002-tool/dist/tc002-gui-*
+            host/tc002-tool/dist/tc002-dualboot-setup-*
             host/tc002-tool/dist/SHA256SUMS-GUI.txt
           if-no-files-found: error
