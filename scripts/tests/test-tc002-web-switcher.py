@@ -37,6 +37,7 @@ class SwitchForm(HTMLParser):
         self.rootfs_forms = []
         self.restart_forms = []
         self.form = None
+        self.last_button = None
         self.feed(html)
 
     @property
@@ -80,14 +81,26 @@ class SwitchForm(HTMLParser):
             elif tag == "input":
                 form["fields"].append(attributes.get("name"))
             elif tag == "button" and attributes.get("name"):
-                form["buttons"].append((attributes["name"], attributes.get("value")))
-                form["titles"][attributes.get("value")] = attributes.get("title")
+                value = attributes.get("value")
+                form["buttons"].append((attributes["name"], value))
+                form["titles"][value] = attributes.get("title")
+                self.last_button = ("named", value)
             elif tag == "button":
                 form["submit_titles"].append(attributes.get("title"))
+                self.last_button = ("submit", len(form["submit_titles"]) - 1)
+            elif tag == "span" and attributes.get("class") == "h" and self.last_button:
+                label = attributes.get("aria-label")
+                kind, key = self.last_button
+                if kind == "named" and not form["titles"][key]:
+                    form["titles"][key] = label
+                elif kind == "submit" and not form["submit_titles"][key]:
+                    form["submit_titles"][key] = label
+                self.last_button = None
 
     def handle_endtag(self, tag):
         if tag == "form":
             self.action = None
+            self.last_button = None
 
 
 def request(port, method, path, form=None, **headers):
@@ -557,7 +570,8 @@ class SwitcherTests(unittest.TestCase):
         (self.media / "mcu.status").write_text("read=ok\n")
         with self.server() as port:
             _, _, html = self.signed_in_page(port)
-            for text in ("stock-result-line", "attempts=1", "read=ok"):
+            for text in ("stock-result-line", "<dt>Unconfirmed attempts</dt><dd>1</dd>",
+                         "<dt>Chip read</dt><dd>ok</dd>"):
                 self.assertIn(text, html)
 
     def test_usb_empty_state_reports_no_record(self):
@@ -565,10 +579,10 @@ class SwitcherTests(unittest.TestCase):
         self.use_usb()
         with self.server() as port:
             _, token, html = self.signed_in_page(port)
-            self.assertIn("Clean", html)
-            self.assertNotIn("Persistent", html)
+            self.assertIn("<dd>Clean (root changes reset every boot)</dd>", html)
+            self.assertNotIn("<dd>Persistent", html)
             self.assertIn("No record", html)
-            self.assertEqual(html.count("No record."), 3, html)
+            self.assertEqual(html.count("No record."), 5, html)
             self.assertNotIn("Held:", html)
             self.assertNotIn("restored project files", html)
             self.assertNotIn("available when booted from USB", html)
@@ -597,10 +611,10 @@ class SwitcherTests(unittest.TestCase):
             page = lambda: request(port, "GET", "/", Cookie=cookie)[2]
             # No mode file: clean, offer persistent.
             html = page()
-            self.assertIn("Clean", html)
+            self.assertIn("<dd>Clean (root changes reset every boot)</dd>", html)
             self.assertIn("boot 7 ok", html)
             self.assertIn("<dd>None</dd>", html)
-            self.assertIn("attempts=0", html)
+            self.assertIn("<dt>Unconfirmed attempts</dt><dd>0</dd>", html)
             form = SwitchForm(html)
             self.assertEqual(len(form.rootfs_forms), 2)
             self.assertTrue(all(t == token for t in form.rootfs_tokens))
@@ -615,13 +629,14 @@ class SwitcherTests(unittest.TestCase):
             # Any value other than exactly "persistent\n" is clean.
             for content in ("persistent", "Persistent\n", "persistent\r\n", "clean\n", ""):
                 self.write_rootfs("mode", content)
-                self.assertIn("Clean", page(), content)
-                self.assertNotIn("Persistent", page(), content)
+                html = page()
+                self.assertIn("<dd>Clean (root changes reset every boot)</dd>", html, content)
+                self.assertNotIn("<dd>Persistent", html, content)
             # Persistent: offer clean; resume only when held.
             self.write_rootfs("mode", "persistent\n")
             html = page()
-            self.assertIn("Persistent", html)
-            self.assertNotIn("Clean (", html)
+            self.assertIn("<dd>Persistent (root changes kept)</dd>", html)
+            self.assertNotIn("<dd>Clean (", html)
             form = SwitchForm(html)
             self.assertEqual(form.rootfs_buttons, [("action", "clean"), ("action", "safe")])
             self.assertTrue(form.rootfs_titles["clean"])
@@ -689,7 +704,7 @@ class SwitcherTests(unittest.TestCase):
             cookie, _ = self.login(port, OLD_PASSWORD)
             html = request(port, "GET", "/", Cookie=cookie)[2]
             self.assertIn("(set 4)", html)
-            self.assertEqual(html.count("No record."), 4, html)
+            self.assertEqual(html.count("No record."), 6, html)
 
     def test_result_tail_is_cut_at_a_line_boundary(self):
         self.configure_password(OLD_PASSWORD)
@@ -705,7 +720,7 @@ class SwitcherTests(unittest.TestCase):
             lines = [f"result-{i:05d}\n" for i in range(1000)]
             result.write_text("".join(lines))
             html = request(port, "GET", "/", Cookie=cookie)[2]
-            body = html.split("Recent results</h3><pre>", 1)[1].split("</pre>")[0]
+            body = html.split("Recent results", 1)[1].split("</h3><pre>", 1)[1].split("</pre>")[0]
             self.assertTrue(body.startswith("(earlier lines omitted)\n"))
             shown = body.split("\n", 1)[1].splitlines(keepends=True)
             self.assertEqual(shown, lines[-len(shown):])
@@ -735,9 +750,14 @@ class SwitcherTests(unittest.TestCase):
         with self.server() as port:
             cookie, _ = self.login(port, OLD_PASSWORD)
             html = request(port, "GET", "/", Cookie=cookie)[2]
-            mcu = html.split("Microphone MCU</h3><pre>", 1)[1].split("</pre>")[0]
+            mcu = html.split("Microphone MCU", 1)[1].split("</h3><dl>", 1)[1].split("</dl>")[0]
             self.assertEqual(
-                mcu, "read=ok\nversion=1.2.3\ninstalled=1.2.2\nfirmware=fw-abc\nconsent=granted\n")
+                mcu,
+                "<dt>Chip read</dt><dd>ok</dd>"
+                "<dt>Chip firmware</dt><dd>1.2.3</dd>"
+                "<dt>AWTRIX MCU build</dt><dd>1.2.2</dd>"
+                "<dt>Update status</dt><dd>fw-abc</dd>"
+                "<dt>Update consent</dt><dd>granted</dd>")
             for text in ("SECRET", "uid=", "serial=", "voltage", "NOT-ALLOWED", "indented"):
                 self.assertNotIn(text, html)
             (self.media / "mcu.status").write_text("uid=only-private\n")
@@ -753,9 +773,9 @@ class SwitcherTests(unittest.TestCase):
         self.write_rootfs("shadowed/1/list", nasty)
         (self.media / "provision").mkdir()
         (self.media / "provision" / "result.txt").write_bytes(nasty)
-        (self.media / "state.txt").write_bytes(nasty)
+        (self.media / "state.txt").write_bytes(b"last=" + nasty)
         (self.media / "mcu.status").write_bytes(b"read=" + nasty + b"consent=" + nasty)
-        escaped = "&lt;script&gt;alert(1)&lt;/script&gt;&quot;&amp;&#39;??[31m caf??\n"
+        escaped = "&lt;script&gt;alert(1)&lt;/script&gt;&quot;&amp;&#39;??[31m caf??"
         with self.server() as port:
             cookie, _ = self.login(port, OLD_PASSWORD)
             html = request(port, "GET", "/", Cookie=cookie)[2]
@@ -773,7 +793,7 @@ class SwitcherTests(unittest.TestCase):
     def test_file_values_with_nul_or_symlink_or_directory_show_no_record(self):
         self.configure_password(OLD_PASSWORD)
         self.use_usb()
-        self.write_rootfs("status", b"before\x00after-secret\n")
+        self.write_rootfs("status", b"NUL-BEFORE\x00after-secret\n")
         outside = Path(self.temp_dir.name) / "outside.txt"
         outside.write_text("LINKED-SECRET\n")
         (self.media / "state.txt").symlink_to(outside)
@@ -781,7 +801,7 @@ class SwitcherTests(unittest.TestCase):
         with self.server() as port:
             cookie, _ = self.login(port, OLD_PASSWORD)
             html = request(port, "GET", "/", Cookie=cookie)[2]
-            for text in ("before", "after-secret", "LINKED-SECRET"):
+            for text in ("NUL-BEFORE", "after-secret", "LINKED-SECRET"):
                 self.assertNotIn(text, html)
             self.assertEqual(request(port, "GET", "/api/status")[0], 200)
 
@@ -1127,7 +1147,7 @@ class SwitcherTests(unittest.TestCase):
         self.write_rootfs("shadowed/1/list", ("&" * 49 + "\n") * 22)
         (self.media / "provision").mkdir()
         (self.media / "provision" / "result.txt").write_text(("'" * 49 + "\n") * 102)
-        (self.media / "state.txt").write_text("<" * 511)
+        (self.media / "state.txt").write_text("last=" + "<" * 506)
         pad = ">" * 90
         (self.media / "mcu.status").write_text(
             "".join(f"{key}={pad}\n" for key in ("read", "version", "installed", "firmware", "consent")))
@@ -1140,9 +1160,9 @@ class SwitcherTests(unittest.TestCase):
             self.assertIn("&amp;" * 49 + "\n", html)
             self.assertIn("earlier lines omitted", html)
             self.assertIn("&#39;" * 49 + "\n</pre>", html)
-            self.assertIn("&lt;" * 511, html)
-            self.assertIn("read=" + "&gt;" * 90, html)
-            self.assertIn("consent=" + "&gt;" * 90, html)
+            self.assertIn("&lt;" * 506, html)
+            self.assertIn("<dt>Chip read</dt><dd>" + "&gt;" * 90 + "</dd>", html)
+            self.assertIn("<dt>Update consent</dt><dd>" + "&gt;" * 90 + "</dd>", html)
             self.assertEqual(SwitchForm(html).rootfs_tokens, [token, token])
             self.assertEqual(request(port, "GET", "/api/status")[0], 200)
 
