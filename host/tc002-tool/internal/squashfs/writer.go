@@ -572,7 +572,7 @@ func (w *imageWriter) listing(n *node, names []string) ([]byte, error) {
 		}
 		i = j
 	}
-	if len(b)+3 > 1<<32-1 {
+	if uint64(len(b))+3 > 1<<32-1 {
 		return nil, fmt.Errorf("%w: directory listing too large", ErrBound)
 	}
 	return b, nil
