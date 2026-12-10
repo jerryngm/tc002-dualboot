@@ -101,6 +101,8 @@ jobs:
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      usb_image_url: ${{ steps.usbpin.outputs.url }}
+      usb_image_sha256: ${{ steps.usbpin.outputs.sha256 }}
     steps:
       - name: Resolve and validate release tag
         id: meta
@@ -152,11 +154,14 @@ jobs:
                             STAGE1_BIN=/tmp/tc002-bins/tc002-stage1/tc002-stage1
 
       - name: Embed pinned USB image when published
+        id: usbpin
         working-directory: host/tc002-tool
         run: |
           set -euo pipefail
           if grep -Eq '^sha256=[0-9a-f]{64}$' internal/usbimage/pinned.txt; then
             make embed-usb-image
+            sed -n 's/^url=/url=/p' internal/usbimage/pinned.txt >> "${GITHUB_OUTPUT}"
+            sed -n 's/^sha256=/sha256=/p' internal/usbimage/pinned.txt >> "${GITHUB_OUTPUT}"
           else
             echo "internal/usbimage/pinned.txt has no release asset yet; building with the fail-closed placeholder image"
           fi
@@ -203,6 +208,8 @@ jobs:
         env:
           TAG: ${{ needs.build-packages.outputs.release_tag }}
           REPO: ${{ github.repository }}
+          USB_URL: ${{ needs.build-packages.outputs.usb_image_url }}
+          USB_SHA: ${{ needs.build-packages.outputs.usb_image_sha256 }}
         run: |
           set -euo pipefail
           (
@@ -211,6 +218,10 @@ jobs:
             sha256sum -c SHA256SUMS-GUI.txt
           )
           BASE="https://github.com/${REPO}/releases/download/${TAG}"
+          USB_LINE=""
+          if [ -n "${USB_URL}" ] && [ -n "${USB_SHA}" ]; then
+            USB_LINE=$'\n'"**USB Boot Image:** [\`tc002-usb-boot.img.xz\`](${USB_URL}) (SHA-256: \`${USB_SHA}\`)"$'\n'
+          fi
           cat <<EOF > release-notes.md
           ### Downloads
 
@@ -222,7 +233,7 @@ jobs:
           | **macOS** | Intel (\`amd64\`) | [tc002-gui-darwin-amd64.zip](${BASE}/tc002-gui-darwin-amd64.zip) | [tc002-tool-darwin-amd64](${BASE}/tc002-tool-darwin-amd64) |
           | **Linux** | x64 (\`amd64\`) | [tc002-gui-linux-amd64](${BASE}/tc002-gui-linux-amd64) | [tc002-tool-linux-amd64](${BASE}/tc002-tool-linux-amd64) |
           | **Linux** | ARM64 | [tc002-gui-linux-arm64](${BASE}/tc002-gui-linux-arm64) | [tc002-tool-linux-arm64](${BASE}/tc002-tool-linux-arm64) |
-
+          ${USB_LINE}
           **SHA-256 Checksums:** [\`SHA256SUMS-GUI.txt\`](${BASE}/SHA256SUMS-GUI.txt) · [\`SHA256SUMS.txt\`](${BASE}/SHA256SUMS.txt)
 
           - **macOS:** Extract \`tc002-gui-darwin-*.zip\` and open **TC002 Setup.app** (if Gatekeeper blocks the unnotarized bundle, open **System Settings → Privacy & Security → Open Anyway**).

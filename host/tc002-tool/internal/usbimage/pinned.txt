@@ -1,6 +1,3 @@
 # Release asset that `make embed-usb-image` downloads, verifies and embeds.
-# Replace both values once tc002-usb-boot.img.xz is published as a release
-# asset (sha256 in lowercase hex). Until then every build carries the
-# fail-closed placeholder image.
-url=TC002_PLACEHOLDER
-sha256=TC002_PLACEHOLDER
+url=https://github.com/jerryngm/tc002-dualboot/releases/download/v0.1.0/tc002-usb-boot.img.xz
+sha256=7850a673a6496aa1883c2672ca46e6ff475915fc1d5b7863f48f26645f936fb7

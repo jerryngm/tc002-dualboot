@@ -15,8 +15,15 @@ func TestEmbeddedPlaceholderFailsClosed(t *testing.T) {
 	if _, err := Embedded(); !errors.Is(err, ErrPlaceholder) {
 		t.Fatalf("Embedded() with the development placeholder = %v, want ErrPlaceholder", err)
 	}
-	if _, err := Pinned(); !errors.Is(err, ErrPlaceholder) {
-		t.Fatalf("Pinned() with the placeholder pinned.txt = %v, want ErrPlaceholder", err)
+	if _, err := ParsePin("url=TC002_PLACEHOLDER\nsha256=TC002_PLACEHOLDER\n"); !errors.Is(err, ErrPlaceholder) {
+		t.Fatalf("ParsePin() with placeholder values = %v, want ErrPlaceholder", err)
+	}
+	pin, err := Pinned()
+	if err != nil {
+		t.Fatalf("Pinned() with committed pinned.txt = %v", err)
+	}
+	if !strings.HasPrefix(pin.URL, "https://") || !strings.HasSuffix(pin.URL, "/"+ImageName) || !ValidDigest(pin.SHA256) {
+		t.Fatalf("invalid committed pin: %+v", pin)
 	}
 }
 
