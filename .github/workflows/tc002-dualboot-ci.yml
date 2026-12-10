@@ -38,7 +38,7 @@ jobs:
       - name: Set up QEMU for ARMv7 container tests
         uses: docker/setup-qemu-action@v3
         with:
-          platforms: arm/v7
+          platforms: arm
 
       - name: Install pinned Zig ${{ env.ZIG_VERSION }}
         run: |

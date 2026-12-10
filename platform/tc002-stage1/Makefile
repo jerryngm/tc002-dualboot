@@ -1,5 +1,17 @@
 ZIG ?= zig
-CC_HOST ?= $(ZIG) cc
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_S),Linux)
+  ifeq ($(UNAME_M),x86_64)
+    CC_HOST ?= $(ZIG) cc -target x86_64-linux-musl -static
+  else ifeq ($(UNAME_M),aarch64)
+    CC_HOST ?= $(ZIG) cc -target aarch64-linux-musl -static
+  else
+    CC_HOST ?= $(ZIG) cc
+  endif
+else
+  CC_HOST ?= $(ZIG) cc
+endif
 CC_ARM  ?= $(ZIG) cc -target arm-linux-musleabihf
 
 CFLAGS_COMMON := -std=c11 -Wall -Wextra -Werror -Os -ffunction-sections -fdata-sections
